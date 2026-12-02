@@ -3,14 +3,13 @@
 This is a fork of [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) — itself a
 performance-focused fork of [llama.cpp](https://github.com/ggerganov/llama.cpp) (see the
 original README below) — that adds a **`--numa mirror`** mode for fast CPU inference on
-multi-socket / multi-NUMA-node servers, plus decode optimizations for MTP / speculative
-decoding (multi-token split-K attention, cheaper rollback, a sampling fast path) that also
-work without the mirror.
+multi-socket / multi-NUMA-node servers.
 
 The NUMA mirroring code is borrowed from the upstream
 [mikechambers84/ik_llama.cpp](https://github.com/mikechambers84/ik_llama.cpp/tree/numa-mirror)
 `numa-mirror` branch by Mike Chambers. This fork merges it into current ik_llama.cpp `main`,
-keeps it up to date, and adds:
+keeps it up to date (last sync: e7742f52, 2026-12-02), and adds the changes below. Several
+general ones have since been merged upstream; they are marked with their pull request.
 
 **For the NUMA mirror**
 
@@ -22,14 +21,19 @@ keeps it up to date, and adds:
 - **Node-local recurrent state:** each slot's delta-net state is placed on the NUMA node that
   processes its heads, and a rollback after rejected MTP drafts copies each node's part on
   that node.
+- **Node-local MTP checkpoints:** the per-step snapshots of the recurrent state, written in
+  every verification pass and read back on rollback, are placed by the same head ranges
+  before their first touch (they used to land wherever they were first cleared). Delta-net
+  time per request −20%, rollback 2.2 → 1.7 ms, generation +3.7% (`LLAMA_CKPT_NUMA=0`
+  restores the old placement).
 - **Faster, stricter mirror setup:** the per-node weight and KV copies are made in parallel by
   each node's own CPUs (mirror copy 3.8 s instead of 20.7 s), and a mirror that does not fit
   in free RAM now fails at startup instead of silently running unmirrored
   (`LLAMA_NUMA_MIRROR_FALLBACK=1` restores the fallback).
 
-With all changes, `--numa mirror` on two nodes generates 54.7 / 57.6 / 59.0 tok/s at MTP draft
-1 / 2 / 3: 1.65–1.69× a single node and 19–25% faster than the original `numa-mirror` branch
-(see [Mirror](#mirror)).
+With all changes, `--numa mirror` on two nodes generates 58.0 / 60.3 / 62.3 tok/s at MTP draft
+1 / 2 / 3 (see [Mirror](#mirror)): 1.62–1.64× a single node and 1.79–1.84× both nodes without
+mirroring, on the same upstream base.
 
 **General (also without the mirror)**
 
@@ -38,33 +42,36 @@ With all changes, `--numa mirror` on two nodes generates 54.7 / 57.6 / 59.0 tok/
 - **Shared small-batch activation quantization:** with 1–3 tokens per graph (token
   generation, MTP), quantizing the activations is split into row chunks across all threads
   instead of one row per thread.
-- **Split-K attention for multi-token decode:** with MTP, decode graphs verify 2–4 tokens; the
+- **Split-K attention for multi-token decode** (merged upstream:
+  [#3005](https://github.com/ikawrakow/ik_llama.cpp/pull/3005)): with MTP, decode graphs verify 2–4 tokens; the
   KV cache is now split across all threads for 2–7 query tokens too (previously only for one),
   so generation speed holds up at long context. The number of KV chunks is chosen to balance
   the threads (the old choice left e.g. 56 chunks for 24 threads), with chunks kept small
   enough to stay in L2 while each verified token re-reads them: flash attention is 7–22%
   faster per call at 0.5k–14k context.
-- **Cheaper rollback after rejected MTP drafts:** the ~66 MB recurrent (delta-net) state is
+- **Cheaper rollback after rejected MTP drafts** (merged upstream:
+  [#3006](https://github.com/ikawrakow/ik_llama.cpp/pull/3006)): the ~66 MB recurrent (delta-net) state is
   restored by ggml's already running, pinned compute threads instead of one thread while all
   others wait (5.1 → 2.2 ms per restore).
 - **Sampling fast path:** when the result provably depends only on the best token (greedy) or
-  on the top-k logits (default sampler chain), the server's sampler works on the logits
-  directly instead of building a 248k-entry candidate array per token (638 → 59 µs per call
-  greedy, 493 → 124 µs at temperature 0.7). It falls back to the full path whenever grammar,
-  biases, probability output or equal logits could change the result, so tokens are identical.
-- **Repetition penalties on the recent tokens only:** with a repeat, frequency or presence
-  penalty set, the sampler looked up every one of the 248k vocabulary entries per token to
-  change at most `repeat_last_n` of them. Now only the recent tokens are penalized, both in the
-  full path (the approach of upstream
-  [PR #3001](https://github.com/ikawrakow/ik_llama.cpp/pull/3001)) and inside the sampling
-  fast path, which no longer falls back when penalties are on (2101 → 71 µs per token greedy,
-  1899 → 145 µs at temperature 0.7).
+  on the top-k logits (default sampler chain), the sampler works on the logits directly
+  instead of building a 248k-entry candidate array per token (638 → 59 µs per call greedy,
+  493 → 124 µs at temperature 0.7). It falls back to the full path whenever grammar, biases,
+  probability output or equal logits could change the result, so tokens are identical.
+  With repetition penalties on, it penalizes only the recent tokens, as the full path does
+  since upstream [#3001](https://github.com/ikawrakow/ik_llama.cpp/pull/3001) (71 vs 669 µs
+  per token greedy, 145 vs 484 µs at temperature 0.7). Upstream now has its own greedy shortcut for temperature 0 without penalties
+  ([#3001](https://github.com/ikawrakow/ik_llama.cpp/pull/3001)) and a faster AVX2 top-1 ([#3022](https://github.com/ikawrakow/ik_llama.cpp/pull/3022)), which this
+  fork uses; the remaining cases (greedy with penalties, top-k at temperature > 0) are
+  proposed upstream in [#3007](https://github.com/ikawrakow/ik_llama.cpp/pull/3007) (open; +0.5–1.2% there, outputs identical).
 - **Transparent huge pages** are requested for large CPU buffers (weights, KV cache), which
   otherwise get 4 KB pages with the common THP "madvise" setting.
+- **Fix: SSM_CONV layout dispatch** on `src[3]` instead of `src[4]` (merged upstream:
+  [#3003](https://github.com/ikawrakow/ik_llama.cpp/pull/3003)).
 
 Together, the rollback and sampling changes raise generation speed by +5.7% (greedy) and +4.2%
-(temperature 0.7), and with repetition penalties on by another +10.8% / +10.7%, with
-byte-identical output (see [MTP rollback and sampling](#mtp-rollback-and-sampling)).
+(temperature 0.7); with repetition penalties on, the fast path adds +2.3% / +2.6% over the full
+path. Output is byte-identical (see [MTP rollback and sampling](#mtp-rollback-and-sampling)).
 
 ## What it does
 
@@ -116,19 +123,23 @@ has to fit that many times. Because of this, `--numa mirror` implies `--no-mmap`
   16.7% of thread time in our tests.
 
 - **Recommended for Qwen3.5 / Qwen3.6 MoE with MTP:**
-  `--numa mirror -t <all cores> -cr <cpus> -rtr -mtprot iq4_xs --spec-type mtp:n_max=3,p_min=0.75`.
+  `--numa mirror -t <all cores> -cr <cpus> -rtr -mtprot iq4_xs -ub 1024 --spec-type mtp:n_max=3,p_min=0.75`.
+  `-ub 1024` makes prompt processing 8–9% faster at 4k–8k tokens and costs nothing in
+  generation (compute buffers grow from 0.5 to 1 GB).
 
 **Switches for A/B tests** (environment variables; unset = the default behaviour):
 
 | Variable | Effect |
 |---|---|
-| `IQK_FA_NO_MT_SPLIT=1` | old attention path for 2–7 query tokens (no split-K) |
-| `IQK_FA_OLD_CHUNKS=1` | old split-K chunk count |
-| `LLAMA_SERIAL_STATE_RESTORE=1` | restore the recurrent state on one thread |
-| `LLAMA_RESTORE_OWN_THREADS=1` | restore with separate threads instead of ggml's compute threads |
-| `LLAMA_SAMPLER_FAST=0` | always use the full sampling path |
+| `LLAMA_SAMPLER_FAST=0` | no sampling fast path (upstream behaviour, including its greedy shortcut) |
+| `LLAMA_CKPT_NUMA=0` | MTP checkpoints by first touch instead of node-local |
+| `GGML_RESTORE_COPY_THREADS=<k>` | at most k copy threads per node for the state restore (0 = all) |
 | `LLAMA_NUMA_MIRROR_FALLBACK=1` | run without mirroring if the mirror does not fit in RAM |
 | `LLAMA_COMPUTE_BUF_NUMA=interleave\|node0\|node1` | NUMA placement of compute buffers (default: first touch; measured no effect) |
+
+The switches `IQK_FA_NO_MT_SPLIT`, `IQK_FA_OLD_CHUNKS`, `LLAMA_SERIAL_STATE_RESTORE` and
+`LLAMA_RESTORE_OWN_THREADS`, used in the benchmarks below, were removed when upstream merged
+those changes (#3005, #3006).
 
 See [`examples/main/README.md`](examples/main/README.md) for the full list of `--numa` modes.
 
@@ -139,10 +150,11 @@ Opt-in tools used to find and verify the changes above; all are off unless the v
 | Tool | Scope | What it reports |
 |---|---|---|
 | `GGML_NUMA_BARRIER_STATS=<N>` | NUMA mirror | every N graphs: how thread time splits into compute, imbalance and barrier handoff, per op and per thread |
-| `LLAMA_PHASE_STATS=<N>` | general | every N decodes: wall time per decode cycle split into graph build, compute, thread wake-up, sampling, state restore and MTP draft, with sub-phases for restore and sampling |
+| `GGML_NUMA_BARRIER_TRACE=<N>` | NUMA mirror | with barrier stats: every N-th graph traced per barrier, keyed by op, shape, K, weight type and fused matmul call; completion time, exit and arrival spread, mean / max work, and the exact latest worker |
+| `LLAMA_PHASE_STATS=<N>` | general | every N decodes: wall time per decode cycle split into graph build, compute, thread wake-up, sampling, state restore and MTP draft, with sub-phases for restore and sampling; `=req` reports one window per server request, aligned with the server's own token and decode counts |
 | `GGML_OP_BYTES=<N>` | general | every N graphs: time per op category and logical weight throughput (GB/s), separately for main, MTP and prompt-processing graphs |
 | `GGML_GRAPH_STATS=1` | general | once per graph size: op counts and the most frequent consecutive op pairs (fusion candidates) |
-| `llama-kbench` | general | the model's matmul shapes and quant types with weights in DRAM or in cache, 1–4 tokens per op |
+| `llama-kbench` | general | the model's matmul shapes and quant types with weights in DRAM or in cache, 1–4 tokens per op; `--numa-mirror` runs it as the server does (per-node copies, placement checked), `--model` takes the shapes and types from a GGUF, `--cpu-orders` repeats each case with other worker-to-CPU orders on the same buffers |
 
 ## Benchmarks
 
@@ -158,27 +170,25 @@ compared within a section.
 
 **Responsible:** the NUMA mirror itself, plus this fork's coverage of newer code paths (mirrored
 `-mtprot` head), parallel KV/state replication, faster delta-net and shared small-batch
-activation quantization; `-cr` thread pinning. The last row adds the general split-K, rollback
-and sampling changes.
+activation quantization, node-local MTP checkpoints and the sampling fast path. The split-K
+attention and rollback changes are merged upstream, so the upstream rows include them too.
 
-**Method:** `bench-mtp.sh`: generation tok/s, median of 9 samples (3 prompts × 3 runs, 256
+**Method:** generation tok/s, median of 9 samples (3 prompts × 3 runs, 256
 tokens, temperature 0.7, `-c 8192`) per MTP draft length; draft acceptance 84–88% throughout.
-The first four rows were measured at commit c5e3bfe1 or earlier; the last two back to back on
-the same day, two alternating runs each, mean of the two medians.
+Upstream ik_llama.cpp main (e7742f52) and this fork synced to it (ff55ada7) were measured on
+2026-12-02 with the same flags apart from the NUMA mode (`-cr`, `-rtr -mtprot iq4_xs -ub
+1024`); the original `numa-mirror` branch earlier, on its July base.
 
 | Configuration | draft 1 | draft 2 | draft 3 |
 |---|---|---|---|
-| `--numa isolate`, 1 node, 12 threads | 33.07 | 34.34 | 34.93 |
-| `--numa distribute`, 24 threads | 32.10 | 32.51 | 36.19 |
+| upstream main, `--numa isolate`, 1 node, 12 threads | 35.41 | 37.19 | 38.44 |
+| upstream main, `--numa distribute`, 24 threads | 31.45 | 33.65 | 34.86 |
 | mikechambers84 `numa-mirror` (July base), 24 threads | 46.00 | 46.10 | 48.14 |
-| this fork at c5e3bfe1, `--numa mirror`, 24 threads | 52.22 | 52.26 | 52.55 |
-| this fork at c5e3bfe1, `--numa mirror -mtprot iq4_xs -cr 0-23`, 24 threads | 52.99 | 55.32 | 55.70 |
-| this fork at faca8c38, `--numa mirror -mtprot iq4_xs -cr 0-23`, 24 threads | **54.68** | **57.58** | **59.02** |
+| this fork, `--numa mirror`, 24 threads | **57.96** | **60.28** | **62.25** |
 
-Mirror gives 1.52–1.69× over a single node; `distribute` without mirroring gives no gain. The
-current build is +3.2% / +4.1% / +6.0% faster than c5e3bfe1 at draft 1 / 2 / 3; the gain grows
-with the draft length because longer drafts mean more rollbacks and more sampled tokens per
-cycle.
+Mirror gives 1.62–1.64× over a single node and 1.79–1.84× over `distribute`, which spreads
+the threads over both nodes without copies and is 9–11% *slower* than one node. Against the
+original `numa-mirror` branch (older base, measured earlier) it is 26–31% faster.
 
 ### Long context
 
@@ -214,8 +224,8 @@ acceptance (tokens per draft cycle shown); the attention time is the direct meas
 
 ### MTP rollback and sampling
 
-**Responsible:** cheaper rollback after rejected MTP drafts, the sampling fast path (first
-table) and repetition penalties on the recent tokens only (second table).
+**Responsible:** cheaper rollback after rejected MTP drafts and the sampling fast path (first
+table); the sampling fast path with repetition penalties on (second table).
 
 These changes don't depend on `--numa mirror` either: the rollback applies to recurrent models
 (Qwen3.5 / Qwen3.6, Qwen3-Next) with MTP or speculative decoding and the state in CPU memory, the
@@ -231,16 +241,15 @@ at temperature 0.7 / top_p 0.95 / seed 42. Outputs byte-identical between old an
 | temperature 0 | **55.87** | 52.87 | +5.7% | 2.2 / 5.1 ms | 59 / 638 µs |
 | temperature 0.7 | **53.58** | 51.42 | +4.2% | 2.2 / 5.2 ms | 124 / 493 µs |
 
-**Repetition penalties.** Method: repeat 1.1, frequency 0.5, presence 1.5, `repeat_last_n` 64;
-otherwise as above (3 rounds × 2 runs, MTP draft 3, 1024 tokens). Three configurations
-alternated: the current build (e820ffd8), the same build with `LLAMA_SAMPLER_FAST=0` (full path,
-recent-token penalties only) and the previous build (a235abf2, penalties over the whole
-vocabulary). Outputs byte-identical across all three.
+**With repetition penalties.** Method: repeat 1.1, frequency 0.5, presence 1.5,
+`repeat_last_n` 64; otherwise as above (3 rounds × 2 runs, MTP draft 3, 1024 tokens). Same build
+(e820ffd8) with and without the fast path (`LLAMA_SAMPLER_FAST=0`) alternated; both penalize
+only the recent tokens (in the full path, the approach of upstream #3001). Outputs byte-identical.
 
-| Sampling | Gen tok/s, current | full path | previous | Gain | Sampling per token, current / full path / previous |
-|---|---|---|---|---|---|
-| temperature 0 | **50.23** | 49.09 | 45.35 | +10.8% | 71 / 669 / 2101 µs |
-| temperature 0.7 | **53.84** | 52.47 | 48.65 | +10.7% | 145 / 484 / 1899 µs |
+| Sampling | Gen tok/s, fast path | full path | Gain | Sampling per token, fast path / full path |
+|---|---|---|---|---|
+| temperature 0 | **50.23** | 49.09 | +2.3% | 71 / 669 µs |
+| temperature 0.7 | **53.84** | 52.47 | +2.6% | 145 / 484 µs |
 
 Every change is also checked by comparing `--numa mirror` with `--numa distribute` output at
 temperature 0 (3 prompts × 2048 tokens, with and without MTP): identical.
