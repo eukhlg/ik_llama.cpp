@@ -1392,6 +1392,7 @@ GGML_CALL static void ggml_backend_cuda_split_buffer_set_tensor([[maybe_unused]]
         { GGML_TYPE_Q8_K_R16  , 4},
         { GGML_TYPE_Q8_KV_R8  , 4},
         { GGML_TYPE_Q8_K_R8   , 8},
+        { GGML_TYPE_MXFP4_R8  , 8},
         { GGML_TYPE_IQ4_KS_R16, 16},
         { GGML_TYPE_IQ5_KS_R16, 16},
     };
@@ -4496,6 +4497,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_INKLING2_CLIP:
             ggml_cuda_op_inkling2_clip(ctx, dst);
             break;
+        case GGML_OP_INKLING2_MIX:
+            ggml_cuda_op_inkling2_mix(ctx, dst);
+            break;
         case GGML_OP_FUSED_MUL_UNARY:
             ggml_cuda_op_fused_mul_unary(ctx, dst);
             break;
@@ -4982,9 +4986,18 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_grouped_topk(ctx, dst);
             break;
         case GGML_OP_SSM_CONV:
-            if (dst->src[4] == nullptr) {
+            if (dst->src[3] == nullptr) {
                 // Mamba-2 layout (Nemotron-H, Inkling2, etc.)
-                ggml_cuda_op_ssm_conv_m2(ctx, dst);
+                if (fusion && i + 2 < cgraph->n_nodes &&
+                    cgraph->nodes[i+1]->op == GGML_OP_ADD &&
+                    cgraph->nodes[i+2]->op == GGML_OP_SCALE &&
+                    cgraph->nodes[i+2]->src[0] == cgraph->nodes[i+1] &&
+                    cgraph->nodes[i+1]->src[0] == dst) {
+                    ggml_cuda_op_ssm_conv_m2(ctx, cgraph->nodes[i+2]);
+                    i += 2;
+                } else {
+                    ggml_cuda_op_ssm_conv_m2(ctx, dst);
+                }
             } else {
                 ggml_cuda_op_ssm_conv(ctx, dst);
             }
@@ -5690,6 +5703,7 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
                     case GGML_TYPE_IQ3_XXS:
                     case GGML_TYPE_IQ4_NL:
                     case GGML_TYPE_MXFP4:
+                    case GGML_TYPE_MXFP4_R8:
                     case GGML_TYPE_NVFP4_KS:
                     case GGML_TYPE_IQ4_XS:
                     case GGML_TYPE_IQ2_KL:
@@ -5710,6 +5724,10 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
                     case GGML_TYPE_IQ1_BN:
                     case GGML_TYPE_IQ2_BN:
                     case GGML_TYPE_PQ2_0:
+                    case GGML_TYPE_Q3_K_R4:
+                    case GGML_TYPE_IQ3_S_R4:
+                    case GGML_TYPE_IQ2_S_R4:
+                    case GGML_TYPE_IQ3_XXS_R4:
                     case GGML_TYPE_IQ2_K_R4:
                     case GGML_TYPE_IQ3_K_R4:
                     case GGML_TYPE_IQ4_K_R4:
@@ -5893,6 +5911,7 @@ GGML_CALL static bool ggml_backend_cuda_supports_op(ggml_backend_t backend, cons
         case GGML_OP_MUL:
         case GGML_OP_FMA:
         case GGML_OP_INKLING2_CLIP:
+        case GGML_OP_INKLING2_MIX:
         case GGML_OP_DIV:
         case GGML_OP_SUB:
         case GGML_OP_FUSED_RMS_NORM:

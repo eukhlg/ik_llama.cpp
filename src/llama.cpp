@@ -2833,27 +2833,18 @@ struct llama_phase_scope {
     ~llama_phase_scope() { if (t0) ggml_phase_add(phase, ggml_phase_now_ns() - t0); }
 };
 
-// host-memory copy collected during a recurrent-state restore, executed in parallel afterwards
-struct llama_host_copy {
-    void       * dst;
-    const void * src;
-    size_t       bytes;
-};
-static void llama_parallel_host_copy(const std::vector<llama_host_copy> & items); // defined below
-
 static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backend_sched_t sched,
         size_t ssm_bytes, size_t conv_bytes,
         ggml_tensor * s_l, ggml_tensor * per_step_ssm, ggml_tensor * per_step_conv,
         std::unordered_set<ggml_backend_t> & backends_to_sync,
-        std::vector<llama_host_copy> * host_copies) {
-    const size_t slot_off0 = slot * s_l->nb[1];
+        std::vector<ggml_host_copy_range> * host_copies) {
     if (host_copies && s_l->buffer && per_step_ssm->buffer && per_step_conv->buffer &&
         ggml_backend_buffer_is_host(s_l->buffer) && ggml_backend_buffer_is_host(per_step_ssm->buffer) &&
         ggml_backend_buffer_is_host(per_step_conv->buffer)) {
-        // delta-net state (the bulk, ~2 MB per layer) and conv state of this slot
-        host_copies->push_back({ (char *) s_l->data + slot_off0 + conv_bytes,
+        const size_t slot_off = slot * s_l->nb[1];
+        host_copies->push_back({ (char *) s_l->data + slot_off + conv_bytes,
                                  (const char *) per_step_ssm->data + (size_t) step * ssm_bytes, ssm_bytes });
-        host_copies->push_back({ (char *) s_l->data + slot_off0,
+        host_copies->push_back({ (char *) s_l->data + slot_off,
                                  (const char *) per_step_conv->data + (size_t) step * conv_bytes, conv_bytes });
         return;
     }
@@ -2885,13 +2876,8 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
     }
 
     std::unordered_set<ggml_backend_t> backends_to_sync;
-    std::vector<llama_host_copy> host_copies;
-    // LLAMA_SERIAL_STATE_RESTORE=1: old behaviour (one copy per layer on this thread), for A/B tests
-    static const bool serial_restore = [] {
-        const char * e = getenv("LLAMA_SERIAL_STATE_RESTORE");
-        return e && atoi(e) != 0;
-    }();
-    std::vector<llama_host_copy> * host_copies_p = serial_restore ? nullptr : &host_copies;
+    // host-resident states are collected and copied at once, in parallel, after the loop
+    std::vector<ggml_host_copy_range> host_copies;
     const uint32_t n_layer = (uint32_t) s_l.size();
     const bool ph = ggml_phase_enabled();
     int64_t ph_t = ph ? ggml_phase_now_ns() : 0;
@@ -2945,7 +2931,7 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
                 (size_t) ckpt.per_step_max_allocated * sizeof(float);
             restore_recurrent_cache_tensors(step, slot, sched, ssm_bytes, conv_bytes,
                 s_l[il], per_step_ssm.front(), per_step_conv.front(),
-                backends_to_sync, host_copies_p);
+                backends_to_sync, &host_copies);
         } else {
             auto split_sl = (const ggml_split_tensor_t *) s_l[il]->extra;
             for (int id = 0; id < split_sl->n_device; ++id) {
@@ -2970,8 +2956,18 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
         ggml_backend_synchronize(backend);
     }
     if (ph) ggml_phase_add(GGML_PHASE_RESTORE_SYNC, ggml_phase_now_ns() - ph_t);
-    // all host state copies of all layers at once, in parallel and node-local
-    llama_parallel_host_copy(host_copies);
+    // all host state copies of all layers at once: in parallel on the compute team (node-local with
+    // the NUMA mirror), or serially below 1 MB / without that team
+    size_t host_bytes = 0;
+    for (const auto & c : host_copies) host_bytes += c.bytes;
+    if (ph) { ph_t = ggml_phase_now_ns(); ggml_phase_add_bytes(GGML_PHASE_RESTORE_COPY, (int64_t) host_bytes); }
+    if (host_bytes >= (1u << 20) && ggml_parallel_host_copy(host_copies.data(), (int) host_copies.size())) {
+        host_copies.clear();
+    }
+    for (const auto & c : host_copies) {
+        memcpy(c.dst, c.src, c.bytes);
+    }
+    if (ph && host_bytes) ggml_phase_add(GGML_PHASE_RESTORE_COPY, ggml_phase_now_ns() - ph_t);
 
     return true;
 }
@@ -6854,6 +6850,25 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
 #endif
     }
 
+    if (lctx.inp_reasoning_effort) {
+        GGML_ASSERT(ggml_nelements(lctx.inp_reasoning_effort) >= batch.n_tokens);
+        auto & data = lctx.reasoning_effort_data;
+        data.resize(batch.n_tokens);
+
+        for (int64_t j = 0; j < batch.n_tokens; ++j) {
+            float alpha = lctx.model.reasoning_effort_default_alpha;
+            if (batch.seq_id && batch.seq_id[j]) {
+                auto it = lctx.reasoning_effort_by_seq.find(batch.seq_id[j][0]);
+                if (it != lctx.reasoning_effort_by_seq.end()) {
+                    alpha = it->second;
+                }
+            }
+            data[j] = alpha;
+        }
+        ggml_backend_tensor_set(lctx.inp_reasoning_effort, data.data(), 0,
+                data.size() * sizeof(float));
+    }
+
     if (hparams.causal_attn || cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
 #if IK_PRINT_TIMING == 2
         auto tim1 = ggml_time_us();
@@ -7299,9 +7314,10 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
             // the flash-attn mask is allocated as [n_kv, n_tokens_pad] and must be filled
             // using KV cache cell metadata — not batch-token indices — because image tokens
             // occupy cells starting at n_past, not at cell 0.
-            // swa_full_non_causal: in a non-causal (image) span the window only clips
-            // cells older than the span; in-span cells attend fully. Track each span start.
-            const bool swa_skip_window = hparams.swa_full_non_causal && !cparams.causal_attn;
+            // non-causal image span: bidirectional; DSV4 keeps its own span handling
+            const bool non_causal       = !cparams.causal_attn;
+            const bool bidirectional    = non_causal && !hparams.swa_full_non_causal;
+            const bool swa_skip_window  = non_causal && hparams.swa_full_non_causal;
             std::unordered_map<llama_seq_id, llama_pos> ubatch_span_min;
             if (swa_skip_window) {
                 for (int j = 0; j < n_tokens; ++j) {
@@ -7333,6 +7349,8 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                 const int64_t win_off = built.win_off;
                 const bool      compacted    = built.compacted;
                 const int64_t   row_base     = mask_kv_self.sink_rows;
+                const int64_t   row_end      = mask_kv_self.head_swa +
+                    (&mask_kv_self == &kv_self ? n_tokens : 0);
                 const llama_pos pos_base     = mask_kv_self.pos_base_swa;
                 for (int j = 0; j < n_tokens; ++j) {
                     const llama_pos    pos    = batch.pos[j];
@@ -7344,9 +7362,9 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                         const llama_pos cell_pos = compacted
                             ? pos_base + (llama_pos) (i - row_base) : mask_kv_self.cells[i].pos;
                         const bool in_seq = compacted
-                            ? cell_pos >= pos_base : mask_kv_self.cells[i].has_seq_id(seq_id);
+                            ? cell_pos >= pos_base && i < row_end : mask_kv_self.cells[i].has_seq_id(seq_id);
                         float f;
-                        if (!in_seq || cell_pos > pos) {
+                        if (!in_seq || (!bidirectional && cell_pos > pos)) {
                             f = -INFINITY;
                         } else {
                             f = hparams.use_alibi ? -std::abs(cell_pos - pos) : 0.0f;
@@ -7359,7 +7377,6 @@ static void llama_set_inputs(llama_context & lctx, const llama_batch & batch) {
                                     f = -INFINITY;
                                 }
                             } else if (pos - cell_pos >= (int32_t) built.window) {
-                                // swa_full_non_causal: skip the window for in-span cells
                                 if (!(span_min_set && cell_pos >= span_min)) {
                                     f = -INFINITY;
                                 }
@@ -9983,75 +10000,6 @@ static void llama_numa_parallel_range(int node, size_t size, const std::function
         });
     }
     for (auto & w : workers) w.join();
-}
-
-// Copy many host ranges at once (recurrent-state restore after rejected speculative drafts:
-// ~60 MB per restore on Qwen3.5/3.6, previously one memcpy per layer on the calling thread while
-// all compute threads waited). With the NUMA mirror active, node k's threads copy the k-th
-// 1/n_nodes slice of every range, which matches how the delta-net state is placed (by head
-// range per node), so reads and writes stay node-local. Otherwise up to 8 unpinned threads.
-static void llama_parallel_host_copy(const std::vector<llama_host_copy> & items) {
-    size_t total = 0;
-    for (const auto & it : items) total += it.bytes;
-    if (total == 0) return;
-    const bool    ph   = ggml_phase_enabled();
-    const int64_t ph_t = ph ? ggml_phase_now_ns() : 0;
-    if (ph) ggml_phase_add_bytes(GGML_PHASE_RESTORE_COPY, (int64_t) total);
-    if (total < (1u << 20)) {
-        for (const auto & it : items) memcpy(it.dst, it.src, it.bytes);
-        if (ph) ggml_phase_add(GGML_PHASE_RESTORE_COPY, ggml_phase_now_ns() - ph_t);
-        return;
-    }
-    // Preferred: ggml's compute team (OpenMP pool). Those threads are already running and pinned,
-    // and spin between graphs on the same CPUs, so separate copy threads would have to share cores
-    // with them. LLAMA_RESTORE_OWN_THREADS=1 forces the separate threads below, for A/B tests.
-    static const bool own_threads = [] {
-        const char * e = getenv("LLAMA_RESTORE_OWN_THREADS");
-        return e && atoi(e) != 0;
-    }();
-    if (!own_threads) {
-        std::vector<ggml_host_copy_range> ranges;
-        ranges.reserve(items.size());
-        for (const auto & it : items) ranges.push_back({ it.dst, it.src, it.bytes });
-        if (ggml_parallel_host_copy(ranges.data(), (int) ranges.size())) {
-            if (ph) ggml_phase_add(GGML_PHASE_RESTORE_COPY, ggml_phase_now_ns() - ph_t);
-            return;
-        }
-    }
-    const int n_nodes = ggml_numa_mirror_active() ? std::max(1, ggml_numa_node_count()) : 1;
-    struct worker { int node, cpu, t, nt; };
-    std::vector<worker> plan;
-    for (int node = 0; node < n_nodes; ++node) {
-        std::vector<int> cpus = n_nodes > 1 ? llama_numa_node_cpus(node) : std::vector<int>{};
-        const int nt = (int) std::min<size_t>(8, cpus.empty() ? 8 : cpus.size());
-        for (int t = 0; t < nt; ++t) {
-            plan.push_back({ node, cpus.empty() ? -1 : cpus[t % cpus.size()], t, nt });
-        }
-    }
-    auto job = [&items, n_nodes](const worker w) {
-#if defined(__linux__)
-        if (w.cpu >= 0) {
-            cpu_set_t m;
-            CPU_ZERO(&m);
-            CPU_SET(w.cpu, &m);
-            pthread_setaffinity_np(pthread_self(), sizeof(m), &m);
-        }
-#endif
-        for (const auto & it : items) {
-            const size_t a  = it.bytes * w.node / n_nodes;
-            const size_t b  = it.bytes * (w.node + 1) / n_nodes;
-            const size_t ta = a + (b - a) * w.t / w.nt;
-            const size_t tb = a + (b - a) * (w.t + 1) / w.nt;
-            if (tb > ta) memcpy((char *) it.dst + ta, (const char *) it.src + ta, tb - ta);
-        }
-    };
-    std::vector<std::thread> threads;
-    threads.reserve(plan.size());
-    for (const auto & w : plan) threads.emplace_back(job, w);
-    const int64_t ph_s = ph ? ggml_phase_now_ns() : 0;
-    if (ph) ggml_phase_add(GGML_PHASE_RESTORE_SPAWN, ph_s - ph_t);
-    for (auto & th : threads) th.join();
-    if (ph) ggml_phase_add(GGML_PHASE_RESTORE_COPY, ggml_phase_now_ns() - ph_s);
 }
 
 // Allocate a node-bound copy of [src, src + size) on `node`, filled in parallel by that node's threads
@@ -12794,14 +12742,17 @@ static uint32_t dsv4_state_n_used_k_rows(llama_pos pos_max, uint32_t ratio, uint
     return (uint32_t) std::min<uint64_t>(kv_rows, n_rows);
 }
 
+// rows per stream of the largest tensor: with shared streams the index-key owners do not all
+// have the same number of rows, and each tensor saves min(its own rows, this count)
 static uint32_t dsv4_cache_stream_rows(const std::vector<ggml_tensor *> & vec, uint32_t n_stream) {
     n_stream = std::max<uint32_t>(1, n_stream);
+    uint32_t rows = 0;
     for (const auto * t : vec) {
         if (t != nullptr && t->ne[1] % n_stream == 0) {
-            return (uint32_t)(t->ne[1] / n_stream);
+            rows = std::max(rows, (uint32_t)(t->ne[1] / n_stream));
         }
     }
-    return 0;
+    return rows;
 }
 
 // Compute per-stream byte offset and size for a DSV4 cache tensor.
@@ -14995,7 +14946,15 @@ static size_t llama_state_seq_load_file_internal(struct llama_context * ctx, con
             LLAMA_LOG_ERROR("%s: failed to restore sequence state\n", __func__);
             return 0;
         }
-        GGML_ASSERT(nread <= state_size);
+        if (nread != state_size) {
+            LLAMA_LOG_ERROR("%s: did not read all of the sequence state file data! size %zu, got %zu\n", __func__, state_size, nread);
+            if (dest_seq_id == -1) {
+                llama_kv_cache_clear(ctx);
+            } else {
+                llama_kv_cache_seq_rm(ctx, dest_seq_id, -1, -1);
+            }
+            return 0;
+        }
         GGML_ASSERT(nread + sizeof(uint32_t) * 3 + sizeof(llama_token) * *n_token_count_out == file.tell());
     }
 
@@ -15048,6 +15007,35 @@ void llama_set_abort_callback(struct llama_context * ctx, bool (*abort_callback)
 
 void llama_set_embeddings(struct llama_context * ctx, bool embeddings) {
     ctx->cparams.embeddings = embeddings;
+}
+
+bool llama_set_reasoning_effort(struct llama_context * ctx, llama_seq_id seq_id, const char * level) {
+    const auto & model = ctx->model;
+    if (!model.has_reasoning_effort_steering()) {
+        return true; // model does not steer: nothing to do
+    }
+
+    float alpha = model.reasoning_effort_default_alpha;
+    if (level != nullptr && level[0] != '\0' && strcmp(level, "default") != 0) {
+        if (strcmp(level, "none") == 0) {
+            alpha = 0.0f;
+        } else {
+            bool found = false;
+            for (size_t i = 0; i < model.reasoning_effort_names.size(); ++i) {
+                if (model.reasoning_effort_names[i] == level) {
+                    alpha = model.reasoning_effort_alphas[i];
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return false;
+            }
+        }
+    }
+
+    ctx->reasoning_effort_by_seq[seq_id] = alpha;
+    return true;
 }
 
 void llama_set_causal_attn(struct llama_context * ctx, bool causal_attn) {
@@ -16311,6 +16299,10 @@ llama_token llama_sample_token_mirostat_v2(struct llama_context * ctx, llama_tok
 
 llama_token llama_sample_token_greedy(struct llama_context * ctx, llama_token_data_array * candidates) {
     return llama_sample_token_greedy_impl(ctx ? &ctx->sampling : nullptr, candidates);
+}
+
+llama_token llama_sample_token_greedy_logits(struct llama_context * ctx, const float * logits, int32_t n_logits) {
+    return llama_sample_token_greedy_logits_impl(ctx ? &ctx->sampling : nullptr, logits, n_logits);
 }
 
 llama_token llama_sample_token_with_rng(struct llama_context * ctx, llama_token_data_array * candidates, std::mt19937 & rng) {

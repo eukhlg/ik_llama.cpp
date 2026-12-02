@@ -492,6 +492,11 @@ static bool llama_dflash_parse_layer_id(const struct ggml_tensor * tensor, int32
         return false;
     }
 
+    if (std::strcmp(tensor->name, "l_final") == 0) {
+        layer_id = LLAMA_DFLASH_FINAL_LAYER_ID;
+        return true;
+    }
+
     static constexpr const char * prefix = "l_out-";
     if (std::strncmp(tensor->name, prefix, std::strlen(prefix)) != 0) {
         return false;
@@ -930,6 +935,7 @@ bool llama_spec_get_dflash_feature_view(
     if (!llama_spec_materialize_dflash_rows_prepared(ctx, row_count, row_width, n_layers, row_indices, ctx->dflash.feature_view_buffer, view.width)) {
         return false;
     }
+    view.packed_data = ctx->dflash.feature_view_buffer.data();
 
     view.rows.reserve(batch_indices.size());
     for (int32_t batch_index : batch_indices) {
@@ -992,6 +998,7 @@ bool llama_spec_get_dflash_feature_view_for_seq(
     if (!llama_spec_materialize_dflash_rows_prepared(ctx, row_count, row_width, n_layers, row_indices, ctx->dflash.feature_view_buffer, view.width)) {
         return false;
     }
+    view.packed_data = ctx->dflash.feature_view_buffer.data();
 
     view.rows.reserve(row_indices.size());
     for (size_t i = 0; i < batch_indices.size(); ++i) {

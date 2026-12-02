@@ -753,6 +753,7 @@ extern "C" {
         GGML_OP_FMA,
         GGML_OP_MULTI_ADD_UNARY,
         GGML_OP_INKLING2_CLIP,
+        GGML_OP_INKLING2_MIX,
 
         GGML_OP_COUNT,
     };
@@ -1047,12 +1048,6 @@ extern "C" {
     GGML_API uint32_t ggml_numa_get_mirror(void);                  // current mirror flags
     GGML_API int      ggml_numa_node_for_thread(int ith, int nth); // block split of threads across nodes
 
-    // Copy many host ranges with the compute thread team of the last ggml_graph_compute (the OpenMP
-    // pool: same threads, same pinning). With the NUMA mirror active, node k's threads copy the k-th
-    // 1/n_nodes slice of every range. Must be called from the thread that runs graph computes.
-    // Returns false (nothing copied) when that team is not available, e.g. a build without OpenMP.
-    struct ggml_host_copy_range { void * dst; const void * src; size_t bytes; };
-    GGML_API bool     ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_items);
     // allocate/free memory bound to a specific NUMA node (mmap + mbind + THP)
     GGML_API void *   ggml_numa_alloc(size_t size, int node);
     GGML_API void     ggml_numa_free(void * ptr, size_t size);
@@ -1605,6 +1600,12 @@ extern "C" {
             float scale, float bias,
             float limit,
             float clamp_min, float clamp_max);
+
+    GGML_API struct ggml_tensor * ggml_inkling2_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * qk,
+            float                 kq_scales);
 
     //
     // *** from mainline begin ***
@@ -2719,11 +2720,12 @@ extern "C" {
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
 
-    // table: [distance, query head, query row]; the last distance entry applies beyond the table extent.
+    // weight: [Kd, distance]; rs: [Kd, query head, query row]. The last weight column applies beyond the extent.
     // positions follow query and KV view order.
     GGML_API void ggml_flash_attn_ext_add_rel_bias(
             struct ggml_tensor * a,
-            struct ggml_tensor * table,
+            struct ggml_tensor * weight,
+            struct ggml_tensor * rs,
             struct ggml_tensor * pos_q,
             struct ggml_tensor * pos_k);
 
@@ -3156,6 +3158,16 @@ extern "C" {
     // when plan.work_size > 0, caller must allocate memory for plan.work_data
     GGML_API struct ggml_cplan ggml_graph_plan   (const struct ggml_cgraph * cgraph, int n_threads /*= GGML_DEFAULT_N_THREADS*/);
     GGML_API enum ggml_status  ggml_graph_compute(      struct ggml_cgraph * cgraph, struct ggml_cplan * cplan);
+
+    // Copy host memory ranges in parallel with the thread team and CPU placement of the last
+    // ggml_graph_compute call. Call from the thread that runs ggml_graph_compute.
+    // Returns false (nothing copied) if no such team exists (no OpenMP, or a single thread).
+    struct ggml_host_copy_range {
+        void       * dst;
+        const void * src;
+        size_t       bytes;
+    };
+    GGML_API bool              ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_items);
     // same as ggml_graph_compute() but the work data is allocated as a part of the context
     // note: the drawback of this API is that you must have ensured that the context has enough memory for the work data
     GGML_API enum ggml_status  ggml_graph_compute_with_ctx(struct ggml_context * ctx, struct ggml_cgraph * cgraph, int n_threads);

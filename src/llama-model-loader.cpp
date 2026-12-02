@@ -29,6 +29,11 @@
 #include <atomic>
 #include <mutex>
 #include <cstring>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#include <cerrno>
+#endif
 #include <cmath>
 
 #if defined(_WIN32)
@@ -975,6 +980,28 @@ bool llama_model_loader::get_arr(const std::string & key, std::vector<T> & resul
     return true;
 }
 
+bool llama_model_loader::get_arr(const std::string & key, std::vector<std::string> & result, const bool required) {
+    const int kid = gguf_find_key(meta, key.c_str());
+
+    if (kid < 0 || gguf_get_kv_type(meta, kid) != GGUF_TYPE_ARRAY) {
+        if (required) {
+            throw std::runtime_error(format("string array key not found in model: %s", key.c_str()));
+        }
+        return false;
+    }
+    if (gguf_get_arr_type(meta, kid) != GGUF_TYPE_STRING) {
+        throw std::runtime_error(format("%s is not a string array", key.c_str()));
+    }
+
+    const size_t n = gguf_get_arr_n(meta, kid);
+    result.clear();
+    result.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        result.emplace_back(gguf_get_arr_str(meta, kid, i));
+    }
+    return true;
+}
+
 template<typename T, size_t N_MAX>
 bool llama_model_loader::get_arr(const std::string & key, std::array<T, N_MAX> & result, const bool required) {
     const int kid = gguf_find_key(meta, key.c_str());
@@ -1711,7 +1738,7 @@ bool llama_model_loader::load_all_data(
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
     // Number of worker threads for cuda and host tensor loading.
-    const int n_workers = 8;
+    const int n_workers = getenv("LLAMA_LOAD_THREADS") ? std::max(1, atoi(getenv("LLAMA_LOAD_THREADS"))) : 8;
 
     std::vector<std::vector<no_init<uint8_t>>> read_bufs(n_workers);
 
@@ -1759,6 +1786,55 @@ bool llama_model_loader::load_all_data(
 #endif
 
 
+#if defined(__linux__)
+    // O_DIRECT path (see load_tensor). Opt-in: LLAMA_LOAD_DIRECT=1 turns it on. It bypasses the page
+    // cache, so repeated loads of the same model always read from disk (bad for slow drives).
+    const bool direct_io = getenv("LLAMA_LOAD_DIRECT") && atoi(getenv("LLAMA_LOAD_DIRECT")) != 0;
+    std::atomic<size_t> n_direct_bytes{0};
+    // Reads n_size bytes at file offset offs into dst through a 64 MiB bounce buffer (dst and offs rarely
+    // share the 512-byte alignment O_DIRECT needs). Returns false if the file cannot be opened with
+    // O_DIRECT (e.g. tmpfs), so the caller falls back to buffered reads; throws on read errors.
+    auto direct_read = [&](int file_fd, uint8_t * dst, size_t offs, size_t n_size, const char * name) -> bool {
+        constexpr size_t align = 4096;
+        constexpr size_t chunk = 64u << 20;
+        const std::string path = "/proc/self/fd/" + std::to_string(file_fd);
+        const int fd = open(path.c_str(), O_RDONLY | O_DIRECT);
+        if (fd < 0) {
+            return false;
+        }
+        std::unique_ptr<uint8_t, decltype(&std::free)> bounce((uint8_t *) std::aligned_alloc(align, chunk), &std::free);
+        if (!bounce) {
+            close(fd);
+            return false;
+        }
+        const size_t end = offs + n_size;
+        for (size_t pos = offs & ~(align - 1); pos < end; ) {
+            const size_t  want = std::min(chunk, ((end - pos) + align - 1) & ~(align - 1));
+            const ssize_t got  = pread(fd, bounce.get(), want, (off_t) pos);
+            if (got <= 0) {
+                const int err = errno;
+                close(fd);
+                throw std::runtime_error(format("direct read error in tensor '%s': %s", name,
+                            got < 0 ? strerror(err) : "unexpected end of file"));
+            }
+            const size_t lo = std::max(pos, offs), hi = std::min(pos + (size_t) got, end);
+            memcpy(dst + (lo - offs), bounce.get() + (lo - pos), hi - lo);
+            pos += (size_t) got;
+        }
+        close(fd);
+        n_direct_bytes.fetch_add(n_size, std::memory_order_relaxed);
+        return true;
+    };
+    auto is_mmap_buffer = [&](ggml_backend_buffer_t buf) {
+        for (const auto & it : bufs_mmap) {
+            if (it.second == buf) {
+                return true;
+            }
+        }
+        return false;
+    };
+#endif
+
     // Tensors are loaded in a threadpool. A lot of the ops are serialized
     // and this is the mutex we use.
     std::mutex load_mutex;
@@ -1780,6 +1856,22 @@ bool llama_model_loader::load_all_data(
             load_nvfp4_tensor(cur, buffer_size, *weight, *file, read_bufs[thread_idx], model, load_mutex, check_tensors);
             return n_size;
         }
+
+#if defined(__linux__)
+        // Large tensors in their own host buffer (e.g. pinned CUDA_Host experts): read them with O_DIRECT
+        // instead of buffered reads. When the weights fill most of RAM, buffered reads fill the page cache
+        // with the remaining memory and the kernel then reclaims cache for every page copied, which caps
+        // loading at ~9 GB/s; direct reads keep the RAID near its sequential rate (14 GB/s measured).
+        if (direct_io && cur->buffer != nullptr && cur->data != nullptr && cur->view_src == nullptr &&
+                ggml_backend_buffer_is_host(cur->buffer) && n_size >= (8u << 20) &&
+                !(use_mmap && is_mmap_buffer(cur->buffer)) &&
+                direct_read(files.at(weight->idx)->file_id(), (uint8_t *) cur->data, weight->offs, n_size, ggml_get_name(cur))) {
+            if (check_tensors && !ggml_validate_row_data(cur->type, cur->data, n_size)) {
+                throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(cur)));
+            }
+            return n_size;
+        }
+#endif
 
         // mmap. Serialized.
         if (use_mmap) {
@@ -2050,6 +2142,11 @@ bool llama_model_loader::load_all_data(
         t.join();
     }
 
+#if defined(__linux__)
+    if (n_direct_bytes > 0) {
+        LLAMA_LOG_INFO("%s: %.2f GiB read with O_DIRECT\n", __func__, n_direct_bytes.load() / 1073741824.0);
+    }
+#endif
     size_done = loaded.load();
     if (first_exception) {
         std::rethrow_exception(first_exception);
@@ -2141,6 +2238,8 @@ template bool llama_model_loader::get_key<float>      (enum llm_kv kid, float & 
 template bool llama_model_loader::get_key<uint32_t>   (enum llm_kv kid, uint32_t & result,    bool required);
 template bool llama_model_loader::get_key<std::string>(enum llm_kv kid, std::string & result, bool required);
 
+template bool llama_model_loader::get_key<std::string>(const std::string & key, std::string & result, bool required);
+
 template bool llama_model_loader::get_key_or_arr<std::array<int, 4>>(enum llm_kv kid, std::array<int, 4> & result, uint32_t n, bool required);
 template bool llama_model_loader::get_key_or_arr<std::array<int32_t, 512>>(enum llm_kv kid, std::array<int32_t, 512> & result, uint32_t n, bool required);
 template bool llama_model_loader::get_key_or_arr<std::array<uint32_t, 512>>(enum llm_kv kid, std::array<uint32_t, 512> & result, uint32_t n, bool required);
@@ -2149,7 +2248,13 @@ template bool llama_model_loader::get_key_or_arr<std::array<float, 512>>(enum ll
 template std::enable_if<std::is_integral<unsigned int>::value, bool>::type llama_model_loader::get_arr_n<unsigned int>(const std::string &, unsigned int &, bool);
 template std::enable_if<std::is_integral<unsigned int>::value, bool>::type llama_model_loader::get_arr_n<unsigned int>(enum llm_kv, unsigned int&, bool);
 template bool llama_model_loader::get_arr<uint32_t>(const std::string &, std::vector<uint32_t> &, bool);
+template bool llama_model_loader::get_arr<int32_t>(const std::string &, std::vector<int32_t> &, bool);
+template bool llama_model_loader::get_arr<float>(const std::string &, std::vector<float> &, bool);
 template bool llama_model_loader::get_arr<uint64_t>(const std::string &, std::vector<uint64_t> &, bool);
+template bool llama_model_loader::get_arr<std::vector<uint32_t>>(enum llm_kv, std::vector<uint32_t> &, bool);
+template bool llama_model_loader::get_arr<std::vector<int32_t>>(enum llm_kv, std::vector<int32_t> &, bool);
+template bool llama_model_loader::get_arr<std::vector<float>>(enum llm_kv, std::vector<float> &, bool);
+template bool llama_model_loader::get_arr<std::vector<std::string>>(enum llm_kv, std::vector<std::string> &, bool);
 template bool llama_model_loader::get_arr<int32_t, 8>(const std::string &, std::array<int32_t, 8> &, bool);
 template bool llama_model_loader::get_arr<uint32_t, 8>(const std::string &, std::array<uint32_t, 8> &, bool);
 
@@ -2176,15 +2281,7 @@ void llm_load_hadamard(llama_model_loader & ml, llama_model & model) {
 
     const auto get_str_arr = [&](const std::string & key) {
         std::vector<std::string> out;
-        const int kid = gguf_find_key(ml.meta, key.c_str());
-        if (kid < 0 || gguf_get_kv_type(ml.meta, kid) != GGUF_TYPE_ARRAY || gguf_get_arr_type(ml.meta, kid) != GGUF_TYPE_STRING) {
-            return out;
-        }
-        const size_t n = gguf_get_arr_n(ml.meta, kid);
-        out.reserve(n);
-        for (size_t i = 0; i < n; ++i) {
-            out.emplace_back(gguf_get_arr_str(ml.meta, kid, i));
-        }
+        ml.get_arr(key, out, false);
         return out;
     };
 

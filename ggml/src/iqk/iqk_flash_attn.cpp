@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: MIT
 //
 
-#include <cstdlib>
 #include "iqk_config.h"
 #include "iqk_mul_mat.h"
 #include "iqk_flash_impl.h"
@@ -147,22 +146,12 @@ bool iqk_fa_indexed_kv_heads_rows(int int_type_k, int int_type_v, int Dk, int Dv
 }
 }
 
-// ---------------------------------------------------------------------------------------------
-// GQA split-K chunking (roadmap 5.2 / 5.6), shared by the single-token and multi-token split-K paths
-// and by iqk_fa_work_buffer_size. The KV cache of every KV head is cut into nkk chunks of nk rows
-// (nk a multiple of 32, the last chunk of a head may be shorter); chunk istep_k goes to thread
-// istep_k % nth. The previous choice could leave e.g. 56 chunks for 24 threads at 7k context
-// (slowest thread 1.29x the average). Now every candidate chunk count per head up to the work
-// buffer bound is costed with the actual round-robin assignment (rows + a fixed per-chunk overhead)
-// and the cheapest is taken (ties: fewer chunks). IQK_FA_OLD_CHUNKS=1 restores the old choice.
-// ---------------------------------------------------------------------------------------------
-// Multi-token path only: every chunk is re-read once per query token, so a chunk's K+V bytes
-// must stay well inside L2 (1.25 MB per core on Ice Lake). The first version picked ~1200-row
-// chunks at 14k context (~1.2 MB) and flash attention got 7% slower there; capping the chunk at
-// kChunkL2Budget fixes that. The single-token path reads each chunk once and has no cap.
+// Split-K for GQA: the KV cache of every KV head is cut into chunks of nk rows (multiple of 32),
+// chunk istep_k is processed by thread istep_k % nth.
+// The multi-token path re-reads every chunk once per query token, so the K+V bytes of a chunk
+// should stay inside L2.
 static constexpr size_t kChunkL2Budget = 512*1024;
 
-// largest chunk (rows, multiple of 32) whose K+V bytes fit the budget; 0 = no cap
 static inline int iqk_fa_split_k_max_nk(size_t kv_row_bytes) {
     if (kv_row_bytes == 0) return 0;
     int m = int(kChunkL2Budget/kv_row_bytes)/32*32;
@@ -170,7 +159,7 @@ static inline int iqk_fa_split_k_max_nk(size_t kv_row_bytes) {
 }
 
 static inline int iqk_fa_split_k_max_steps(int nek1, int nek2, int nth, int max_nk = 0) {
-    // upper bound of nek2*nkk for any nek1' <= nek1: the work buffer is sized with this
+    // upper bound of nek2*nkk for any nek1' <= nek1, used to size the work buffer
     int nstep_k = nek2*((nek1 + 31)/32);
     int bound = 4*nth + nek2;
     if (max_nk > 0) bound = std::max(bound, nek2*((nek1 + max_nk - 1)/max_nk) + nek2);
@@ -178,7 +167,7 @@ static inline int iqk_fa_split_k_max_steps(int nek1, int nek2, int nth, int max_
     return nstep_k;
 }
 
-static int iqk_fa_split_k_chunk_old(int nek1, int nek2, int nth) {
+static int iqk_fa_split_k_chunk_simple(int nek1, int nek2, int nth) {
     int gcd = simple_gcd(nek2, nth);
     int nth_k  = nth/gcd;
     int nek2_k = nek2/gcd;
@@ -192,18 +181,14 @@ static int iqk_fa_split_k_chunk_old(int nek1, int nek2, int nth) {
     return 32*nm;
 }
 
-// max_nk > 0: chunks above it are only used if no candidate within the work-buffer bound fits
+// Picks the chunk count per KV head with the lowest maximum per-thread load (rows plus a fixed
+// per-chunk overhead) within the work buffer bound. With max_nk > 0, larger chunks are used only
+// if nothing within the bound fits.
 static int iqk_fa_split_k_chunk(int nek1, int nek2, int nth, int max_nk = 0) {
-    static const bool old = [] {
-        const char * e = getenv("IQK_FA_OLD_CHUNKS");
-        return e && atoi(e) != 0;
-    }();
-    // nek2 == 1 keeps the old choice: its work buffer is sized differently (see iqk_fa_work_buffer_size)
-    if (old || nek2 <= 1) return iqk_fa_split_k_chunk_old(nek1, nek2, nth);
-    // all threads of a graph ask with the same arguments: remember the last answer per thread
+    if (nek2 <= 1) return iqk_fa_split_k_chunk_simple(nek1, nek2, nth);
     thread_local int c_nek1 = -1, c_nek2 = -1, c_nth = -1, c_max = -1, c_nk = 0;
     if (nek1 == c_nek1 && nek2 == c_nek2 && nth == c_nth && max_nk == c_max) return c_nk;
-    constexpr int kOverheadRows = 32;   // per-chunk cost (setup, q reload, one more partial to combine)
+    constexpr int kOverheadRows = 32;
     const int nblk      = (nek1 + 31)/32;
     const int max_steps = iqk_fa_split_k_max_steps(nek1, nek2, nth, max_nk);
     const int max_nkk   = std::max(1, std::min(nblk, max_steps/std::max(1, nek2)));
@@ -229,18 +214,9 @@ static int iqk_fa_split_k_chunk(int nek1, int nek2, int nth, int max_nk = 0) {
             best_cost = cost; best_steps = nstep_k; best_nk = nk;
         }
     }
-    if (best_nk == 0) best_nk = smallest_nk;   // nothing within the cap: smallest chunk the buffer allows
+    if (best_nk == 0) best_nk = smallest_nk;
     c_nek1 = nek1; c_nek2 = nek2; c_nth = nth; c_max = max_nk; c_nk = best_nk;
     return best_nk;
-}
-
-// IQK_FA_NO_MT_SPLIT=1 disables the multi-token GQA split-K path (A/B tests)
-static bool iqk_fa_mt_split_enabled() {
-    static const bool enabled = [] {
-        const char * e = getenv("IQK_FA_NO_MT_SPLIT");
-        return !(e && atoi(e) != 0);
-    }();
-    return enabled;
 }
 
 size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nth) {
@@ -279,9 +255,8 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nth) {
     if (Q->ne[1] >= 8 && K->type == GGML_TYPE_Q8_0) {
         size = ggml_row_size(GGML_TYPE_Q8_0, K->ne[0]) * K->ne[1]*K->ne[2]*K->ne[3];
     }
-    // multi-token GQA split-K (2..7 query tokens): must match iqk_flash_attn_noalibi
-    // (not with a relative-bias table: that case uses the generic path, which applies the bias)
-    if (iqk_fa_mt_split_enabled() && !dst->src[6] && Q->ne[1] >= 2 && Q->ne[1] <= 7 && Q->ne[3] == 1 && rk2 > 1 && Q->ne[2]/V->ne[2] == rk2 &&
+    // multi-token GQA split-K (2..7 query tokens), must match iqk_flash_attn_noalibi
+    if (!dst->src[6] && Q->ne[1] >= 2 && Q->ne[1] <= 7 && Q->ne[3] == 1 && rk2 > 1 && Q->ne[2]/V->ne[2] == rk2 &&
         K->ne[2] > 1 && nth >= 1 && K->ne[1]/32 > 1) {
         const int max_nk = iqk_fa_split_k_max_nk(ggml_row_size(K->type, K->ne[0]) + ggml_row_size(V->type, V->ne[0]));
         int nstep_k = iqk_fa_split_k_max_steps(K->ne[1], K->ne[2], nth, max_nk);
@@ -374,10 +349,11 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     if (type_q != 0 || type_mask != 1 || max_bias > 0) return false;
 
     auto indexer = dst->src[5];
-    auto table = dst->src[6];
+    auto rs = dst->src[6];
     auto pos_q = dst->src[7];
     auto pos_k = dst->src[8];
-    if (table && (Dk != 128 || Dv != 128)) return false;
+    auto w = dst->src[9];
+    if (rs && (Dk != 128 || Dv != 128)) return false;
 
     if (indexer && indexer->type == GGML_TYPE_I32) {
         // an unsupported K/V type must reach the abort below, as without the indexer, not the generic indexer path
@@ -518,8 +494,8 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
         }
     }
 
-    if (auto type_k = ggml_type(int_type_k_in), type_v = ggml_type(int_type_v); !are_kv_types_supported(type_k, type_v, table != nullptr)) {
-        if (table) return false;
+    if (auto type_k = ggml_type(int_type_k_in), type_v = ggml_type(int_type_v); !are_kv_types_supported(type_k, type_v, rs != nullptr)) {
+        if (rs) return false;
         if (ith == 0) {
             fprintf(stderr, "\n==================== K cache %s coupled with V cache %s is not a supported combination on the CPU backend.\n",
                     ggml_type_name(type_k), ggml_type_name(type_v));
@@ -561,7 +537,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     int rv3 = neq3/nev3;
 
     int first_k = 0, last_k = nek1;
-    if (neq3 == 1 && rk2 > 1 && neq1 == 1 && (nek1 > 256 || table) && mask) {
+    if (neq3 == 1 && rk2 > 1 && neq1 == 1 && (nek1 > 256 || rs) && mask) {
         // This is a quick hack for SWA models.
         // Given that the mask is the same for all layers, ideally we should determine the
         // cache bounds once, and reuse for the whole graph. But even with this simple hack
@@ -592,15 +568,16 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     }
 
     auto bias_for = [&](int row, int head, int key, bool packed_heads) -> IQKRelBias {
-        if (!table) return {};
-        auto data = (const char *)table->data + row*table->nb[2] + head*table->nb[1];
-        return {(const float *)data, (const int32_t *)pos_q->data + row, key_positions + key,
-                table->nb[packed_heads ? 1 : 2]/sizeof(float), packed_heads ? 0 : 1, int32_t(table->ne[0] - 1)};
+        if (!rs) return {};
+        auto data = (const char *)rs->data + row*rs->nb[2] + head*rs->nb[1];
+        return {(const float *)data, (const float *)w->data, (const int32_t *)pos_q->data + row, key_positions + key,
+                rs->nb[packed_heads ? 1 : 2]/sizeof(float), packed_heads ? 0 : 1, int(rs->ne[0]), uint32_t(w->ne[1] - 1)};
     };
 
     int int_type_k = int_type_k_in;
     auto work_buffer = work_buffer_in;
-    if (neq1 >= 8) {
+    // The no-mask padding path needs row-addressable K.
+    if (neq1 >= 8 && (mask || nek1%32 == 0)) {
         uint64_t row_size = 0;
         work_buffer = iqk_repack_k(int_type_k, Dk, nek1, nek2, nek3, stride_k, nbk2, nbk3, k, work_buffer_in, ith, nth, int_type_k, row_size);
         if (int_type_k != int_type_k_in) {
@@ -625,7 +602,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     // (especially when combining the results from the threads).
     // So, for now, making it work just for MLA (nek2 = 1).
     // I think it would also speed up things for GQA, but I'm leaving this for another day.
-    if (neq3 == 1 && rk2 > 1 && neq1 == 1 && nth >= 1 && nek1/32 > 1 && nek2 == 1 && !(table && sinks)) {
+    if (neq3 == 1 && rk2 > 1 && neq1 == 1 && nth >= 1 && nek1/32 > 1 && nek2 == 1 && !(rs && sinks)) {
         int nstep_k = nek1/32;
         if (nstep_k >= 4*nth) {
             int nstep_k_per_thread = (nstep_k + nth - 1)/nth;
@@ -747,14 +724,10 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
         }
     }
 
-    // GQA split-K for a few query tokens (2..7), e.g. MTP draft verification during decode.
-    // Same scheme as the single-token path below: KV is cut into chunks of nk rows per KV head,
-    // threads process chunks, then the partial results are combined per output row. Here each
-    // chunk is processed for every token with that token's mask row, so all rk2 query heads of a
-    // KV head share one pass over the chunk, and long contexts are split across all threads
-    // instead of one thread walking the whole KV cache per (head, token).
+    // GQA split-K for 2..7 query tokens (e.g. speculative decoding): same scheme as the
+    // single-token path below, each chunk is processed for every query token.
     // Must match the multi-token branch of iqk_fa_work_buffer_size.
-    if (iqk_fa_mt_split_enabled() && !table && neq3 == 1 && rk2 > 1 && rk2 == rv2 && neq1 >= 2 && neq1 <= 7 && nek2 > 1 && nek1/32 > 1 && nth >= 1) {
+    if (!rs && neq3 == 1 && rk2 > 1 && rk2 == rv2 && neq1 >= 2 && neq1 <= 7 && nek2 > 1 && nek1/32 > 1 && nth >= 1) {
         const size_t result_size_tok = (Dv + 16)*rk2*sizeof(float);
         const size_t result_size     = result_size_tok*neq1;
         const int max_nk = iqk_fa_split_k_max_nk(ggml_row_size(ggml_type(int_type_k_in), Dk) + ggml_row_size(ggml_type(int_type_v), Dv));

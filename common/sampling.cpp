@@ -528,38 +528,12 @@ static bool sampler_fast_globally_enabled() {
 
 #if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
 __attribute__((target("avx2")))
-static float sampler_fast_max_avx2(const float * x, int n) {
-    __m256 m = _mm256_set1_ps(-INFINITY);
-    int i = 0;
-    for (; i + 8 <= n; i += 8) m = _mm256_max_ps(m, _mm256_loadu_ps(x + i));
-    alignas(32) float t[8];
-    _mm256_store_ps(t, m);
-    float r = t[0];
-    for (int j = 1; j < 8; ++j) r = t[j] > r ? t[j] : r;
-    for (; i < n; ++i) r = x[i] > r ? x[i] : r;
-    return r;
-}
-
-__attribute__((target("avx2")))
 static int sampler_fast_count_ge_avx2(const float * x, int n, float thr) {
     const __m256 t = _mm256_set1_ps(thr);
     int c = 0, i = 0;
     for (; i + 8 <= n; i += 8) c += __builtin_popcount(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(x + i), t, _CMP_GE_OQ)));
     for (; i < n; ++i) c += x[i] >= thr;
     return c;
-}
-
-// first index with x[i] == v (v taken from x), -1 if none
-__attribute__((target("avx2")))
-static int sampler_fast_find_avx2(const float * x, int n, float v) {
-    const __m256 t = _mm256_set1_ps(v);
-    int i = 0;
-    for (; i + 8 <= n; i += 8) {
-        const int m = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(x + i), t, _CMP_EQ_OQ));
-        if (m) return i + __builtin_ctz(m);
-    }
-    for (; i < n; ++i) if (x[i] == v) return i;
-    return -1;
 }
 
 // indices of elements > thr in the block [i, i+8), as a bit mask
@@ -570,26 +544,23 @@ static int sampler_fast_gt_mask_avx2(const float * x, float thr) {
 static const bool sampler_fast_has_avx2 = __builtin_cpu_supports("avx2");
 #else
 static const bool sampler_fast_has_avx2 = false;
-static float sampler_fast_max_avx2(const float *, int) { return 0.0f; }
 static int   sampler_fast_count_ge_avx2(const float *, int, float) { return 0; }
 static int   sampler_fast_gt_mask_avx2(const float *, float) { return 0; }
-static int   sampler_fast_find_avx2(const float *, int, float) { return -1; }
 #endif
 
-// first index of the maximum (same result as std::max_element with operator< over id order)
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+__attribute__((target("avx2")))
+static bool common_sampler_speculative_top1_avx2(const float * logits, const int n_vocab, int & best_id, float & max_val); // below
+#endif
+
+// first index of the maximum (same result as std::max_element with operator< over id order);
+// AVX2: the single-pass top-1 of the speculative path (upstream #3022)
 static int sampler_fast_argmax(const float * x, int n) {
-    float m;
-    if (sampler_fast_has_avx2) {
-        m = sampler_fast_max_avx2(x, n);
-        return sampler_fast_find_avx2(x, n, m);
-    } else {
-        m = x[0];
-        for (int i = 1; i < n; ++i) m = x[i] > m ? x[i] : m;
-    }
-    for (int i = 0; i < n; ++i) {
-        if (x[i] == m) return i;
-    }
-    return -1;   // only with NaN everywhere
+#if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    int best = -1; float mx = 0.0f;
+    if (sampler_fast_has_avx2 && common_sampler_speculative_top1_avx2(x, n, best, mx)) return best;
+#endif
+    return (int) (std::max_element(x, x + n) - x);
 }
 
 // the k largest logits; false if the set or its order is not unique (equal values)
@@ -643,6 +614,8 @@ static int sampler_fast_mode(const common_sampler * cs, const llama_context * ct
     const common_params_sampling & p = cs->params;
     if (!cs->allow_fast_path || !sampler_fast_globally_enabled()) return 0;
     if (ctx_cfg || cs->grammar || cs->rbudget || cs->adapt_p_ctx || cs->server_biases) return 0;
+    // expiring biases can also change the sampling parameters (in prepare): full path
+    if (cs->elb_states.size() > cs->elb_idx) return 0;
     if (p.n_probs > 0 || p.mirostat != 0 || p.adaptive_target >= 0.0f) return 0;
     // active repetition penalties are applied by the fast path itself (window tokens only, 5.8)
     if (p.temp == 0.0f) return 1;
@@ -694,6 +667,43 @@ static llama_token_data_array llama_sampling_prepare_impl(struct common_sampler 
         struct llama_context * ctx_cfg, const int idx, bool grammar_first, std::vector<float> * original_logits,
         bool biases_applied = false);
 
+// A temp == 0 pick is the argmax of the logit row unless one of the steps below is active. They are
+// all the steps of llama_sampling_prepare_impl() and llama_sampling_sample_impl() that, on such a
+// call, change the logit row (params.logit_bias apart) or the candidates, or leave the candidates
+// to the caller. A new step of that kind has to be added here.
+static bool llama_sampling_greedy_from_logits(
+                  const struct common_sampler * ctx_sampling,
+                  const struct llama_context * ctx_cfg,
+                  bool grammar_first) {
+    const common_params_sampling & params = ctx_sampling->params;
+
+    if (params.temp != 0.0f) {
+        return false; // temp < 0 returns the probabilities, temp > 0 runs mirostat or the sampler queue
+    }
+    if (ctx_cfg != nullptr) {
+        return false; // guidance
+    }
+    if (ctx_sampling->elb_states.size() > ctx_sampling->elb_idx) {
+        return false; // expiring biases (they also change params)
+    }
+    if (ctx_sampling->server_biases != nullptr) {
+        return false; // server biases, added to the candidates
+    }
+    if (params.penalty_repeat != 1.0f || params.penalty_freq != 0.0f || params.penalty_present != 0.0f) {
+        return false; // penalties
+    }
+    if (ctx_sampling->grammar != nullptr) {
+        return false; // the grammar masks the candidates, or checks the pick and resamples
+    }
+    if (ctx_sampling->rbudget != nullptr &&
+        common_reasoning_budget_get_state(ctx_sampling->rbudget) == REASONING_BUDGET_FORCING) {
+        return false; // the reasoning budget masks the candidates while it forces its message
+    }
+    // the callers that read the candidates after the call: the token probabilities, and the
+    // speculative paths, which ask for the grammar first
+    return params.n_probs == 0 && !grammar_first;
+}
+
 static llama_token llama_sampling_sample_impl(
                   struct common_sampler * ctx_sampling,
                   struct llama_context * ctx_main,
@@ -712,9 +722,6 @@ static llama_token llama_sampling_sample_impl(
             float * lg = llama_get_logits_ith(ctx_main, idx);
             for (auto it = params.logit_bias.begin(); it != params.logit_bias.end(); it++) {
                 lg[it->first] += it->second;
-            }
-            if (ctx_sampling->elb_states.size() > ctx_sampling->elb_idx) {
-                common_expiring_logit_bias_apply(ctx_sampling, lg);
             }
             // repetition penalties: as in prepare, but written into the logits in place for the
             // selection below and restored afterwards (prepare leaves the logits unpenalized);
@@ -770,6 +777,21 @@ static llama_token llama_sampling_sample_impl(
             return llama_sampling_sample_full(ctx_sampling, ctx_main, ctx_cfg, idx, grammar_first, /*biases_applied=*/ true);
         }
     }
+    if (llama_sampling_greedy_from_logits(ctx_sampling, ctx_cfg, grammar_first)) {
+        // the logit bias is added in place, as llama_sampling_prepare_impl() does it; the
+        // n_vocab candidates are not built
+        float * logits = llama_get_logits_ith(ctx_main, idx);
+        for (auto it = params.logit_bias.begin(); it != params.logit_bias.end(); it++) {
+            logits[it->first] += it->second;
+        }
+        const llama_token id = llama_sample_token_greedy_logits(ctx_main, logits, llama_n_vocab(llama_get_model(ctx_main)));
+
+        // leave the pick as the only candidate, not the candidates of an earlier call
+        ctx_sampling->cur.assign(1, llama_token_data{id, logits[id], 0.0f});
+        ctx_sampling->cur_p = { ctx_sampling->cur.data(), ctx_sampling->cur.size(), false };
+
+        return id;
+    }
     return llama_sampling_sample_full(ctx_sampling, ctx_main, ctx_cfg, idx, grammar_first, /*biases_applied=*/ false);
 }
 
@@ -782,14 +804,17 @@ static llama_token llama_sampling_sample_full(
                   bool biases_applied) {
     const common_params_sampling & params = ctx_sampling->params;
 
+    std::vector<float> original_logits;
+    llama_sampling_prepare_impl(ctx_sampling, ctx_main, ctx_cfg, idx, /* grammar_first= */ grammar_first, &original_logits, biases_applied);
+
+    // read after llama_sampling_prepare(): an expiring sampling-parameter bias changes params there, and
+    // sampler_queue() reads params after it too
     const float   temp            = params.temp;
     const int     mirostat        = params.mirostat;
     const float   mirostat_tau    = params.mirostat_tau;
     const float   mirostat_eta    = params.mirostat_eta;
     const float   adaptive_target = params.adaptive_target;
 
-    std::vector<float> original_logits;
-    llama_sampling_prepare_impl(ctx_sampling, ctx_main, ctx_cfg, idx, /* grammar_first= */ grammar_first, &original_logits, biases_applied);
     // opt-in phase timing (LLAMA_PHASE_STATS): everything after prepare, until return
     struct chain_timer {
         int64_t t0;
@@ -956,7 +981,7 @@ static llama_token_data_array llama_sampling_prepare_impl(
         const llama_token nl_token = llama_token_nl(llama_get_model(ctx_main));
         const float nl_logit = nl_token != LLAMA_TOKEN_NULL ? logits[nl_token] : 0.0f;
 
-        // window tokens only: cur_p holds token i at index i (5.8, after upstream PR #3001)
+        // window tokens only: cur_p holds token i at index i (5.8; same scheme as upstream #3001)
         auto & pen = ctx_sampling->pen_entries;
         sampler_penalize_window(ctx_sampling, ctx_main, n_vocab, &cur_p.data[0].logit, sizeof(llama_token_data), pen);
         for (const auto & td : pen) {
@@ -1518,25 +1543,36 @@ common_grammar_trigger common_grammar_trigger::from_json(const json& in) {
 #if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
 __attribute__((target("avx2")))
 static bool common_sampler_speculative_top1_avx2(const float * logits, const int n_vocab, int & best_id, float & max_val) {
-    if (n_vocab < 8) {
+    if (n_vocab < 16) {
         return false;
     }
 
-    __m256  max_v = _mm256_loadu_ps(logits);
-    __m256i id_v  = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    __m256 max_v1 = _mm256_loadu_ps(logits);
+    __m256 max_v2 = _mm256_loadu_ps(logits + 8);
+    __m256i id_v1 = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    __m256i id_v2 = _mm256_add_epi32(id_v1, _mm256_set1_epi32(8));
+    const __m256i step = _mm256_set1_epi32(16);
+    __m256i cur_id1 = _mm256_add_epi32(id_v1, step);
+    __m256i cur_id2 = _mm256_add_epi32(id_v2, step);
 
-    const __m256i step = _mm256_set1_epi32(8);
-    __m256i cur_id = _mm256_add_epi32(id_v, step);
+    int i = 16;
+    for (; i + 15 < n_vocab; i += 16) {
+        const __m256 x1 = _mm256_loadu_ps(logits + i);
+        const __m256 x2 = _mm256_loadu_ps(logits + i + 8);
+        const __m256 gt_max1 = _mm256_cmp_ps(x1, max_v1, _CMP_GT_OQ);
+        const __m256 gt_max2 = _mm256_cmp_ps(x2, max_v2, _CMP_GT_OQ);
 
-    int i = 8;
-    for (; i + 7 < n_vocab; i += 8) {
-        const __m256 x = _mm256_loadu_ps(logits + i);
-        const __m256 gt_max = _mm256_cmp_ps(x, max_v, _CMP_GT_OQ);
-
-        max_v = _mm256_blendv_ps(max_v, x, gt_max);
-        id_v  = _mm256_blendv_epi8(id_v, cur_id, _mm256_castps_si256(gt_max));
-        cur_id = _mm256_add_epi32(cur_id, step);
+        max_v1 = _mm256_blendv_ps(max_v1, x1, gt_max1);
+        max_v2 = _mm256_blendv_ps(max_v2, x2, gt_max2);
+        id_v1  = _mm256_blendv_epi8(id_v1, cur_id1, _mm256_castps_si256(gt_max1));
+        id_v2  = _mm256_blendv_epi8(id_v2, cur_id2, _mm256_castps_si256(gt_max2));
+        cur_id1 = _mm256_add_epi32(cur_id1, step);
+        cur_id2 = _mm256_add_epi32(cur_id2, step);
     }
+
+    auto gt_max = _mm256_cmp_ps(max_v2, max_v1, _CMP_GT_OQ);
+    auto max_v = _mm256_blendv_ps(max_v1, max_v2, gt_max);
+    auto id_v  = _mm256_blendv_epi8(id_v1, id_v2, _mm256_castps_si256(gt_max));
 
     alignas(32) float max_buf[8];
     alignas(32) int id_buf[8];
@@ -1548,13 +1584,16 @@ static bool common_sampler_speculative_top1_avx2(const float * logits, const int
 
     for (int j = 1; j < 8; ++j) {
         if (max_buf[j] > max_val) {
-            max_val = max_buf[j]; best_id = id_buf[j];
+            max_val = max_buf[j];
+            best_id = id_buf[j];
+        } else if (max_buf[j] == max_val) {
+            best_id = std::min(best_id, id_buf[j]);
         }
     }
     for (; i < n_vocab; ++i) {
-
         if (logits[i] > max_val) {
-            max_val = logits[i]; best_id = i;
+            max_val = logits[i];
+            best_id = i;
         }
     }
     return true;
