@@ -3245,6 +3245,9 @@ struct ggml_compute_state_shared {
     atomic_int current_chunk; // currently processing chunk during mul_mat, shared between all the threads
 
     enum ggml_status ec;
+
+    // per-node chunk counters for node-owned expert rows (GGML_NUMA_OWNER_SPLIT bit 2), one cache line each
+    struct { atomic_int v; char pad[64 - sizeof(atomic_int)]; } node_chunk[GGML_NUMA_MAX_NODES];
 };
 
 struct ggml_compute_state {
@@ -6180,16 +6183,22 @@ static bool ggml_numa_owner_eligible(const struct ggml_tensor * w) {
 // which does not establish ownership for every prefill path. Local shapes can change IQK kernel selection,
 // so numerical equivalence and performance must be checked with this option enabled.
 // Returns false (and leaves the outputs alone) when the split does not apply.
+// GGML_NUMA_OWNER_SPLIT is a bit mask: 1 = dense small batches (this function), 2 = MoE experts
+// (ggml_numa_owner_experts). 3 = both.
 static atomic_int g_numa_owner_split = -1;
+static int ggml_numa_owner_mode(void) {
+    int mode = atomic_load_explicit(&g_numa_owner_split, memory_order_relaxed);
+    if (mode < 0) {
+        const char * e = getenv("GGML_NUMA_OWNER_SPLIT");
+        mode = e ? MAX(0, atoi(e)) & 3 : 0;
+        atomic_store_explicit(&g_numa_owner_split, mode, memory_order_relaxed);
+    }
+    return mode;
+}
+
 static bool ggml_numa_owner_range(const struct ggml_tensor * w, int64_t ncols, int64_t nbatch, int ith, int nth,
                                   int64_t * row0, int64_t * row1, int * ith_n, int * nth_n) {
-    int enabled = atomic_load_explicit(&g_numa_owner_split, memory_order_relaxed);
-    if (enabled < 0) {
-        const char * e = getenv("GGML_NUMA_OWNER_SPLIT");
-        enabled = e && atoi(e) > 0;
-        atomic_store_explicit(&g_numa_owner_split, enabled, memory_order_relaxed);
-    }
-    if (!enabled || ncols >= 32 || nbatch != 1 || nth < 2) return false;
+    if (!(ggml_numa_owner_mode() & 1) || ncols >= 32 || nbatch != 1 || nth < 2) return false;
     if (!ggml_numa_mirror_active() || ggml_numa_node_count() != 2) return false;
     if (!ggml_numa_owner_eligible(w) || w->ne[1] % 32 != 0) return false;
     const int node = ggml_numa_node_for_thread(ith, nth);
@@ -6214,6 +6223,35 @@ static void ggml_numa_owner_thread_rows(int64_t row0, int64_t row1, int64_t unit
     const int64_t units = (row1 - row0) / unit;
     *first = row0 + unit * (units * ith / nth);
     *last  = row0 + unit * (units * (ith + 1) / nth);
+}
+
+// Node-owned expert rows (GGML_NUMA_OWNER_SPLIT bit 2, roadmap 4.5 / M2). With a weight mirror on two nodes,
+// every expert's rows are split at B = ggml_numa_owner_boundary(rows) (per half for merged gate/up: the
+// caller passes the half's row count, so matching gate and up rows stay together). Each node's threads then
+// take only their node's row chunks of the active experts from a per-node counter: dynamic scheduling inside
+// a node, no stealing across nodes. Graph synchronization is unchanged. Applies in prompt processing and
+// decode alike (the expert chunking path). A declined owned IQK kernel aborts rather than entering
+// a team-wide fallback barrier after idle workers have returned. Non-IQK builds keep their old dispatch.
+// Returns false when the split does not apply; else the thread's node, its index and count within
+// the node, and the thread count
+// of every node (for the counters' start values).
+static bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, int ith, int nth,
+                                    int * node, int * ith_n, int * nth_n, int nth_node[2]) {
+    if (!(ggml_numa_owner_mode() & 2) || nth < 2) return false;
+    if (!ggml_numa_mirror_active() || ggml_numa_node_count() != 2) return false;
+    if (rows < 64 || rows % 32 != 0 || ggml_numa_tensor_data(w, 0) == ggml_numa_tensor_data(w, 1)) return false;
+    nth_node[0] = nth_node[1] = 0;
+    int t0 = -1;
+    const int my = ggml_numa_node_for_thread(ith, nth);
+    for (int t = 0; t < nth; ++t) {
+        const int k = ggml_numa_node_for_thread(t, nth);
+        if (k < 0 || k > 1) return false;
+        nth_node[k]++;
+        if (k == my && t0 < 0) t0 = t;
+    }
+    if (!nth_node[0] || !nth_node[1]) return false;
+    *node = my; *ith_n = ith - t0; *nth_n = nth_node[my];
+    return true;
 }
 
 bool ggml_phase_request_mode(void);
@@ -6333,7 +6371,8 @@ static void ggml_ngd_push(uintptr_t lo, uintptr_t hi, uintptr_t slab, int t, int
 void ggml_numa_guard_audit_add(const struct ggml_tensor * tensor) {
     if (!ggml_numa_guard_audit_enabled() || g_ngd_armed || !tensor) return;
     g_ngd_page = ggml_numa_page_size();
-    if (ggml_n_dims(tensor) < 2 || tensor->ne[1] < GGML_NGD_ROWS_MIN || tensor->ne[3] != 1) return;
+    if (ggml_n_dims(tensor) < 2 || tensor->ne[3] != 1) return;
+    if (tensor->ne[1] < (tensor->ne[2] > 1 ? 64 : GGML_NGD_ROWS_MIN)) return;   // expert stacks: per-expert rows
     if (ggml_nbytes(tensor) < (1u << 20)) return;   // small in bytes (e.g. ssm_conv1d): stays mirrored
     if (strstr(tensor->name, "token_embd")) return;
     // MoE expert tensors only with GGML_NUMA_GUARD_AUDIT_TENSORS=all: today's dispatch hands any expert
@@ -6404,16 +6443,19 @@ void ggml_numa_guard_audit_arm(void) {
     sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGSEGV, &sa, &g_ngd_old) != 0) GGML_ABORT("NUMA guard audit sigaction failed");
-    uint64_t bytes = 0; int64_t failed = 0;
+    uint64_t bytes = 0; int64_t failed = 0, expert_ranges = 0;
     for (int64_t i = 0; i < g_ngd_nrng; ++i) {
+        const struct ggml_ngd_tensor * t = &g_ngd_t[g_ngd_rng[i].t];
+        if (t->slabs > 1 && strstr(t->name, "_exps")) ++expert_ranges;
         if (mprotect((void *) g_ngd_rng[i].lo, g_ngd_rng[i].hi - g_ngd_rng[i].lo, PROT_NONE) != 0) failed++;
         else bytes += g_ngd_rng[i].hi - g_ngd_rng[i].lo;
     }
     if (failed) GGML_ABORT("NUMA guard audit mprotect failed while arming");
     g_ngd_armed = 1;
     fprintf(stderr, "ggml: NUMA guard audit armed: %d tensors, %lld ranges, %.2f GiB guarded (%lld mprotect failures), "
-                    "report every %d graphs or per request window\n",
-            g_ngd_nt, (long long) g_ngd_nrng, bytes / 1073741824.0, (long long) failed, g_ngd_every);
+                    "report every %d graphs or per request window; expert ranges: %lld\n",
+            g_ngd_nt, (long long) g_ngd_nrng, bytes / 1073741824.0, (long long) failed, g_ngd_every,
+            (long long) expert_ranges);
 }
 
 // single-threaded between graphs
@@ -21069,14 +21111,60 @@ static void ggml_compute_forward_mul_mat_id(
         }
     }
 
+    // node-owned expert rows (see ggml_numa_owner_experts): this node's rows and its own chunk counter
+    int own_node = 0, own_ith = ith, own_nth = nth, own_nthn[2] = { 0, 0 };
+    const bool own_x = ggml_numa_owner_experts(src0, ne01, ith, nth, &own_node, &own_ith, &own_nth, own_nthn);
+
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
+        if (own_x) {
+            atomic_store(&params->shared->node_chunk[0].v, own_nthn[0]);
+            atomic_store(&params->shared->node_chunk[1].v, own_nthn[1]);
+        }
     }
 
     ggml_barrier(params->shared);
 
 #if GGML_USE_IQK_MULMAT
 #if defined GGML_EXPERT_CHUNKING
+    if (own_x && ne13 == 1 && dst->type == GGML_TYPE_F32) {
+        const void * wdata_mm    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+        const size_t row_size_mm = ggml_row_size(vec_dot_type, ne10);
+        const int64_t B   = ggml_numa_owner_boundary(ne01);
+        const int64_t r0  = own_node == 0 ? 0 : B;
+        const int64_t nrx = own_node == 0 ? B : ne01 - B;
+        const int chunks_per_expert = MAX(1, MIN(own_nth, (int)(nrx / 32)));
+
+        int total_chunks = 0;
+        for (int a = 0; a < n_as; a++) {
+            if (matrix_row_counts[a] > 0) total_chunks += chunks_per_expert;
+        }
+
+        int chunk_id = own_ith;
+        while (chunk_id < total_chunks) {
+            int acc = 0, cur_a = -1, local_chunk = 0;
+            for (int a = 0; a < n_as; a++) {
+                if (matrix_row_counts[a] == 0) continue;
+                if (chunk_id < acc + chunks_per_expert) { cur_a = a; local_chunk = chunk_id - acc; break; }
+                acc += chunks_per_expert;
+            }
+            GGML_ASSERT(cur_a >= 0);
+            const char * src0_cur = src0_data + cur_a*nb02 + r0*nb01;
+            if (!iqk_mul_mat_moe(nrx, matrix_row_counts[cur_a], ne00, ne11,
+                        src0->type, src0_cur, nb01,
+                        vec_dot_type, (const char *)wdata_mm, row_size_mm,
+                        (float *)dst->data + r0, nb1, nb2,
+                        matrix_rows + cur_a*ne12, local_chunk, chunks_per_expert)) {
+                // Idle workers may already have returned, so they cannot join the legacy
+                // fallback barrier. Match the fused owned path's fail-fast policy.
+                GGML_ABORT("NUMA owner split: expert IQK kernel unavailable for %s; disable bit 2 to use legacy fallback",
+                           ggml_type_name(src0->type));
+            }
+
+            chunk_id = atomic_fetch_add(&params->shared->node_chunk[own_node].v, 1);
+        }
+        return;
+    }
     if (ne13 == 1 && dst->type == GGML_TYPE_F32) {
         const void * wdata_mm    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size_mm = ggml_row_size(vec_dot_type, ne10);
@@ -21325,7 +21413,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     GGML_ASSERT(ne13 == 1);
 
     const size_t nb41 = up_b ? up_b->nb[1] : 0;
-    const size_t nb51 = up_b && gate_b ? gate_b->nb[1] : 0;
+    const size_t nb51 = gate_b ? gate_b->nb[1] : 0;
 
     // row groups
     const int n_ids = ids->ne[0]; // n_expert_used
@@ -21417,8 +21505,20 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 
 #if defined GGML_EXPERT_CHUNKING
 
+    const int64_t nr0_base = src0_2 ? ne01 : ne01/2;
+    // node-owned expert rows: boundary on the rows of one half (gate and up), see ggml_numa_owner_experts
+    int own_node = 0, own_ith = ith, own_nth = nth, own_nthn[2] = { 0, 0 };
+    const bool own_x = ggml_numa_owner_experts(src0_1, nr0_base, ith, nth, &own_node, &own_ith, &own_nth, own_nthn);
+    const int64_t own_B  = own_x ? ggml_numa_owner_boundary(nr0_base) : 0;
+    const int64_t own_r0 = own_x && own_node == 1 ? own_B : 0;
+    const int64_t own_nr = !own_x ? nr0_base : own_node == 0 ? own_B : nr0_base - own_B;
+
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
+        if (own_x) {
+            atomic_store(&params->shared->node_chunk[0].v, own_nthn[0]);
+            atomic_store(&params->shared->node_chunk[1].v, own_nthn[1]);
+        }
     }
 
     ggml_barrier(params->shared);
@@ -21429,9 +21529,8 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 
     const void * wdata_ug    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
     const size_t row_size_ug = ggml_row_size(vec_dot_type, ne10);
-    const int64_t nr0_base = src0_2 ? ne01 : ne01/2;
 
-    const int chunks_per_expert_ug = MAX(1, MIN(nth, (int)(nr0_base / 32)));
+    const int chunks_per_expert_ug = MAX(1, MIN(own_nth, (int)(own_nr / 32)));
 
     int total_chunks_ug = 0;
     for (int a = 0; a < n_as; a++) {
@@ -21440,7 +21539,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 
     int last_a = 0;
     int last_acc = 0;
-    int chunk_id_ug = ith;
+    int chunk_id_ug = own_ith;
     while (chunk_id_ug < total_chunks_ug) {
         int acc = last_acc, cur_a = -1, local_chunk = 0;
         for (int a = last_a; a < n_as; a++) {
@@ -21474,14 +21573,21 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
             }
         }
 
-        if (!iqk_moe_fused_up_gate(nr0_base, matrix_row_counts[cur_a], ne00, ne11, dst->op_params[0],
+        if (own_x) {   // this node's rows of both halves (and of the biases), output rows to match
+            src0_1_cur += own_r0*nb01;
+            src0_2_cur += own_r0*nb01;
+            if (up_b_cur)   up_b_cur   += own_r0*sizeof(float);
+            if (gate_b_cur) gate_b_cur += own_r0*sizeof(float);
+        }
+        if (!iqk_moe_fused_up_gate(own_nr, matrix_row_counts[cur_a], ne00, ne11, dst->op_params[0],
                             type, src0_1_cur, src0_2_cur, nb01,
                             vec_dot_type, (const char *)wdata_ug, row_size_ug,
                             up_b_cur, gate_b_cur,
-                            (float *)dst->data, nb1, nb2,
+                            (float *)dst->data + own_r0, nb1, nb2,
                             matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, chunks_per_expert_ug)) GGML_ABORT("fatal error");
 
-        chunk_id_ug = atomic_fetch_add(&params->shared->current_chunk, 1);
+        chunk_id_ug = own_x ? atomic_fetch_add(&params->shared->node_chunk[own_node].v, 1)
+                            : atomic_fetch_add(&params->shared->current_chunk, 1);
     }
 
 #else
@@ -33555,6 +33661,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.abort_callback_data     =*/ NULL,
         /*.current_chunk           =*/ 0,
         /*.ec                      =*/ GGML_STATUS_SUCCESS,
+        /*.node_chunk              =*/ {{ 0 }},
     };
 
 #ifdef GGML_USE_OPENMP
