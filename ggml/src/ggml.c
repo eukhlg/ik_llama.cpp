@@ -6159,6 +6159,314 @@ static inline void * ggml_numa_tensor_data(const struct ggml_tensor * t, int nod
     return t->data;
 }
 
+bool ggml_phase_request_mode(void);
+
+// ---------------------------------------------------------------------------
+// NUMA guard audit (roadmap 4.3, diagnostic only): GGML_NUMA_GUARD_AUDIT=<N>, with a weight mirror.
+// Checks the planned node ownership of weight rows against what the kernels actually read. Rule:
+// one boundary per tensor, independent of path and thread count, B = half the rows rounded down to
+// a multiple of 16 (fits 4-row and 16-row interleaved layouts); node 0 owns rows [0, B), node 1 the
+// rest. Merged up/gate expert tensors ("gate_up_exps") apply the rule to each half. Every expert
+// slab of a 3D tensor follows the same rows. Eligible: mirrored weights with >= 768 rows and at
+// least 2 dims, except the token embedding (rows follow tokens); small tensors stay mirrored. MoE
+// expert tensors ("_exps") only with GGML_NUMA_GUARD_AUDIT_TENSORS=all (dense tensors by default).
+// On each node's copy, whole pages outside that node's rows are mapped PROT_NONE (pages that
+// straddle a boundary stay open). A read there faults; the handler records tensor, copy node,
+// reader node, op, token bucket and graph class, opens the page and the instruction is retried.
+// Opened pages are closed again after each graph. Only first-fault samples are attributed;
+// concurrent faults can duplicate samples. Faults at any other address go to the previous handler. Slow, and it splits huge pages: diagnostic only.
+// A report (counts since the last one) is printed with each request window (LLAMA_PHASE_STATS=req)
+// or every N graphs otherwise.
+#if defined(__gnu_linux__)
+#include <sys/syscall.h>   // SYS_mprotect for the fault handler
+#define GGML_NGD_ROWS_MIN  768
+#define GGML_NGD_MAX_OPEN  (1 << 20)
+#define GGML_NGD_NB        5      // token buckets: 1, 2-4, 5-31, >= 32, unknown
+#define GGML_NGD_NC        2      // graph class: main, small (< 200 nodes; not proof of draft execution)
+struct ggml_ngd_range { uintptr_t lo, hi, slab; int32_t t, node; };
+struct ggml_ngd_tensor {
+    char      name[GGML_MAX_NAME];
+    int64_t   rows, slabs;
+    size_t    nb1;
+    int64_t   boundary;           // B (per half for merged tensors)
+    int       merged;
+    atomic_llong cnt[2][3][GGML_NGD_NB][GGML_NGD_NC];   // [copy node][worker node or outside=2][bucket][class]
+    atomic_llong row_min[2], row_max[2];                 // faulting rows per copy node (within a slab)
+    atomic_int op_seen[2];         // sampled op per copy node (+1, 0 = none)
+};
+static int                      g_ngd_every = -1;   // -1: env not read, 0: off
+static int                      g_ngd_armed = 0;
+static struct ggml_ngd_range  * g_ngd_rng = NULL;
+static int64_t                  g_ngd_nrng = 0, g_ngd_caprng = 0;
+static struct ggml_ngd_tensor * g_ngd_t = NULL;
+static int                      g_ngd_nt = 0, g_ngd_capt = 0;
+static uintptr_t              * g_ngd_open = NULL;
+static atomic_int               g_ngd_nopen = 0;
+static atomic_llong             g_ngd_faults = 0, g_ngd_overflow = 0;
+static int64_t                  g_ngd_graphs = 0, g_ngd_reprotected = 0;
+static size_t                   g_ngd_page = 4096;
+static struct sigaction         g_ngd_old;
+static GGML_THREAD_LOCAL const struct ggml_tensor * tl_ngd_node = NULL;   // node being computed
+static GGML_THREAD_LOCAL int    tl_ngd_reader = 0;                          // this worker's node
+static GGML_THREAD_LOCAL int    tl_ngd_class  = 0;
+
+bool ggml_numa_guard_audit_enabled(void) {
+    if (g_ngd_every < 0) {
+        const char * e = getenv("GGML_NUMA_GUARD_AUDIT");
+        g_ngd_every = e ? MAX(0, atoi(e)) : 0;
+    }
+    return g_ngd_every > 0 && ggml_numa_mirror_active() && ggml_numa_node_count() == 2;
+}
+
+static int ggml_ngd_bucket(const struct ggml_tensor * n) {
+    if (!n) return 4;
+    const int64_t tok = (n->op == GGML_OP_MUL_MAT_ID || n->op == GGML_OP_MOE_FUSED_UP_GATE) ? n->ne[2] : n->ne[1];
+    return tok <= 1 ? 0 : tok <= 4 ? 1 : tok < 32 ? 2 : 3;
+}
+
+static void ggml_ngd_handler(int sig, siginfo_t * si, void * uc) {
+    (void) uc;
+    const int saved_errno = errno;
+    const uintptr_t a = (uintptr_t) si->si_addr;
+    int64_t lo = 0, hi = g_ngd_nrng - 1, f = -1;
+    while (lo <= hi) {   // ranges sorted by lo, disjoint
+        const int64_t m = (lo + hi) / 2;
+        if (a < g_ngd_rng[m].lo) hi = m - 1; else if (a >= g_ngd_rng[m].hi) lo = m + 1; else { f = m; break; }
+    }
+    if (f < 0 || sig != SIGSEGV || si->si_code != SEGV_ACCERR) {   // not ours: hand over, the instruction faults again
+        sigaction(SIGSEGV, &g_ngd_old, NULL);
+        return;
+    }
+    const struct ggml_ngd_range * r = &g_ngd_rng[f];
+    struct ggml_ngd_tensor * t = &g_ngd_t[r->t];
+    const int rd = tl_ngd_node ? (tl_ngd_reader & 1) : 2;
+    atomic_fetch_add_explicit(&t->cnt[r->node][rd][ggml_ngd_bucket(tl_ngd_node)][tl_ngd_class & 1], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_ngd_faults, 1, memory_order_relaxed);
+    const long long row = (long long) ((a - r->slab) / t->nb1);
+    long long cur = atomic_load_explicit(&t->row_min[r->node], memory_order_relaxed);
+    while (row < cur && !atomic_compare_exchange_weak(&t->row_min[r->node], &cur, row)) { }
+    cur = atomic_load_explicit(&t->row_max[r->node], memory_order_relaxed);
+    while (row > cur && !atomic_compare_exchange_weak(&t->row_max[r->node], &cur, row)) { }
+    int unseen = 0;
+    if (tl_ngd_node) atomic_compare_exchange_strong(&t->op_seen[r->node], &unseen, (int) tl_ngd_node->op + 1);
+    const uintptr_t page = a & ~(uintptr_t) (g_ngd_page - 1);
+    if (syscall(SYS_mprotect, (void *) page, g_ngd_page, PROT_READ | PROT_WRITE) != 0) _exit(125);
+    const int k = atomic_fetch_add_explicit(&g_ngd_nopen, 1, memory_order_relaxed);
+    if (k < GGML_NGD_MAX_OPEN) g_ngd_open[k] = page;
+    else atomic_fetch_add_explicit(&g_ngd_overflow, 1, memory_order_relaxed);   // triggers full re-protection at graph end
+    errno = saved_errno;
+}
+
+static void ggml_ngd_push(uintptr_t lo, uintptr_t hi, uintptr_t slab, int t, int node) {
+    lo = (lo + g_ngd_page - 1) & ~(uintptr_t) (g_ngd_page - 1);   // whole pages inside the rows only
+    hi = hi & ~(uintptr_t) (g_ngd_page - 1);
+    if (lo >= hi) return;
+    if (g_ngd_nrng == g_ngd_caprng) {
+        const int64_t cap = g_ngd_caprng ? 2*g_ngd_caprng : 4096;
+        struct ggml_ngd_range * nr = (struct ggml_ngd_range *) realloc(g_ngd_rng, (size_t) cap * sizeof(*nr));
+        if (!nr) GGML_ABORT("NUMA guard audit range allocation failed");
+        g_ngd_rng = nr; g_ngd_caprng = cap;
+    }
+    g_ngd_rng[g_ngd_nrng++] = (struct ggml_ngd_range) { lo, hi, slab, t, node };
+}
+
+void ggml_numa_guard_audit_add(const struct ggml_tensor * tensor) {
+    if (!ggml_numa_guard_audit_enabled() || g_ngd_armed || !tensor) return;
+    g_ngd_page = ggml_numa_page_size();
+    if (ggml_n_dims(tensor) < 2 || tensor->ne[1] < GGML_NGD_ROWS_MIN || tensor->ne[3] != 1) return;
+    if (strstr(tensor->name, "token_embd")) return;
+    // MoE expert tensors only with GGML_NUMA_GUARD_AUDIT_TENSORS=all: today's dispatch hands any expert
+    // chunk to either node, so in prompt processing they would fault on most of their pages per graph
+    const char * sel = getenv("GGML_NUMA_GUARD_AUDIT_TENSORS");
+    if (!(sel && strcmp(sel, "all") == 0) && strstr(tensor->name, "_exps")) return;
+    if (ggml_numa_tensor_data(tensor, 0) == tensor->data && ggml_numa_tensor_data(tensor, 1) == tensor->data) return;   // not mirrored
+    if (g_ngd_nt == g_ngd_capt) {
+        const int cap = g_ngd_capt ? 2*g_ngd_capt : 256;
+        struct ggml_ngd_tensor * nt = (struct ggml_ngd_tensor *) realloc(g_ngd_t, (size_t) cap * sizeof(*nt));
+        if (!nt) GGML_ABORT("NUMA guard audit tensor allocation failed");
+        g_ngd_t = nt; g_ngd_capt = cap;
+    }
+    const int id = g_ngd_nt++;
+    struct ggml_ngd_tensor * t = &g_ngd_t[id];
+    memset(t, 0, sizeof(*t));
+    snprintf(t->name, sizeof(t->name), "%s", tensor->name);
+    t->rows   = tensor->ne[1];
+    t->slabs  = tensor->ne[2];
+    t->nb1    = tensor->nb[1];
+    t->merged = strstr(tensor->name, "gate_up_exps") != NULL || strstr(tensor->name, "up_gate_exps") != NULL;
+    const int64_t half = t->merged ? t->rows / 2 : t->rows;
+    t->boundary = (half / 2) / 16 * 16;
+    for (int c = 0; c < 2; ++c) {
+        atomic_init(&t->row_min[c], LLONG_MAX); atomic_init(&t->row_max[c], -1); atomic_init(&t->op_seen[c], 0);
+        for (int r = 0; r < 3; ++r) for (int b = 0; b < GGML_NGD_NB; ++b) for (int g = 0; g < GGML_NGD_NC; ++g)
+            atomic_init(&t->cnt[c][r][b][g], 0);
+    }
+    for (int node = 0; node < 2; ++node) {
+        const uintptr_t base = (uintptr_t) ggml_numa_tensor_data(tensor, node);
+        for (int64_t sl = 0; sl < t->slabs; ++sl) {
+            const uintptr_t slab = base + (uintptr_t) sl * tensor->nb[2];
+            for (int h = 0; h < (t->merged ? 2 : 1); ++h) {
+                const int64_t r0 = h * half;
+                // node 0 is denied [B, half), node 1 is denied [0, B), both within each half
+                const int64_t g0 = node == 0 ? r0 + t->boundary : r0;
+                const int64_t g1 = node == 0 ? r0 + half        : r0 + t->boundary;
+                ggml_ngd_push(slab + (uintptr_t) g0 * t->nb1, slab + (uintptr_t) g1 * t->nb1, slab, id, node);
+            }
+        }
+    }
+}
+
+static int ggml_ngd_cmp(const void * x, const void * y) {
+    const uintptr_t a = ((const struct ggml_ngd_range *) x)->lo, b = ((const struct ggml_ngd_range *) y)->lo;
+    return a < b ? -1 : a > b;
+}
+
+void ggml_numa_guard_audit_arm(void) {
+    if (!ggml_numa_guard_audit_enabled() || g_ngd_armed || g_ngd_nrng == 0) return;
+    g_ngd_page = ggml_numa_page_size();
+    qsort(g_ngd_rng, (size_t) g_ngd_nrng, sizeof(*g_ngd_rng), ggml_ngd_cmp);
+    for (int64_t i = 1; i < g_ngd_nrng; ++i) {
+        if (g_ngd_rng[i].lo < g_ngd_rng[i - 1].hi) {
+            fprintf(stderr, "ggml: NUMA guard audit: overlapping ranges (%s / %s), not armed\n",
+                    g_ngd_t[g_ngd_rng[i - 1].t].name, g_ngd_t[g_ngd_rng[i].t].name);
+            return;
+        }
+    }
+    g_ngd_open = (uintptr_t *) calloc(GGML_NGD_MAX_OPEN, sizeof(uintptr_t));
+    if (!g_ngd_open) GGML_ABORT("NUMA guard audit page allocation failed");
+    if (!atomic_is_lock_free(&g_ngd_faults) || !atomic_is_lock_free(&g_ngd_nopen)) {
+        GGML_ABORT("NUMA guard audit requires lock-free signal-handler atomics");
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_sigaction = ggml_ngd_handler;
+    sa.sa_flags = SA_SIGINFO;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGSEGV, &sa, &g_ngd_old) != 0) GGML_ABORT("NUMA guard audit sigaction failed");
+    uint64_t bytes = 0; int64_t failed = 0;
+    for (int64_t i = 0; i < g_ngd_nrng; ++i) {
+        if (mprotect((void *) g_ngd_rng[i].lo, g_ngd_rng[i].hi - g_ngd_rng[i].lo, PROT_NONE) != 0) failed++;
+        else bytes += g_ngd_rng[i].hi - g_ngd_rng[i].lo;
+    }
+    if (failed) GGML_ABORT("NUMA guard audit mprotect failed while arming");
+    g_ngd_armed = 1;
+    fprintf(stderr, "ggml: NUMA guard audit armed: %d tensors, %lld ranges, %.2f GiB guarded (%lld mprotect failures), "
+                    "report every %d graphs or per request window\n",
+            g_ngd_nt, (long long) g_ngd_nrng, bytes / 1073741824.0, (long long) failed, g_ngd_every);
+}
+
+// single-threaded between graphs
+static void ggml_ngd_print_reset(void) {
+    if (!g_ngd_armed) return;
+    static const char * bname[GGML_NGD_NB] = { "1", "2-4", "5-31", ">=32", "unknown" };
+    static const char * cname[GGML_NGD_NC] = { "main", "small" };
+    const long long nf = atomic_load(&g_ngd_faults);
+    fprintf(stderr, "\n=== NUMA guard audit: %lld graphs, %lld protection faults since previous report (%.1f per graph), %lld open-list overflows (coverage invalid for this window) ===\n",
+            (long long) g_ngd_graphs, nf, g_ngd_graphs ? (double) nf / g_ngd_graphs : 0.0, (long long) atomic_load(&g_ngd_overflow));
+    fprintf(stderr, "rule: node 0 owns rows [0, B), node 1 [B, rows); B = rows/2 rounded down to 16 (per half for gate_up_exps)\n"
+                    "class = tensor name without blk.<n>.; copy = node whose copy was read, reader = assigned worker node (2 = outside compute);\n"
+                    "bucket = op tokens (unknown outside compute); graph = main or small (< 200 nodes; heuristic only)\n");
+    fprintf(stderr, "  First-fault sampling: subsequent readers of an open page are invisible until graph end; counts are not unique pages.\n"
+                    "  Boundary pages and excluded tensors are unguarded; zero faults do not prove ownership.\n"
+                    "  Counts include prefill and activity since the previous report, not just the generation timing window.\n"
+                    "  Sample op and physical row range aggregate all buckets/readers per copy; graph is unspecified outside compute.\n");
+    // group by class name
+    char (*done)[GGML_MAX_NAME] = calloc((size_t) g_ngd_nt, sizeof(*done));
+    if (!done) GGML_ABORT("NUMA guard audit report allocation failed");
+    int nd = 0;
+    int any = 0;
+    for (int i = 0; i < g_ngd_nt; ++i) {
+        const char * nm = g_ngd_t[i].name;
+        const char * cls = (strncmp(nm, "blk.", 4) == 0 && strchr(nm + 4, '.')) ? strchr(nm + 4, '.') + 1 : nm;
+        int seen = 0;
+        for (int j = 0; j < nd; ++j) if (strcmp(done[j], cls) == 0) { seen = 1; break; }
+        if (seen) continue;
+        snprintf(done[nd++], GGML_MAX_NAME, "%s", cls);
+        long long c[2][3][GGML_NGD_NB][GGML_NGD_NC]; memset(c, 0, sizeof(c));
+        long long rmin[2] = { LLONG_MAX, LLONG_MAX }, rmax[2] = { -1, -1 };
+        int ntens = 0, op[2] = { 0, 0 };
+        int64_t rows = 0, bnd = 0, merged = 0;
+        for (int k = i; k < g_ngd_nt; ++k) {
+            const char * nk = g_ngd_t[k].name;
+            const char * ck = (strncmp(nk, "blk.", 4) == 0 && strchr(nk + 4, '.')) ? strchr(nk + 4, '.') + 1 : nk;
+            if (strcmp(ck, cls) != 0) continue;
+            struct ggml_ngd_tensor * t = &g_ngd_t[k];
+            ntens++; rows = t->rows; bnd = t->boundary; merged = t->merged;
+            for (int a = 0; a < 2; ++a) for (int b = 0; b < 3; ++b) for (int q = 0; q < GGML_NGD_NB; ++q) for (int g = 0; g < GGML_NGD_NC; ++g) {
+                c[a][b][q][g] += atomic_load(&t->cnt[a][b][q][g]);
+                atomic_store(&t->cnt[a][b][q][g], 0);
+            }
+            for (int a = 0; a < 2; ++a) {
+                const long long lo = atomic_load(&t->row_min[a]), hi = atomic_load(&t->row_max[a]);
+                if (lo < rmin[a]) rmin[a] = lo;
+                if (hi > rmax[a]) rmax[a] = hi;
+                if (!op[a] && atomic_load(&t->op_seen[a])) op[a] = atomic_load(&t->op_seen[a]);
+                atomic_store(&t->row_min[a], LLONG_MAX); atomic_store(&t->row_max[a], -1); atomic_store(&t->op_seen[a], 0);
+            }
+        }
+        for (int a = 0; a < 2; ++a) for (int b = 0; b < 3; ++b) for (int q = 0; q < GGML_NGD_NB; ++q) for (int g = 0; g < GGML_NGD_NC; ++g) {
+            if (!c[a][b][q][g]) continue;
+            if (!any++) fprintf(stderr, "  %-34s %5s %7s %4s %6s %5s %6s %10s %8s  %-16s %s\n", "class", "n", "rows", "copy", "reader",
+                                "bkt", "graph", "touches", "per_graph", "sample op", "physical rows (per copy, all buckets)");
+            fprintf(stderr, "  %-34s %5d %7lld %4d %6d %5s %6s %10lld %8.1f  %-16s %lld..%lld (B=%lld%s)\n", cls, ntens, (long long) rows,
+                    a, b, bname[q], cname[g], c[a][b][q][g], g_ngd_graphs ? (double) c[a][b][q][g] / g_ngd_graphs : 0.0,
+                    op[a] ? ggml_op_name((enum ggml_op) (op[a] - 1)) : "-", rmin[a], rmax[a], (long long) bnd, merged ? " per half" : "");
+        }
+    }
+    free(done);
+    if (!any) fprintf(stderr, "  no protection faults observed in the guarded subset (not an ownership proof)\n");
+    atomic_store(&g_ngd_faults, 0);
+    atomic_store(&g_ngd_overflow, 0);   // the graph that overflowed was fully re-protected at its end
+    g_ngd_graphs = 0;
+}
+
+static void ggml_ngd_graph_done(void) {
+    if (!g_ngd_armed) return;
+    int n = atomic_exchange(&g_ngd_nopen, 0);
+    if (n > GGML_NGD_MAX_OPEN) {
+        for (int64_t i = 0; i < g_ngd_nrng; ++i) {
+            if (mprotect((void *) g_ngd_rng[i].lo, g_ngd_rng[i].hi - g_ngd_rng[i].lo, PROT_NONE) != 0)
+                GGML_ABORT("NUMA guard audit full re-protection failed");
+        }
+        n = 0;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (mprotect((void *) g_ngd_open[i], g_ngd_page, PROT_NONE) != 0)
+            GGML_ABORT("NUMA guard audit page re-protection failed");
+        g_ngd_reprotected++;
+    }
+    g_ngd_graphs++;
+    if (!ggml_phase_request_mode() && g_ngd_every > 0 && g_ngd_graphs % g_ngd_every == 0) ggml_ngd_print_reset();
+}
+
+// Process-wide diagnostic; call only after all compute workers have stopped, before freeing weights.
+void ggml_numa_guard_audit_disarm(void) {
+    if (g_ngd_armed) {
+        for (int64_t i = 0; i < g_ngd_nrng; ++i) {
+            if (mprotect((void *) g_ngd_rng[i].lo, g_ngd_rng[i].hi - g_ngd_rng[i].lo, PROT_READ | PROT_WRITE) != 0)
+                GGML_ABORT("NUMA guard audit disarm failed");
+        }
+        if (sigaction(SIGSEGV, &g_ngd_old, NULL) != 0) GGML_ABORT("NUMA guard audit handler restore failed");
+    }
+    g_ngd_armed = 0;
+    free(g_ngd_open); free(g_ngd_rng); free(g_ngd_t);
+    g_ngd_open = NULL; g_ngd_rng = NULL; g_ngd_t = NULL;
+    g_ngd_nrng = g_ngd_caprng = g_ngd_nt = g_ngd_capt = 0;
+    g_ngd_graphs = g_ngd_reprotected = 0;
+    atomic_store(&g_ngd_nopen, 0); atomic_store(&g_ngd_faults, 0); atomic_store(&g_ngd_overflow, 0);
+}
+#else
+static const int g_ngd_armed = 0;
+static GGML_THREAD_LOCAL const struct ggml_tensor * tl_ngd_node;
+static GGML_THREAD_LOCAL int tl_ngd_reader, tl_ngd_class;
+bool ggml_numa_guard_audit_enabled(void) { return false; }
+void ggml_numa_guard_audit_add(const struct ggml_tensor * tensor) { GGML_UNUSED(tensor); }
+void ggml_numa_guard_audit_arm(void) { }
+void ggml_numa_guard_audit_disarm(void) { }
+static void ggml_ngd_print_reset(void) { }
+static void ggml_ngd_graph_done(void) { }
+#endif
+
 int ggml_numa_node_count(void) {
     return g_state.numa.n_nodes > 0 ? (int) g_state.numa.n_nodes : 1;
 }
@@ -32697,6 +33005,7 @@ void ggml_phase_window_report(int owner, int64_t n_tokens, int64_t n_cycles, int
     ggml_phase_reset(now);
     if (ggml_obs_on()) ggml_obs_print_reset();
     if (g_nbs_every > 0 && g_numa_barrier.active) ggml_nbs_print_reset(g_nbs_n_threads);
+    ggml_ngd_print_reset();
     // other requests that are still active keep counting: the next window begun while any of
     // them runs is flagged as overlapped (g_phase_n_active > 1 in begin)
     g_phase_owner      = -1;
@@ -32925,6 +33234,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     set_cpu_thread_affinity(cplan, state->ith); // explicit affinity takes precedence over NUMA
     tl_nbs_ith = state->ith;
     tl_nbt_rec = 0;
+    if (g_ngd_armed) {
+        tl_ngd_reader = ggml_numa_node_for_thread(state->ith, state->shared->n_threads);
+        tl_ngd_class  = cgraph->n_nodes < 200 ? 1 : 0;
+    }
     if (g_nbt_rec_graph && state->ith < GGML_NBS_MAX_THREADS) {
         if (!g_nbt_buf[state->ith]) {   // allocated by the worker itself: first touch on its node
             g_nbt_buf[state->ith] = (struct ggml_nbt_rec *) calloc(GGML_NBT_MAX_REC, sizeof(struct ggml_nbt_rec));
@@ -32974,6 +33287,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         int64_t tim1 = ggml_time_us();
 #endif
         tl_nbs_op = node->op;
+        if (g_ngd_armed) tl_ngd_node = node;
         tl_nbt_ne[0] = node->ne[0]; tl_nbt_ne[1] = node->ne[1]; tl_nbt_ne[2] = node->ne[2];
         tl_nbt_wtype = node->src[0] ? (int32_t) node->src[0]->type : -1;
         tl_nbt_k     = node->src[0] ? node->src[0]->ne[0] : 0;
@@ -33025,6 +33339,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     }
 
     ggml_nbs_flush_thread();
+    tl_ngd_node = NULL;
 
     return 0;
 }
@@ -33235,6 +33550,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 #endif
 
     ggml_nbs_graph_done(n_threads, cgraph);
+    ggml_ngd_graph_done();
     if (ins_phase) {
         ggml_phase_add(GGML_PHASE_WAKE, atomic_load_explicit(&g_phase_wake_max, memory_order_relaxed) - ins_t0);
     }

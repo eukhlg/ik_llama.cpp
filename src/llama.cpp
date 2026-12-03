@@ -431,6 +431,7 @@ static const char * llama_expert_gating_func_name(llm_expert_gating_func_type ty
 }
 
 llama_model::~llama_model() {
+    ggml_numa_guard_audit_disarm();
     // free NUMA mirror per-tensor pointer tables and the extra node-local weight copies
     for (struct ggml_context * ctx : ctxs) {
         for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
@@ -10165,6 +10166,26 @@ static bool llama_mirror_model_weights(const llama_model & model) {
 
     LLAMA_LOG_INFO("%s: NUMA mirror: duplicated %d weight tensors across %d nodes in %.1f s\n",
             __func__, n_mirrored, n_nodes, (ggml_time_us() - t_mirror_start)*1e-6);
+    if (ggml_numa_guard_audit_enabled()) {
+        // guard the tensors the kernels address: a mirrored weight's row views (merged weight pairs)
+        // instead of the weight itself when it has any, else the weight
+        std::set<const ggml_tensor *> parents;
+        for (struct ggml_context * ctx : model.ctxs) {
+            for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                if (t->view_src) parents.insert(t->view_src);
+            }
+        }
+        for (struct ggml_context * ctx : model.ctxs) {
+            for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                if (!t->data) continue;
+                if (t->view_src ? t->view_src->data_numa != nullptr : (t->data_numa && !parents.count(t))) {
+                    ggml_numa_guard_audit_add(t);
+                }
+            }
+        }
+        if (extra_out && extra_out->data_numa) ggml_numa_guard_audit_add(extra_out);
+        ggml_numa_guard_audit_arm();
+    }
     return true;
 }
 
