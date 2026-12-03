@@ -5231,6 +5231,9 @@ struct ggml_nbt_rec {
     int32_t  node0;            // graph index of the compute call's first node. One call can compute
                                // several nodes (matmuls sharing src1 are fused, no barrier between
                                // them); the call's nodes are resolved after the graph (ggml_nbt_call)
+    int32_t  leader;           // 1: this worker led its node through the cross-node level
+    uint64_t t_rel;            // end of this worker's wait: follower released by its leader, or leader
+                               // released by the cross-node level (before it releases its followers)
 };
 // the nodes of one ggml_compute_forward call, from the graph, single-threaded after it
 struct ggml_nbt_call {
@@ -5256,6 +5259,34 @@ static int      g_nbt_cnt[GGML_NBS_MAX_THREADS];
 static int      g_nbt_rec_graph = 0;        // set before a graph runs: record this graph
 static uint64_t g_nbt_seq = 0;              // graphs seen by the trace, never reset (sampling cadence)
 static int      g_nbt_ovf[GGML_NBS_MAX_THREADS];   // worker's buffer overflowed in this graph
+// Barrier phases (roadmap 4.2b), from the same records, for teams spanning several nodes. Per barrier:
+//   critical path = last arrival - first previous exit
+//   node skew     = last arrival of the last node - last arrival of the first node to finish
+//   in-node spread= a node's last arrival - its first arrival (mean over nodes)
+//   leader sync   = global last arrival -> the slowest leader released by the cross-node level
+//   release       = a leader released -> the last of its followers released (max over nodes)
+// Segments: barriers grouped by graph-node names ("<name>-<layer>"; a layer's FFN part starts at its
+// first "ffn_*" node; nodes outside the layers, e.g. the output head, belong to no segment). For each
+// segment, synced = sum over its barriers of the critical path (last arrival - first previous exit,
+// what the team pays today), independent = the largest per-node sum of that node's own time (its last
+// arrival - its own first previous exit). synced - independent is a conditional estimate derived from
+// the trace, not a validated speedup bound: it assumes each node's in-node work, waits and releases
+// stay as measured when the node runs the segment on its own, and it ignores the work a real
+// independent segment would add (per-node activation preparation, the reduction, entry coordination).
+// Leader sync inside a segment is the cross-node mechanism cost such a segment would no longer pay at
+// every barrier.
+struct ggml_nbp_op  { uint64_t n, skew, sync, release; };
+struct ggml_nbp_seg { uint64_t segs, barriers, synced, indep, sync; };
+struct ggml_nbp_tot {
+    uint64_t n, bad, crit, skew, spread, sync, release;
+    uint64_t last_node[GGML_NUMA_MAX_NODES];
+    struct ggml_nbp_op  op[GGML_OP_COUNT];
+    struct ggml_nbp_seg seg[2];    // 0: whole layer, 1: FFN part of a layer
+};
+static struct ggml_nbp_tot g_nbp, g_nbp_snap;
+static int32_t * g_nbp_segbuf = NULL;   // segment id per graph node of the graph being aggregated
+static int       g_nbp_segcap = 0;
+
 static GGML_THREAD_LOCAL int      tl_nbt_rec  = 0;
 static GGML_THREAD_LOCAL int      tl_nbt_cnt  = 0;  // records this graph (published to g_nbt_cnt at thread end)
 static GGML_THREAD_LOCAL int      tl_nbt_ovf  = 0;  // more barriers than buffer records in this graph
@@ -5318,6 +5349,119 @@ static struct ggml_nbt_entry * ggml_nbt_find(const struct ggml_nbt_rec * r, cons
     return NULL;
 }
 
+// layer index from a node name "<name>-<layer>", optionally followed by a derived-tensor suffix such as
+// " (view)"; -1 if the name carries none
+static int ggml_nbp_layer_of(const char * nm) {
+    const char * sp   = strchr(nm, ' ');
+    const size_t base = sp ? (size_t) (sp - nm) : strlen(nm);
+    for (size_t i = base; i > 0; --i) {
+        if (nm[i - 1] == '-') {
+            if (i == base || nm[i] < '0' || nm[i] > '9') return -1;
+            long il = 0;
+            for (size_t j = i; j < base; ++j) { if (nm[j] < '0' || nm[j] > '9') return -1; il = il*10 + (nm[j] - '0'); }
+            return il <= 1000000 ? (int) il : -1;
+        }
+        if (nm[i - 1] < '0' || nm[i - 1] > '9') return -1;
+    }
+    return -1;
+}
+
+// segment id of every graph node: 2*layer + (1 in the layer's FFN part), -1 outside the layers.
+// A node named "<name>-<layer>" sets the layer; unnamed nodes ("node_<n>", or no name) inherit it;
+// any other name without a layer suffix (result_norm, result_output, l_final, ...) ends it, so the
+// output head is not counted in the last layer's FFN segment.
+static void ggml_nbp_segments(const struct ggml_cgraph * g, int32_t * seg) {
+    int layer = -1, ffn = 0;
+    for (int j = 0; j < g->n_nodes; ++j) {
+        const char * nm = g->nodes[j]->name;
+        const int il = ggml_nbp_layer_of(nm);
+        if (il >= 0) {
+            if (il != layer) { layer = il; ffn = 0; }
+            if (strncmp(nm, "ffn_", 4) == 0) ffn = 1;
+        } else if (nm[0] && strncmp(nm, "node_", 5) != 0) {
+            layer = -1; ffn = 0;
+        }
+        seg[j] = layer < 0 ? -1 : 2*layer + ffn;
+    }
+}
+
+struct ggml_nbp_cur {   // segment being accumulated, per kind
+    int      id, nb;
+    uint64_t synced, sync, node_sum[GGML_NUMA_MAX_NODES];
+};
+
+static void ggml_nbp_seg_flush(struct ggml_nbp_cur * c, struct ggml_nbp_seg * out, int nn) {
+    if (c->id >= 0 && c->nb > 0) {
+        uint64_t indep = 0;
+        for (int k = 0; k < nn; ++k) if (c->node_sum[k] > indep) indep = c->node_sum[k];
+        out->segs++; out->barriers += (uint64_t) c->nb; out->synced += c->synced; out->indep += indep; out->sync += c->sync;
+    }
+    memset(c, 0, sizeof(*c));
+    c->id = -1;
+}
+
+// one barrier (records k of all workers, already validated); rel_min = first previous exit
+static void ggml_nbp_barrier(int nth, int k, uint64_t rel_min, int seg, struct ggml_nbp_cur cur[2]) {
+    int nn = (int) g_state.numa.n_nodes;
+    if (nn > GGML_NUMA_MAX_NODES) nn = GGML_NUMA_MAX_NODES;
+    uint64_t first[GGML_NUMA_MAX_NODES], last[GGML_NUMA_MAX_NODES], lrel[GGML_NUMA_MAX_NODES], frel[GGML_NUMA_MAX_NODES];
+    uint64_t start[GGML_NUMA_MAX_NODES];   // the node's own first previous exit
+    int cnt[GGML_NUMA_MAX_NODES], nlead[GGML_NUMA_MAX_NODES];
+    for (int j = 0; j < nn; ++j) { first[j] = UINT64_MAX; start[j] = UINT64_MAX; last[j] = 0; lrel[j] = 0; frel[j] = 0; cnt[j] = 0; nlead[j] = 0; }
+    for (int t = 0; t < nth; ++t) {
+        const struct ggml_nbt_rec * r = &g_nbt_buf[t][k];
+        const int j = ggml_numa_node_for_thread(t, nth);
+        if (j < 0 || j >= nn || r->t_rel == 0) { g_nbp.bad++; return; }
+        cnt[j]++;
+        if (r->exit_prev < start[j]) start[j] = r->exit_prev;
+        if (r->arrive < first[j]) first[j] = r->arrive;
+        if (r->arrive > last[j])  last[j]  = r->arrive;
+        if (r->leader) { nlead[j]++; lrel[j] = r->t_rel; }
+    }
+    int used = 0;
+    for (int j = 0; j < nn; ++j) if (cnt[j]) { if (nlead[j] != 1) { g_nbp.bad++; return; } used++; }
+    if (used < 2) return;   // team on one node: nothing cross-node to split
+    for (int t = 0; t < nth; ++t) {
+        const struct ggml_nbt_rec * r = &g_nbt_buf[t][k];
+        const int j = ggml_numa_node_for_thread(t, nth);
+        if (!r->leader && r->t_rel > lrel[j] && r->t_rel - lrel[j] > frel[j]) frel[j] = r->t_rel - lrel[j];
+    }
+    uint64_t L = 0, Lmin = UINT64_MAX, lr_max = 0, rel = 0, spread = 0;
+    int lastn = 0;
+    for (int j = 0; j < nn; ++j) {
+        if (!cnt[j]) continue;
+        if (last[j] > L) { L = last[j]; lastn = j; }
+        if (last[j] < Lmin) Lmin = last[j];
+        if (lrel[j] > lr_max) lr_max = lrel[j];
+        if (frel[j] > rel) rel = frel[j];
+        spread += last[j] - first[j];
+    }
+    const uint64_t sync = lr_max > L ? lr_max - L : 0;
+    g_nbp.n++;
+    g_nbp.crit   += L - rel_min;
+    g_nbp.skew   += L - Lmin;
+    g_nbp.spread += spread / (uint64_t) used;
+    g_nbp.sync   += sync;
+    g_nbp.release+= rel;
+    g_nbp.last_node[lastn]++;
+    const int op = g_nbt_buf[0][k].op;
+    if (op >= 0 && op < GGML_OP_COUNT) {
+        struct ggml_nbp_op * o = &g_nbp.op[op];
+        o->n++; o->skew += L - Lmin; o->sync += sync; o->release += rel;
+    }
+    // segments: kind 0 = layer, kind 1 = FFN part of a layer
+    const int sid[2] = { seg >= 0 ? seg >> 1 : -1, (seg >= 0 && (seg & 1)) ? seg >> 1 : -1 };
+    for (int kind = 0; kind < 2; ++kind) {
+        struct ggml_nbp_cur * c = &cur[kind];
+        if (sid[kind] != c->id) { ggml_nbp_seg_flush(c, &g_nbp.seg[kind], nn); c->id = sid[kind]; }
+        if (c->id < 0) continue;
+        c->nb++;
+        c->synced += L - rel_min;
+        c->sync   += sync;
+        for (int j = 0; j < nn; ++j) if (cnt[j]) c->node_sum[j] += last[j] - start[j];
+    }
+}
+
 // single-threaded, after the graph: align the workers' records by barrier index and aggregate
 static void ggml_nbt_aggregate(int nth, const struct ggml_cgraph * g) {
     if (nth <= 1 || nth > GGML_NBS_MAX_THREADS) return;
@@ -5335,6 +5479,16 @@ static void ggml_nbt_aggregate(int nth, const struct ggml_cgraph * g) {
     }
     struct ggml_nbt_call call = { 0, 0, 0, 0 };
     int call_node0 = -2;
+    const int phases = g && g_numa_barrier.n_leaders > 1;
+    struct ggml_nbp_cur pcur[2];
+    memset(pcur, 0, sizeof(pcur)); pcur[0].id = pcur[1].id = -1;
+    if (phases) {
+        if (g->n_nodes > g_nbp_segcap) {
+            int32_t * nb = (int32_t *) realloc(g_nbp_segbuf, (size_t) g->n_nodes * sizeof(int32_t));
+            if (nb) { g_nbp_segbuf = nb; g_nbp_segcap = g->n_nodes; }
+        }
+        if (g_nbp_segbuf && g->n_nodes <= g_nbp_segcap) ggml_nbp_segments(g, g_nbp_segbuf);
+    }
     for (int k = 0; k < n; ++k) {
         const struct ggml_nbt_rec * r0 = &g_nbt_buf[0][k];
         if (r0->node0 != call_node0) {   // first record of a call: its nodes end where the next call starts
@@ -5362,6 +5516,11 @@ static void ggml_nbt_aggregate(int nth, const struct ggml_cgraph * g) {
         for (int t = 0; t < nth; ++t) wait_sum += arr_max - g_nbt_buf[t][k].arrive;
         const uint64_t mean = work_sum / (uint64_t) nth;
         const struct ggml_nbt_rec * rl = &g_nbt_buf[latest][k];
+        if (phases) {   // before the key lookup: a full key table must not drop phase samples
+            const int seg = (g_nbp_segbuf && r0->node0 >= 0 && r0->node0 < g->n_nodes && g->n_nodes <= g_nbp_segcap)
+                          ? g_nbp_segbuf[r0->node0] : -1;
+            ggml_nbp_barrier(nth, k, rel_min, seg, pcur);
+        }
         struct ggml_nbt_entry * e = ggml_nbt_find(r0, &call, nth, g);
         if (!e) { g_nbt_dropped++; continue; }
         e->n++;
@@ -5375,8 +5534,64 @@ static void ggml_nbt_aggregate(int nth, const struct ggml_cgraph * g) {
         e->late_work  += (int64_t) (rl->arrive - rl->exit_prev) - (int64_t) mean;
         if (latest < GGML_NBT_TOPT) e->latest[latest]++;
     }
+    if (phases) {
+        int nn = (int) g_state.numa.n_nodes;
+        if (nn > GGML_NUMA_MAX_NODES) nn = GGML_NUMA_MAX_NODES;
+        ggml_nbp_seg_flush(&pcur[0], &g_nbp.seg[0], nn);
+        ggml_nbp_seg_flush(&pcur[1], &g_nbp.seg[1], nn);
+    }
     g_nbt_graphs++;
     g_nbt_agg_ticks += ggml_nbs_now() - t0;
+}
+
+static void ggml_nbp_print(void) {
+    if (!g_nbp.n) return;
+    const double tpu = g_nbs_tick_per_us, n = (double) g_nbp.n;
+    const double crit = g_nbp.crit / tpu / 1000.0;
+    fprintf(stderr, "barrier phases (traced graphs, teams on several nodes: %llu barriers, %llu skipped):\n",
+            (unsigned long long) g_nbp.n, (unsigned long long) g_nbp.bad);
+    const char * lbl[5] = { "critical path (last arrival - first previous exit)",
+                            "node skew (last node - first node to finish)",
+                            "in-node arrival spread (mean over nodes)",
+                            "leader sync (last arrival -> slowest leader released)",
+                            "follower release (leader released -> last follower, max over nodes)" };
+    const uint64_t val[5] = { g_nbp.crit, g_nbp.skew, g_nbp.spread, g_nbp.sync, g_nbp.release };
+    for (int i = 0; i < 5; ++i) {
+        fprintf(stderr, "  %-68s %9.2f ms %8.2f us/barrier", lbl[i], val[i] / tpu / 1000.0, val[i] / n / tpu);
+        if (i) fprintf(stderr, "  %5.1f%% of critical path", crit > 0 ? 100.0 * val[i] / tpu / 1000.0 / crit : 0.0);
+        fprintf(stderr, "\n");
+    }
+    int nn = (int) g_state.numa.n_nodes;
+    if (nn > GGML_NUMA_MAX_NODES) nn = GGML_NUMA_MAX_NODES;
+    fprintf(stderr, "  last node:");
+    for (int j = 0; j < nn; ++j) fprintf(stderr, "  node%d %.1f%%", j, 100.0 * g_nbp.last_node[j] / n);
+    fprintf(stderr, "\n  segments (if each node ran a segment on its own: a conditional trace-derived estimate, not a\n"
+                    "  validated speedup bound; it assumes in-node work, waits and releases stay as measured and ignores\n"
+                    "  the reduction and entry work a real segment adds):\n");
+    fprintf(stderr, "  %-6s %8s %9s %10s %14s %14s %8s %16s\n", "kind", "segments", "barriers", "synced_ms", "independent_ms",
+            "est_gain_ms", "%crit", "leader_sync_ms");
+    const char * kname[2] = { "layer", "ffn" };
+    for (int kind = 0; kind < 2; ++kind) {
+        const struct ggml_nbp_seg * sg = &g_nbp.seg[kind];
+        const double syn = sg->synced / tpu / 1000.0, ind = sg->indep / tpu / 1000.0;
+        fprintf(stderr, "  %-6s %8llu %9llu %10.2f %14.2f %14.2f %7.1f%% %16.2f\n", kname[kind],
+                (unsigned long long) sg->segs, (unsigned long long) sg->barriers, syn, ind, syn - ind,
+                crit > 0 ? 100.0 * (syn - ind) / crit : 0.0, sg->sync / tpu / 1000.0);
+    }
+    int idx[GGML_OP_COUNT], m = 0;
+    for (int op = 0; op < GGML_OP_COUNT; ++op) if (g_nbp.op[op].n) idx[m++] = op;
+    for (int i = 1; i < m; ++i) {   // by accumulated node skew, descending
+        int k = idx[i], j = i - 1;
+        while (j >= 0 && g_nbp.op[idx[j]].skew < g_nbp.op[k].skew) { idx[j + 1] = idx[j]; --j; }
+        idx[j + 1] = k;
+    }
+    fprintf(stderr, "  %-22s %9s %9s %9s %10s %9s\n", "op (top by node skew)", "barriers", "skew_ms", "sync_ms", "release_ms", "skew_us");
+    for (int i = 0; i < m && i < 12; ++i) {
+        const struct ggml_nbp_op * o = &g_nbp.op[idx[i]];
+        fprintf(stderr, "  %-22s %9llu %9.2f %9.2f %10.2f %9.2f\n", ggml_op_name((enum ggml_op) idx[i]),
+                (unsigned long long) o->n, o->skew / tpu / 1000.0, o->sync / tpu / 1000.0, o->release / tpu / 1000.0,
+                o->skew / (double) o->n / tpu);
+    }
 }
 
 static void ggml_nbt_print(void) {
@@ -5442,6 +5657,7 @@ static void ggml_nbt_print(void) {
                 e->wtype >= 0 ? ggml_type_name((enum ggml_type) e->wtype) : "-", e->chain, (long long) e->chain_rows,
                 (unsigned) (e->chain_sig >> 32), e->bid, e->team, e->members);
     }
+    ggml_nbp_print();
 }
 
 static void ggml_nbs_init(void) {
@@ -5503,6 +5719,7 @@ static int g_nbs_n_threads_min = 0;
 static void ggml_nbs_reset(void) {
     memset(g_nbs, 0, sizeof(g_nbs));
     memset(g_nbt, 0, sizeof(g_nbt));
+    memset(&g_nbp, 0, sizeof(g_nbp));
     g_nbt_dropped = g_nbt_mismatch = g_nbt_graphs = g_nbt_agg_ticks = g_nbt_overflow = 0;
     memset(g_nbs_thr_last, 0, sizeof(g_nbs_thr_last));
     memset(g_nbs_thr_wait, 0, sizeof(g_nbs_thr_wait));
@@ -5527,6 +5744,7 @@ static void ggml_nbs_snap_save(void) {
     memcpy(g_nbs_snap, g_nbs, sizeof(g_nbs));
     if (g_nbt_every > 0) {
         memcpy(g_nbt_snap, g_nbt, sizeof(g_nbt));
+        g_nbp_snap = g_nbp;
         g_nbt_snap_dropped = g_nbt_dropped; g_nbt_snap_mismatch = g_nbt_mismatch;
         g_nbt_snap_graphs = g_nbt_graphs; g_nbt_snap_agg_ticks = g_nbt_agg_ticks; g_nbt_snap_overflow = g_nbt_overflow;
     }
@@ -5542,6 +5760,7 @@ static void ggml_nbs_snap_restore(void) {
     memcpy(g_nbs, g_nbs_snap, sizeof(g_nbs));
     if (g_nbt_every > 0) {
         memcpy(g_nbt, g_nbt_snap, sizeof(g_nbt));
+        g_nbp = g_nbp_snap;
         g_nbt_dropped = g_nbt_snap_dropped; g_nbt_mismatch = g_nbt_snap_mismatch;
         g_nbt_graphs = g_nbt_snap_graphs; g_nbt_agg_ticks = g_nbt_snap_agg_ticks; g_nbt_overflow = g_nbt_snap_overflow;
     }
@@ -5640,11 +5859,12 @@ static void ggml_numa_hier_barrier(void) {
     const int stats   = g_nbs_every > 0;
     const uint64_t t_arrive = stats ? ggml_nbs_now() : 0;
     int last_global = 0;
+    struct ggml_nbt_rec * r = NULL;
     if (tl_nbt_rec) {
         // own buffer only: nothing shared is written inside the barrier
         if (tl_nbt_cnt < GGML_NBT_MAX_REC) {
-            struct ggml_nbt_rec * r = &g_nbt_buf[tl_nbs_ith][tl_nbt_cnt++];
-            r->exit_prev = tl_nbt_exit; r->arrive = t_arrive;
+            r = &g_nbt_buf[tl_nbs_ith][tl_nbt_cnt++];
+            r->exit_prev = tl_nbt_exit; r->arrive = t_arrive; r->leader = 0; r->t_rel = 0;
             r->ne0 = tl_nbt_ne[0]; r->ne1 = tl_nbt_ne[1]; r->ne2 = tl_nbt_ne[2];
             r->op = tl_nbs_op; r->bid = tl_nbt_bid; r->wtype = tl_nbt_wtype; r->k = tl_nbt_k; r->node0 = tl_nbt_node0;
         } else {
@@ -5662,6 +5882,7 @@ static void ggml_numa_hier_barrier(void) {
             while (atomic_load(&nb->release) == rel_old) {
                 ggml_numa_spin_pause();
             }
+            if (r) r->t_rel = ggml_nbs_now();   // released by this node's leader
             if (stats) {
                 const uint64_t t_leave = ggml_nbs_now();
                 const uint64_t t_last  = nb->t_last;
@@ -5705,6 +5926,7 @@ static void ggml_numa_hier_barrier(void) {
         last_global = 1;
     }
 
+    if (r) { r->t_rel = ggml_nbs_now(); r->leader = 1; }   // through the cross-node level, followers not yet released
     // release this node's followers
     if (stats) {
         const uint64_t t_last = g_numa_barrier.t_last;
