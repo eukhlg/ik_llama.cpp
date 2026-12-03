@@ -1065,6 +1065,8 @@ extern "C" {
     // copy outside the planned node's rows and sample first protection faults (roadmap 4.3).
     // Linux only, process-wide; use with one model, no concurrent graph execution. Add after mirroring.
     // Disarm after all workers stop and before freeing any mirrored weights. Zero faults are not proof.
+    // node owning rows [0, B) of a weight is node 0, [B, rows) node 1: B = rows/2 rounded down to 16 (roadmap 4.3)
+    GGML_API int64_t  ggml_numa_owner_boundary(int64_t rows);
     GGML_API bool     ggml_numa_guard_audit_enabled(void);
     GGML_API void     ggml_numa_guard_audit_add(const struct ggml_tensor * tensor);
     GGML_API void     ggml_numa_guard_audit_arm(void);

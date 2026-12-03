@@ -6159,6 +6159,63 @@ static inline void * ggml_numa_tensor_data(const struct ggml_tensor * t, int nod
     return t->data;
 }
 
+// ---------------------------------------------------------------------------
+// Node ownership of weight rows (roadmap 4.3 / 4.4). One boundary per tensor, independent of the path and
+// the thread count: B = rows/2 rounded down to a multiple of 16 (fits 4-, 8- and 16-row interleaved layouts);
+// node 0 owns rows [0, B), node 1 the rest. The guard audit checks this rule; the node-first split follows it.
+int64_t ggml_numa_owner_boundary(int64_t rows) {
+    return (rows / 2) / 16 * 16;
+}
+
+// eligible for ownership: a mirrored 2D weight that is large in rows and bytes (small tensors stay mirrored)
+static bool ggml_numa_owner_eligible(const struct ggml_tensor * w) {
+    return ggml_n_dims(w) == 2 && w->ne[1] >= 768 && ggml_nbytes(w) >= (1u << 20) &&
+           ggml_numa_tensor_data(w, 0) != ggml_numa_tensor_data(w, 1);
+}
+
+// Node-first split (GGML_NUMA_OWNER_SPLIT=1, opt-in until measured): with a weight mirror on two nodes, a
+// small batch (< 32 columns) of an eligible weight with rows divisible by 32 is split at B first, then among
+// the threads of each node, so node 0 reads only rows [0, B) of its copy and node 1 only [B, rows). Prefill
+// (>= 32 columns) keeps its existing path; the audit observed no faults there in the tested workloads,
+// which does not establish ownership for every prefill path. Local shapes can change IQK kernel selection,
+// so numerical equivalence and performance must be checked with this option enabled.
+// Returns false (and leaves the outputs alone) when the split does not apply.
+static atomic_int g_numa_owner_split = -1;
+static bool ggml_numa_owner_range(const struct ggml_tensor * w, int64_t ncols, int64_t nbatch, int ith, int nth,
+                                  int64_t * row0, int64_t * row1, int * ith_n, int * nth_n) {
+    int enabled = atomic_load_explicit(&g_numa_owner_split, memory_order_relaxed);
+    if (enabled < 0) {
+        const char * e = getenv("GGML_NUMA_OWNER_SPLIT");
+        enabled = e && atoi(e) > 0;
+        atomic_store_explicit(&g_numa_owner_split, enabled, memory_order_relaxed);
+    }
+    if (!enabled || ncols >= 32 || nbatch != 1 || nth < 2) return false;
+    if (!ggml_numa_mirror_active() || ggml_numa_node_count() != 2) return false;
+    if (!ggml_numa_owner_eligible(w) || w->ne[1] % 32 != 0) return false;
+    const int node = ggml_numa_node_for_thread(ith, nth);
+    int t0 = -1, t1 = 0;
+    for (int t = 0; t < nth; ++t) {
+        if (ggml_numa_node_for_thread(t, nth) == node) { if (t0 < 0) t0 = t; t1 = t + 1; }
+    }
+    if (t0 < 0 || t1 - t0 == nth) return false;   // the whole team is on one node
+    const int64_t B = ggml_numa_owner_boundary(w->ne[1]);
+    *row0  = node == 0 ? 0 : B;
+    *row1  = node == 0 ? B : w->ne[1];
+    *ith_n = ith - t0;
+    *nth_n = t1 - t0;
+    return true;
+}
+
+// Partition an owned range in kernel row units. Both boundaries are aligned already;
+// empty ranges are valid when there are more workers than row units.
+static void ggml_numa_owner_thread_rows(int64_t row0, int64_t row1, int64_t unit, int ith, int nth,
+                                        int64_t * first, int64_t * last) {
+    GGML_ASSERT(unit > 0 && (row1 - row0) % unit == 0);
+    const int64_t units = (row1 - row0) / unit;
+    *first = row0 + unit * (units * ith / nth);
+    *last  = row0 + unit * (units * (ith + 1) / nth);
+}
+
 bool ggml_phase_request_mode(void);
 
 // ---------------------------------------------------------------------------
@@ -6168,7 +6225,7 @@ bool ggml_phase_request_mode(void);
 // a multiple of 16 (fits 4-row and 16-row interleaved layouts); node 0 owns rows [0, B), node 1 the
 // rest. Merged up/gate expert tensors ("gate_up_exps") apply the rule to each half. Every expert
 // slab of a 3D tensor follows the same rows. Eligible: mirrored weights with >= 768 rows and at
-// least 2 dims, except the token embedding (rows follow tokens); small tensors stay mirrored. MoE
+// least 2 dims and >= 1 MiB, except the token embedding (rows follow tokens); small tensors stay mirrored. MoE
 // expert tensors ("_exps") only with GGML_NUMA_GUARD_AUDIT_TENSORS=all (dense tensors by default).
 // On each node's copy, whole pages outside that node's rows are mapped PROT_NONE (pages that
 // straddle a boundary stay open). A read there faults; the handler records tensor, copy node,
@@ -6220,7 +6277,10 @@ bool ggml_numa_guard_audit_enabled(void) {
 
 static int ggml_ngd_bucket(const struct ggml_tensor * n) {
     if (!n) return 4;
-    const int64_t tok = (n->op == GGML_OP_MUL_MAT_ID || n->op == GGML_OP_MOE_FUSED_UP_GATE) ? n->ne[2] : n->ne[1];
+    int64_t tok = (n->op == GGML_OP_MUL_MAT_ID || n->op == GGML_OP_MOE_FUSED_UP_GATE) ? n->ne[2] : n->ne[1];
+    // Stateful convolution concatenates output and state into a 1D result. The Mamba-2
+    // layout (no src[3]) instead has tokens in result ne[1].
+    if (n->op == GGML_OP_SSM_CONV && n->src[3]) tok = n->src[1]->ne[1];
     return tok <= 1 ? 0 : tok <= 4 ? 1 : tok < 32 ? 2 : 3;
 }
 
@@ -6274,6 +6334,7 @@ void ggml_numa_guard_audit_add(const struct ggml_tensor * tensor) {
     if (!ggml_numa_guard_audit_enabled() || g_ngd_armed || !tensor) return;
     g_ngd_page = ggml_numa_page_size();
     if (ggml_n_dims(tensor) < 2 || tensor->ne[1] < GGML_NGD_ROWS_MIN || tensor->ne[3] != 1) return;
+    if (ggml_nbytes(tensor) < (1u << 20)) return;   // small in bytes (e.g. ssm_conv1d): stays mirrored
     if (strstr(tensor->name, "token_embd")) return;
     // MoE expert tensors only with GGML_NUMA_GUARD_AUDIT_TENSORS=all: today's dispatch hands any expert
     // chunk to either node, so in prompt processing they would fault on most of their pages per graph
@@ -6295,7 +6356,7 @@ void ggml_numa_guard_audit_add(const struct ggml_tensor * tensor) {
     t->nb1    = tensor->nb[1];
     t->merged = strstr(tensor->name, "gate_up_exps") != NULL || strstr(tensor->name, "up_gate_exps") != NULL;
     const int64_t half = t->merged ? t->rows / 2 : t->rows;
-    t->boundary = (half / 2) / 16 * 16;
+    t->boundary = ggml_numa_owner_boundary(half);
     for (int c = 0; c < 2; ++c) {
         atomic_init(&t->row_min[c], LLONG_MAX); atomic_init(&t->row_max[c], -1); atomic_init(&t->op_seen[c], 0);
         for (int r = 0; r < 3; ++r) for (int b = 0; b < GGML_NGD_NB; ++b) for (int g = 0; g < GGML_NGD_NC; ++g)
@@ -20646,13 +20707,19 @@ static int ggml_compute_forward_mul_mat(
     // nb01 >= nb00 - src0 is not transposed
     //   compute by src0 rows
 
+    // node-first split of small batches (see ggml_numa_owner_range); without it the whole range and team
+    int64_t own_r0 = 0, own_r1 = ne01;
+    int     own_ith = ith, own_nth = nth;
+    const bool own_split = ggml_numa_owner_range(src0, ne11, ne12*ne13, ith, nth,
+                                                &own_r0, &own_r1, &own_ith, &own_nth);
+
 #if GGML_USE_IQK_MULMAT
     if (dst->type == GGML_TYPE_F32 && (src1->type == vec_dot_type || vec_dot_type == type_traits[type].vec_dot_type)) {
-        if (iqk_mul_mat_4d(ne01, ne11, ne00,
+        if (iqk_mul_mat_4d(own_r1 - own_r0, ne11, ne00,
                     ne02, ne03, ne12, ne13, nb02, nb03, nb12, nb13, nb2/sizeof(float), nb3/sizeof(float),
-                    src0->type, src0_data, nb01,
+                    src0->type, (const char *) src0_data + own_r0*nb01, nb01,
                     src1->type, src1->data, nb11,
-                    (float *)dst->data, nb1/sizeof(float), ith, nth)) return node_n;
+                    (float *)dst->data + own_r0, nb1/sizeof(float), own_ith, own_nth)) return node_n;
     }
 #endif
 
@@ -20718,12 +20785,12 @@ static int ggml_compute_forward_mul_mat(
 
     if (src1->type != vec_dot_type && dst->type == GGML_TYPE_F32) {
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
-        if (iqk_mul_mat_4d(ne01, ne11, ne00,
+        if (iqk_mul_mat_4d(own_r1 - own_r0, ne11, ne00,
                     ne02, ne03, ne12, ne13, nb02, nb03, row_size*ne11, row_size*ne11*ne12,
                     nb2/sizeof(float), nb3/sizeof(float),
-                    src0->type, src0_data, nb01,
+                    src0->type, (const char *) src0_data + own_r0*nb01, nb01,
                     vec_dot_type, wdata, row_size,
-                    (float *)dst->data, nb1/sizeof(float), ith, nth)) {
+                    (float *)dst->data + own_r0, nb1/sizeof(float), own_ith, own_nth)) {
             if (!cgraph || type == GGML_TYPE_F8_E4M3_KS) return node_n;
             while (node_n < cgraph->n_nodes - 1 &&
                    cgraph->nodes[node_n+1]->op == GGML_OP_MUL_MAT &&
@@ -20736,12 +20803,15 @@ static int ggml_compute_forward_mul_mat(
                 GGML_ASSERT(src0_next->ne[0] == ne00);
                 //if (ith == 0) printf("Fusing %s\n", src0_next->name);
                 const void * src0_next_data = ggml_numa_tensor_data(src0_next, numa_node);
-                if (!iqk_mul_mat_4d(src0_next->ne[1], ne11, ne00,
+                int64_t nx_r0 = 0, nx_r1 = src0_next->ne[1];
+                int     nx_ith = ith, nx_nth = nth;
+                ggml_numa_owner_range(src0_next, ne11, ne12*ne13, ith, nth, &nx_r0, &nx_r1, &nx_ith, &nx_nth);
+                if (!iqk_mul_mat_4d(nx_r1 - nx_r0, ne11, ne00,
                     src0_next->ne[2], src0_next->ne[3], ne12, ne13, src0_next->nb[2], src0_next->nb[3], row_size*ne11, row_size*ne11*ne12,
                     dst_next->nb[2]/sizeof(float), dst_next->nb[3]/sizeof(float),
-                    src0_next->type, src0_next_data, src0_next->nb[1],
+                    src0_next->type, (const char *) src0_next_data + nx_r0*src0_next->nb[1], src0_next->nb[1],
                     vec_dot_type, wdata, row_size,
-                    (float *)dst_next->data, dst_next->nb[1]/sizeof(float), ith, nth)) break;
+                    (float *)dst_next->data + nx_r0, dst_next->nb[1]/sizeof(float), nx_ith, nx_nth)) break;
                 ++node_n;
             }
             return node_n;
@@ -20766,6 +20836,16 @@ static int ggml_compute_forward_mul_mat(
     // this check can be removed once they are extended to support odd numbered rows/cols too
     if ((nr0 % 2 != 0) || (ne11 % 2 != 0)) {
         num_rows_per_vec_dot = 1;
+    }
+
+    // IQK may decline the local shape/type. Keep the same ownership in the generic
+    // vec-dot fallback instead of returning to the original full-team row partition.
+    if (own_split && !gemv) {
+        int64_t first, last;
+        ggml_numa_owner_thread_rows(own_r0, own_r1, num_rows_per_vec_dot, own_ith, own_nth, &first, &last);
+        ggml_compute_forward_mul_mat_one_chunk(params, dst, numa_node, num_rows_per_vec_dot,
+                                               first, last, 0, nr1);
+        return node_n;
     }
 
     // Now select a reasonable chunk size.
@@ -20802,6 +20882,9 @@ static int ggml_compute_forward_mul_mat(
         int64_t src0_end   = ((ith + 1) * ne01) / nth;
         src0_start = (src0_start % matmul_num_cols) ? src0_start + matmul_num_cols - (src0_start % matmul_num_cols): src0_start;
         src0_end   = (src0_end   % matmul_num_cols) ? src0_end   + matmul_num_cols - (src0_end   % matmul_num_cols): src0_end;
+        if (own_split) {
+            ggml_numa_owner_thread_rows(own_r0, own_r1, matmul_num_cols, own_ith, own_nth, &src0_start, &src0_end);
+        }
         if (src0_start >= src0_end) return node_n;
 
         // If there are more than three rows in src1, use gemm; otherwise, use gemv.
