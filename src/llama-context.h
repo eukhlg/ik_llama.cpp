@@ -173,6 +173,9 @@ struct llama_kv_cache {
         void * node_base[GGML_NUMA_MAX_NODES];
     };
     std::vector<numa_mirror_buffer> numa_mirror_bufs;
+    // NUMA mirror: KV buffers whose node placement (node 0, delta-net state head ranges per node) was set
+    // before their first touch (llama_numa_preplace_kv), so the mirror does not migrate them afterwards
+    std::vector<ggml_backend_buffer_t> numa_preplaced_bufs;
 
     size_t total_size() const {
         size_t size = 0;

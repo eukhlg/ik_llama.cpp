@@ -1293,6 +1293,7 @@ static inline bool llama_kv_qnext_seq_id_in_range(const llama_kv_cache & cache, 
 }
 
 static bool llama_mirror_kv_cache(struct llama_kv_cache & cache, const llama_hparams & hparams); // defined below, near llama_mirror_model_weights
+static void llama_numa_preplace_kv(struct llama_kv_cache & cache, const llama_hparams & hparams, ggml_backend_buffer_t buf);
 
 static bool llama_mtp_tail_uses_layer_cache(const llama_model & model) {
     return model.hparams.nextn_predict_layers > 0 &&
@@ -1860,6 +1861,16 @@ static bool llama_kv_cache_init(
             if (!buf) {
                 LLAMA_LOG_ERROR("%s: failed to allocate buffer for kv cache\n", __func__);
                 return false;
+            }
+            // NUMA mirror: set the node policy of the buffer and of the delta-net state's head ranges before the
+            // clear below first touches it (see llama_numa_preplace_kv)
+            try {
+                llama_numa_preplace_kv(cache, hparams, buf);
+            } catch (...) {
+                // In particular, tracking a preplaced buffer may allocate. It is not owned by
+                // cache.bufs yet, so release it before propagating an allocation failure.
+                ggml_backend_buffer_free(buf);
+                throw;
             }
             ggml_backend_buffer_clear(buf, 0);
             LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
@@ -10692,6 +10703,101 @@ static bool llama_mirror_model_weights(const llama_model & model) {
 // Duplicate the KV cache buffers once per NUMA node and point each k_l/v_l tensor at its per-node
 // copies. The copies start zeroed (matching the just-cleared cache); subsequent writes are fanned
 // out to every node by ggml_numa_replicate_kv_write, and reads are redirected per thread.
+// Delta-net state of the recurrent layers (the s_l tensors in the KV cache): each row is one slot,
+// [conv state | delta-net state, head-major (+ optional tail)]. The fused delta-net op splits (head, row block)
+// work units over threads in contiguous ranges and threads are split into contiguous blocks per node, so node k
+// processes the k-th 1/n_nodes range of heads of the active slot. Calls fn(a0, a1, k) with the whole pages of
+// node k's range in every slot row (a page shared by two nodes' ranges goes to the earlier node; pages before
+// the delta-net state or past its end are never included), for the tensors in `buf` (all host ones if null).
+// Returns the number of state tensors visited; *n_rows (if set) gets the number of slot rows.
+static int llama_numa_state_ranges(const llama_kv_cache & cache, const llama_hparams & hparams, int n_nodes,
+                                   ggml_backend_buffer_t buf, const std::function<void(uintptr_t, uintptr_t, int)> & fn,
+                                   int * n_rows) {
+    if (n_rows) *n_rows = 0;
+    if (!hparams.use_qnext_state_layout || hparams.ssm_dt_rank <= 0 || hparams.ssm_d_inner <= 0 || n_nodes < 2) {
+        return 0;
+    }
+    const size_t key_dim        = (size_t) hparams.ssm_d_state * hparams.ssm_n_group;
+    const size_t conv_dim       = 2*key_dim + hparams.ssm_d_inner;
+    const size_t conv_state_dim = (hparams.ssm_d_conv > 0 ? hparams.ssm_d_conv - 1 : 0) * conv_dim;
+    const size_t n_heads        = hparams.ssm_dt_rank;
+    const size_t head_v_dim     = hparams.ssm_d_inner / hparams.ssm_dt_rank;
+    const size_t head_bytes     = head_v_dim*head_v_dim*sizeof(float);
+    const uintptr_t pg = (uintptr_t) ggml_numa_page_size();
+    auto rd = [pg](uintptr_t a) { return a & ~(pg - 1); };
+    auto ru = [pg](uintptr_t a) { return (a + pg - 1) & ~(pg - 1); };
+    int n_tensors = 0;
+    for (auto * t : cache.s_l) {
+        if (!t || !t->data || !t->buffer || !ggml_backend_buffer_is_host(t->buffer) || t->type != GGML_TYPE_F32) {
+            continue;
+        }
+        if (buf && t->buffer != buf) {
+            continue;
+        }
+        if ((size_t) t->ne[0] < conv_state_dim + n_heads*head_v_dim*head_v_dim) {
+            continue;
+        }
+        for (int64_t r = 0; r < t->ne[1]; ++r) {
+            const uintptr_t ssm = (uintptr_t) t->data + r*t->nb[1] + conv_state_dim*sizeof(float);
+            for (int n = 0; n < n_nodes; ++n) {
+                const uintptr_t s0 = ssm + (n_heads*n/n_nodes)*head_bytes;
+                const uintptr_t s1 = ssm + (n_heads*(n + 1)/n_nodes)*head_bytes;
+                const uintptr_t a0 = ru(s0);
+                const uintptr_t a1 = n + 1 == n_nodes ? rd(s1) : ru(s1);
+                if (a1 > a0) {
+                    fn(a0, a1, n);
+                }
+            }
+            if (n_rows) ++*n_rows;
+        }
+        ++n_tensors;
+    }
+    return n_tensors;
+}
+
+// NUMA mirror (KV): set the node policy of a host KV buffer before its initial clear:
+// the whole buffer on node 0, which reads it as its KV copy, and each node's head range
+// of the delta-net state on that node. Previously untouched pages are then allocated on first touch, at a size the
+// policy allows: a 2 MiB block that holds two nodes' ranges spans two policy ranges, so the kernel gives it
+// 4 KiB pages, while blocks of one node (most of the attention K/V) can still be huge pages. Migrating them
+// after the clear (the old order) can require splitting populated huge pages, and that can fail silently.
+// malloc can return already populated memory, so setting policy before clear is not a guarantee of fresh pages;
+// ggml_numa_bind also attempts migration, and the later residency check verifies the result.
+// LLAMA_NUMA_KV_PREPLACE=0 restores the old order (placement after the clear) for A/B tests.
+static void llama_numa_preplace_kv(struct llama_kv_cache & cache, const llama_hparams & hparams, ggml_backend_buffer_t buf) {
+    if (!buf || !ggml_backend_buffer_is_host(buf) || !ggml_numa_mirror_active() ||
+        !(ggml_numa_get_mirror() & GGML_NUMA_MIRROR_KV) || ggml_numa_node_count() < 2) {
+        return;
+    }
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_NUMA_KV_PREPLACE");
+        return !e || atoi(e) != 0;
+    }();
+    if (!enabled) {
+        return;
+    }
+    const int n_nodes = ggml_numa_node_count();
+    if (!ggml_numa_bind(ggml_backend_buffer_get_base(buf), ggml_backend_buffer_get_size(buf), 0)) {
+        LLAMA_LOG_WARN("%s: NUMA mirror: could not set node 0 policy on a KV buffer (%s); it will be migrated after the clear\n",
+                __func__, strerror(errno));
+        return;
+    }
+    size_t failed = 0;
+    int n_rows = 0;
+    const int n_tensors = llama_numa_state_ranges(cache, hparams, n_nodes, buf, [&](uintptr_t a0, uintptr_t a1, int n) {
+        if (!ggml_numa_bind((void *) a0, (size_t) (a1 - a0), n)) ++failed;
+    }, &n_rows);
+    if (failed > 0) {
+        LLAMA_LOG_WARN("%s: NUMA mirror: %zu delta-net state ranges could not be bound before the clear; they will be migrated after it\n",
+                __func__, failed);
+    }
+    cache.numa_preplaced_bufs.push_back(buf);
+    LLAMA_LOG_INFO("%s: NUMA mirror: KV buffer %.2f MiB node 0 policy set before clear%s\n", __func__,
+            ggml_backend_buffer_get_size(buf)/1048576.0,
+            n_tensors > 0 ? (", delta-net state of " + std::to_string(n_tensors) + " tensors (" + std::to_string(n_rows) +
+                             " slots) by head range").c_str() : "");
+}
+
 static bool llama_mirror_kv_cache(struct llama_kv_cache & cache, const llama_hparams & hparams) {
     if (!ggml_numa_mirror_active() || !(ggml_numa_get_mirror() & GGML_NUMA_MIRROR_KV)) {
         return true;
@@ -10742,7 +10848,9 @@ static bool llama_mirror_kv_cache(struct llama_kv_cache & cache, const llama_hpa
             mb.node_base[n] = nullptr;
         }
         mb.node_base[0] = base;            // node 0 aliases the original (cleared) buffer
-        llama_numa_bind_parallel(base, mb.size, 0);  // best-effort migrate it onto node 0
+        if (std::find(cache.numa_preplaced_bufs.begin(), cache.numa_preplaced_bufs.end(), buf) == cache.numa_preplaced_bufs.end()) {
+            llama_numa_bind_parallel(base, mb.size, 0);  // best-effort migrate it onto node 0
+        }   // else: already bound to node 0 before its first touch, with the delta-net state's head ranges per node
         bool ok = true;
         for (int n = 1; n < n_nodes; ++n) {
             void * p = ggml_numa_alloc_class(mb.size, n, GGML_THP_KV); // mmap(ANON) is zero-filled, matching the cleared buffer
@@ -10800,53 +10908,47 @@ static bool llama_mirror_kv_cache(struct llama_kv_cache & cache, const llama_hpa
     LLAMA_LOG_INFO("%s: NUMA mirror: mirrored %d KV tensors across %d nodes\n", __func__, n_mirrored, n_nodes);
 
     // Recurrent (linear-attention) state: the fused delta-net op reads and writes the primary copy
-    // (tensor->data) in place, so per-node copies would never be read. Each row of a state tensor
-    // is one slot: [conv state | delta-net state, head-major (+ optional tail)]. The op splits
-    // (head, row block) work units over threads in contiguous ranges and threads are split into
-    // contiguous blocks per node, so node k processes the k-th 1/n_nodes range of heads of the
-    // active slot. Place those pages of every slot on node k: same data and layout, only the
-    // physical placement changes, so other readers (checkpoints, save/restore) are unaffected.
-    // The conv state stays where it is.
-    int n_state_bound = 0;
-    int n_state_rows  = 0;
-    if (hparams.use_qnext_state_layout && hparams.ssm_dt_rank > 0 && hparams.ssm_d_inner > 0) {
-        const size_t key_dim        = (size_t) hparams.ssm_d_state * hparams.ssm_n_group;
-        const size_t conv_dim       = 2*key_dim + hparams.ssm_d_inner;
-        const size_t conv_state_dim = (hparams.ssm_d_conv > 0 ? hparams.ssm_d_conv - 1 : 0) * conv_dim;
-        const size_t n_heads        = hparams.ssm_dt_rank;
-        const size_t head_v_dim     = hparams.ssm_d_inner / hparams.ssm_dt_rank;
-        const size_t head_bytes     = head_v_dim*head_v_dim*sizeof(float);
-        const uintptr_t pg = (uintptr_t) ggml_numa_page_size();
-        auto rd = [pg](uintptr_t a) { return a & ~(pg - 1); };
-        auto ru = [pg](uintptr_t a) { return (a + pg - 1) & ~(pg - 1); };
-        for (auto * t : cache.s_l) {
-            if (!t || !t->data || !t->buffer || !ggml_backend_buffer_is_host(t->buffer) || t->type != GGML_TYPE_F32) {
-                continue;
-            }
-            if ((size_t) t->ne[0] < conv_state_dim + n_heads*head_v_dim*head_v_dim) {
-                continue;
-            }
-            for (int64_t r = 0; r < t->ne[1]; ++r) {
-                const uintptr_t ssm = (uintptr_t) t->data + r*t->nb[1] + conv_state_dim*sizeof(float);
-                for (int n = 0; n < n_nodes; ++n) {
-                    const uintptr_t s0 = ssm + (n_heads*n/n_nodes)*head_bytes;
-                    const uintptr_t s1 = ssm + (n_heads*(n + 1)/n_nodes)*head_bytes;
-                    // a page shared by two nodes' ranges goes to the earlier node; never touch
-                    // pages before the delta-net state or past its end
-                    const uintptr_t a0 = ru(s0);
-                    const uintptr_t a1 = n + 1 == n_nodes ? rd(s1) : ru(s1);
-                    if (a1 > a0) {
-                        ggml_numa_bind((void *) a0, (size_t) (a1 - a0), n);
-                    }
-                }
-                ++n_state_rows;
-            }
-            ++n_state_bound;
-        }
+    // (tensor->data) in place, so per-node copies would never be read. Node k processes the k-th
+    // 1/n_nodes range of heads of the active slot (see llama_numa_state_ranges), so those pages of every
+    // slot go to node k: same data and layout, only the physical placement changes, so other readers
+    // (checkpoints, save/restore) are unaffected. The conv state stays where it is. For buffers placed
+    // before their clear this re-asserts the policy and retries any failed range bindings;
+    // otherwise it migrates populated pages. malloc may already have populated reused pages.
+    int n_state_rows = 0;
+    size_t n_state_failed = 0;
+    const int n_state_bound = llama_numa_state_ranges(cache, hparams, n_nodes, nullptr,
+        [&](uintptr_t a0, uintptr_t a1, int n) {
+            if (!ggml_numa_bind((void *) a0, (size_t) (a1 - a0), n)) ++n_state_failed;
+        }, &n_state_rows);
+    if (n_state_failed > 0) {
+        LLAMA_LOG_WARN("%s: NUMA mirror: %zu delta-net state ranges failed their post-clear binding; "
+                       "residency below reports actual placement\n", __func__, n_state_failed);
     }
     if (n_state_bound > 0) {
-        LLAMA_LOG_INFO("%s: NUMA mirror: placed delta-net state of %d tensors (%d slots) across %d nodes by head range\n",
+        LLAMA_LOG_INFO("%s: NUMA mirror: requested delta-net state placement of %d tensors (%d slots) across %d nodes by head range\n",
                 __func__, n_state_bound, n_state_rows, n_nodes);
+        // check where the pages actually are: a huge page can hold two nodes' head ranges, and a partial
+        // migration of a populated huge page can fail silently (mbind with MPOL_MF_MOVE is best effort)
+        size_t pages = 0, on_node = 0, unknown = 0;
+        size_t wrong_node[GGML_NUMA_MAX_NODES] = { 0 };
+        const uintptr_t pg = (uintptr_t) ggml_numa_page_size();
+        llama_numa_state_ranges(cache, hparams, n_nodes, nullptr, [&](uintptr_t a0, uintptr_t a1, int n) {
+            for (uintptr_t a = a0; a < a1; a += pg) {
+                const int got = ggml_numa_page_node((const void *) a);
+                ++pages;
+                if (got < 0) ++unknown;
+                else if (got == n) ++on_node;
+                else ++wrong_node[n];
+            }
+        }, nullptr);
+        const size_t wrong = pages - on_node - unknown;
+        if (wrong > 0 || unknown > 0) {
+            LLAMA_LOG_WARN("%s: NUMA mirror: delta-net state residency: %zu of %zu pages on their node; wrong node: "
+                    "%zu of node 0's, %zu of node 1's pages; unknown %zu\n", __func__, on_node, pages,
+                    wrong_node[0], n_nodes > 1 ? wrong_node[1] : (size_t) 0, unknown);
+        } else {
+            LLAMA_LOG_INFO("%s: NUMA mirror: delta-net state residency: all %zu pages on their node\n", __func__, pages);
+        }
     }
     return true;
 }
