@@ -2616,7 +2616,9 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         else if (value == "isolate") { params.numa = GGML_NUMA_STRATEGY_ISOLATE; }
         else if (value == "numactl") { params.numa = GGML_NUMA_STRATEGY_NUMACTL; }
         else if (value == "mirror") { params.numa = GGML_NUMA_STRATEGY_MIRROR; }
+        else if (value == "shard")  { params.numa = GGML_NUMA_STRATEGY_MIRROR; }
         else { invalid_param = true; }
+        params.numa_shard = value == "shard"; // the last --numa option selects the mode
         return true;
     }
     if (arg == "--numa-mirror") {
@@ -3721,9 +3723,11 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                                         "  - numactl: use the CPU map provided by numactl\n"
                                                                         "  - mirror: duplicate model weights/KV per NUMA node so each node reads only local memory.\n"
                                                                         "            pins threads per node and uses N x RAM (N = number of NUMA nodes). implies --no-mmap.\n"
+                                                                        "  - shard: like mirror, but each node's weight copy keeps only the rows that node computes\n"
+                                                                        "           (large dense weights and MoE experts; small tensors stay mirrored). two nodes only.\n"
                                                                         "if run without this previously, it is recommended to drop the system page cache before using this\n"
                                                                         "see https://github.com/ggerganov/llama.cpp/issues/1437" });
-    options.push_back({ "*",           "       --numa-mirror LIST",     "comma list selecting what to mirror with --numa mirror:\n"
+    options.push_back({ "*",           "       --numa-mirror LIST",     "comma list selecting what to mirror with --numa mirror or shard:\n"
                                                                         "  weights, kv, all, none (default: all). implies --numa mirror" });
 
     if (llama_supports_gpu_offload()) {
@@ -4526,6 +4530,18 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
     if (params.numa == GGML_NUMA_STRATEGY_MIRROR) {
         ggml_numa_set_mirror(params.numa_mirror);
     }
+    if (params.numa_shard) {
+        // shard needs the weight mirror: it is the weight mirror with each node's unowned rows left out
+        if (params.numa != GGML_NUMA_STRATEGY_MIRROR || !(params.numa_mirror & GGML_NUMA_MIRROR_WEIGHTS)) {
+            fprintf(stderr, "%s: --numa shard requires weight mirroring (--numa-mirror must include weights)\n", __func__);
+            return iparams;
+        }
+        if (ggml_numa_node_count() != 2) {
+            fprintf(stderr, "%s: --numa shard supports exactly 2 NUMA nodes (found %d)\n", __func__, ggml_numa_node_count());
+            return iparams;
+        }
+    }
+    ggml_numa_set_shard(params.numa_shard);
 
     auto mparams = common_model_params_to_llama(params);
 

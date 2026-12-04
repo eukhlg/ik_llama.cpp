@@ -704,8 +704,11 @@ struct llama_model {
         ggml_backend_buffer_t buf;
         size_t size;
         void * node_base[GGML_NUMA_MAX_NODES];
+        void * shard0 = nullptr; // --numa shard: node 0's copy of its own rows of the sharded weights
     };
     mutable std::vector<numa_mirror_buffer> numa_mirror_bufs;
+    // --numa shard: released, inaccessible ranges of the original weight buffers (restored before freeing)
+    mutable std::vector<std::pair<void *, size_t>> numa_shard_protected;
 
     // model memory mapped files
     llama_mmaps mappings;

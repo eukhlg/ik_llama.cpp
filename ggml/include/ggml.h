@@ -1061,6 +1061,15 @@ extern "C" {
     GGML_API bool     ggml_delta_net_thread_heads(int head_dim, int n_heads, int ith0, int ith1, int nth, int * h0, int * h1);
     // attach/detach per-node copies to a tensor. node_data must have ggml_numa_node_count() entries.
     GGML_API void     ggml_numa_tensor_set_mirror(struct ggml_tensor * tensor, void * const * node_data);
+    // NUMA shard (--numa shard, roadmap 4.4/4.5): a weight mirror where each node's copy keeps only the rows
+    // that node owns (see ggml_numa_owner_boundary); the other rows are inaccessible holes. Enables ownership
+    // dispatch for every batch size. Set before the model is loaded; requires GGML_NUMA_STRATEGY_MIRROR.
+    GGML_API void     ggml_numa_set_shard(bool enable);
+    GGML_API bool     ggml_numa_shard_active(void);                // shard requested and mirror active
+    // mark a mirrored (non-view) weight as sharded: unit = rows of one ownership unit (the tensor's rows,
+    // or one half of a merged gate/up expert tensor). Its views inherit it. Set after ggml_numa_tensor_set_mirror.
+    GGML_API void     ggml_numa_tensor_set_shard_unit(struct ggml_tensor * tensor, int64_t unit);
+    GGML_API int64_t  ggml_numa_tensor_shard_unit(const struct ggml_tensor * tensor); // 0 = not sharded
     // NUMA guard audit (diagnostic, GGML_NUMA_GUARD_AUDIT=<N>): guard the pages of each mirrored weight
     // copy outside the planned node's rows and sample first protection faults (roadmap 4.3).
     // Linux only, process-wide; use with one model, no concurrent graph execution. Add after mirroring.

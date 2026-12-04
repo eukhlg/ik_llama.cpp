@@ -361,6 +361,7 @@ struct gpt_params {
 
     ggml_numa_strategy numa = GGML_NUMA_STRATEGY_DISABLED;
     uint32_t numa_mirror = GGML_NUMA_MIRROR_ALL; // which data to duplicate per node when numa == mirror
+    bool     numa_shard  = false;                // --numa shard: mirror, each node keeping only its own weight rows
 
     enum llama_split_mode        split_mode        = LLAMA_SPLIT_MODE_LAYER; // how to split the model across GPUs
     enum llama_rope_scaling_type rope_scaling_type = LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED;

@@ -442,8 +442,18 @@ llama_model::~llama_model() {
         for (int n = 1; n < ggml_numa_node_count(); ++n) { // node_base[0] aliases the original buffer
             ggml_numa_free(mb.node_base[n], mb.size);
         }
+        ggml_numa_free(mb.shard0, mb.size);
     }
     numa_mirror_bufs.clear();
+#if defined(__linux__)
+    // the original buffers are malloc'ed: make their released ranges accessible again before freeing them
+    for (auto & r : numa_shard_protected) {
+        if (mprotect(r.first, r.second, PROT_READ | PROT_WRITE) != 0) {
+            GGML_ABORT("NUMA shard: restoring original buffer permissions before free failed: %s", strerror(errno));
+        }
+    }
+#endif
+    numa_shard_protected.clear();
     for (struct ggml_context * ctx : ctxs) {
         ggml_free(ctx);
     }
@@ -9981,24 +9991,31 @@ static void llama_numa_parallel_range(int node, size_t size, const std::function
     }
     std::vector<std::thread> workers;
     workers.reserve(nt);
-    for (size_t t = 0; t < nt; ++t) {
-        const size_t b = t == 0      ? 0    : ((size * t) / nt) & ~(align - 1);
-        const size_t e = t + 1 == nt ? size : ((size * (t + 1)) / nt) & ~(align - 1);
-        if (e <= b) continue;
-        const int cpu = cpus.empty() ? -1 : cpus[t % cpus.size()];
-        workers.emplace_back([&fn, b, e, cpu]() {
+    try {
+        for (size_t t = 0; t < nt; ++t) {
+            const size_t b = t == 0      ? 0    : ((size * t) / nt) & ~(align - 1);
+            const size_t e = t + 1 == nt ? size : ((size * (t + 1)) / nt) & ~(align - 1);
+            if (e <= b) continue;
+            const int cpu = cpus.empty() ? -1 : cpus[t % cpus.size()];
+            workers.emplace_back([&fn, b, e, cpu]() {
 #if defined(__linux__)
-            if (cpu >= 0) {
-                cpu_set_t m;
-                CPU_ZERO(&m);
-                CPU_SET(cpu, &m);
-                pthread_setaffinity_np(pthread_self(), sizeof(m), &m);
-            }
+                if (cpu >= 0) {
+                    cpu_set_t m;
+                    CPU_ZERO(&m);
+                    CPU_SET(cpu, &m);
+                    pthread_setaffinity_np(pthread_self(), sizeof(m), &m);
+                }
 #else
-            GGML_UNUSED(cpu);
+                GGML_UNUSED(cpu);
 #endif
-            fn(b, e);
-        });
+                fn(b, e);
+            });
+        }
+    } catch (...) {
+        // std::thread construction can fail after earlier workers have started. Join
+        // them before unwinding; destroying a joinable thread calls std::terminate.
+        for (auto & w : workers) if (w.joinable()) w.join();
+        throw;
     }
     for (auto & w : workers) w.join();
 }
@@ -10007,9 +10024,14 @@ static void llama_numa_parallel_range(int node, size_t size, const std::function
 static void * llama_numa_copy_to_node(const void * src, size_t size, int node) {
     void * p = ggml_numa_alloc(size, node);
     if (!p) return nullptr;
-    llama_numa_parallel_range(node, size, [p, src](size_t b, size_t e) {
-        memcpy((char *) p + b, (const char *) src + b, e - b);
-    });
+    try {
+        llama_numa_parallel_range(node, size, [p, src](size_t b, size_t e) {
+            memcpy((char *) p + b, (const char *) src + b, e - b);
+        });
+    } catch (...) {
+        ggml_numa_free(p, size);
+        throw;
+    }
     return p;
 }
 
@@ -10019,6 +10041,393 @@ static void llama_numa_bind_parallel(void * ptr, size_t size, int node) {
         ggml_numa_bind((char *) ptr + b, e - b, node);
     });
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// --numa shard (roadmap 4.4 / 4.5): the weight mirror, with each node's copy holding only the rows that node
+// computes. Ownership rule: ggml_numa_owner_boundary (node 0 rows [0, B), node 1 [B, rows), per half of a
+// merged gate/up expert tensor). Sharded: large 2D weights without views (>= 768 rows, rows % 32 == 0,
+// >= 1 MiB) and MoE expert stacks (rows per unit >= 64, % 32 == 0), except token_embd and output (read
+// outside the graph, e.g. by draft-model setup). Everything else stays mirrored in full.
+//
+// Layout: every node copy keeps the buffer's full virtual layout (same offsets as the original). Owned rows,
+// rounded out to whole pages (boundary pages hold valid neighbouring rows, never zeros), are populated;
+// every other page of a copy is never touched and is PROT_NONE, so an access outside the plan faults
+// instead of reading zeros. Sparse extents get MADV_NOHUGEPAGE before population; mirrored (dense) parts
+// of the node 1 copy keep THP. Node 0 reads its sharded rows from its own sparse copy; the original
+// buffer keeps the mirrored tensors (node 0's copy of those, as with --numa mirror) and releases the full
+// extents of the sharded ones (MADV_DONTNEED + PROT_NONE), so any non-owned read of a sharded tensor via
+// tensor->data faults too. Peak memory during setup is the original plus the populated copies.
+#if defined(__linux__)
+using llama_byte_range = std::pair<size_t, size_t>;   // [first, second)
+
+static void llama_byte_ranges_merge(std::vector<llama_byte_range> & v) {
+    std::sort(v.begin(), v.end());
+    size_t k = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        const llama_byte_range r = v[i];
+        if (r.first >= r.second) continue;
+        if (k > 0 && r.first <= v[k-1].second) {
+            v[k-1].second = std::max(v[k-1].second, r.second);
+        } else {
+            v[k++] = r;
+        }
+    }
+    v.resize(k);
+}
+
+// [lo, hi) minus the sorted, merged ranges in `keep`
+static std::vector<llama_byte_range> llama_byte_ranges_complement(const std::vector<llama_byte_range> & keep,
+                                                                  size_t lo, size_t hi) {
+    std::vector<llama_byte_range> out;
+    size_t cur = lo;
+    for (const auto & r : keep) {
+        if (r.second <= cur) continue;
+        if (r.first >= hi) break;
+        if (r.first > cur) out.push_back({cur, r.first});
+        cur = std::max(cur, r.second);
+    }
+    if (cur < hi) out.push_back({cur, hi});
+    return out;
+}
+
+// rows of one ownership unit when `t` (a non-view weight) is sharded, else 0. `views` are all views of t.
+static int64_t llama_numa_shard_unit(const ggml_tensor * t, const std::vector<const ggml_tensor *> * views) {
+    if (!ggml_is_contiguous(t) || t->ne[3] != 1) return 0;
+    if (strstr(t->name, "token_embd") || strncmp(t->name, "output.", 7) == 0) return 0;
+    const bool experts = strstr(t->name, "_exps") != nullptr && t->ne[2] > 1;
+    if (!experts) {
+        // Dense gate/up may be consumed by GGML_OP_FUSED_UP_GATE, which has no owned
+        // dispatch yet. Keep both ordinary and shared-expert projections fully mirrored.
+        if (strstr(t->name, "ffn_up") || strstr(t->name, "ffn_gate")) return 0;
+        // dense: the kernels' rule is per addressed tensor, so a parent with views (merged QKV) stays mirrored
+        if (t->ne[2] != 1 || t->ne[1] < 768 || t->ne[1] % 32 != 0 || ggml_nbytes(t) < (1u << 20)) return 0;
+        return views && !views->empty() ? 0 : t->ne[1];
+    }
+    const bool merged = strstr(t->name, "gate_up_exps") != nullptr || strstr(t->name, "up_gate_exps") != nullptr;
+    if (merged && t->ne[1] % 2 != 0) return 0;
+    const int64_t unit = merged ? t->ne[1] / 2 : t->ne[1];
+    if (unit < 64 || unit % 32 != 0) return 0;
+    // views must be whole units (the gate/up halves) of every expert, so their rule equals the parent's
+    for (const ggml_tensor * v : views ? *views : std::vector<const ggml_tensor *>{}) {
+        const size_t vo = (size_t) ((const char *) v->data - (const char *) t->data);
+        const bool ok = v->type == t->type && v->ne[0] == t->ne[0] && v->ne[1] == unit && v->ne[2] == t->ne[2] &&
+                        v->ne[3] == 1 && v->nb[1] == t->nb[1] && v->nb[2] == t->nb[2] &&
+                        (vo == 0 || (merged && vo == (size_t) unit * t->nb[1]));
+        if (!ok) return 0;
+    }
+    return unit;
+}
+
+// byte ranges (buffer offsets) of the rows `node` owns in sharded tensor t at buffer offset `off`
+static void llama_numa_shard_owned(const ggml_tensor * t, size_t off, int64_t unit, int node,
+                                   std::vector<llama_byte_range> & out) {
+    const int64_t B  = ggml_numa_owner_boundary(unit);
+    const int64_t r0 = node == 0 ? 0 : B;
+    const int64_t r1 = node == 0 ? B : unit;
+    for (int64_t s = 0; s < t->ne[2]; ++s) {
+        for (int64_t h = 0; h < t->ne[1] / unit; ++h) {
+            const size_t slab = off + (size_t) s * t->nb[2];
+            out.push_back({slab + (size_t) (h*unit + r0) * t->nb[1], slab + (size_t) (h*unit + r1) * t->nb[1]});
+        }
+    }
+}
+
+// copy the `keep` ranges (sorted, merged, clamped to `size`) of src into dst on `node`'s threads
+static void llama_numa_copy_ranges(char * dst, const char * src, size_t size,
+                                   const std::vector<llama_byte_range> & keep, int node) {
+    if (keep.empty()) return;
+    llama_numa_parallel_range(node, std::min(keep.back().second, size), [&](size_t b, size_t e) {
+        auto it = std::partition_point(keep.begin(), keep.end(), [b](const llama_byte_range & r) { return r.second <= b; });
+        for (; it != keep.end() && it->first < e; ++it) {
+            const size_t lo = std::max(it->first, b);
+            const size_t hi = std::min(std::min(it->second, e), size);
+            if (lo < hi) memcpy(dst + lo, src + lo, hi - lo);
+        }
+    });
+}
+
+static size_t llama_read_size_file(const char * path) {
+    FILE * f = fopen(path, "r");
+    if (!f) return 0;
+    size_t v = 0;
+    if (fscanf(f, "%zu", &v) != 1) v = 0;
+    fclose(f);
+    return v;
+}
+
+static size_t llama_count_maps() {
+    FILE * f = fopen("/proc/self/maps", "r");
+    if (!f) return 0;
+    size_t n = 0;
+    for (int c; (c = fgetc(f)) != EOF; ) n += c == '\n';
+    fclose(f);
+    return n;
+}
+
+static bool llama_numa_shard_model_weights(const llama_model & model) {
+    if (ggml_numa_node_count() != 2) {
+        LLAMA_LOG_ERROR("%s: --numa shard supports exactly 2 NUMA nodes\n", __func__);
+        return false;
+    }
+    if (getenv("GGML_NUMA_GUARD_AUDIT")) {
+        LLAMA_LOG_WARN("%s: NUMA shard: GGML_NUMA_GUARD_AUDIT is ignored (holes are unbacked, not audited)\n", __func__);
+    }
+    const size_t page = ggml_numa_page_size();
+    const size_t huge = 2u << 20;
+    auto pg_up = [page](size_t x) { return (x + page - 1) / page * page; };
+    auto pg_dn = [page](size_t x) { return x / page * page; };
+
+    // all views, by their root (non-view) tensor
+    std::map<const ggml_tensor *, std::vector<const ggml_tensor *>> views;
+    for (struct ggml_context * ctx : model.ctxs) {
+        for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (!t->view_src) continue;
+            const ggml_tensor * root = t;
+            while (root->view_src) root = root->view_src;
+            views[root].push_back(t);
+        }
+    }
+
+    struct shard_tensor { ggml_tensor * t; size_t off; int64_t unit; };
+    struct shard_plan {
+        ggml_backend_buffer_t buf;
+        char * base;
+        size_t size;
+        size_t alloc;                          // reservation length of a node copy (ggml_numa_alloc rounding)
+        std::vector<shard_tensor> st;
+        std::vector<llama_byte_range> ext;     // extents of the sharded tensors (offsets)
+        std::vector<llama_byte_range> keep[2]; // populated pages of each node copy (offsets)
+        size_t populated[2] = { 0, 0 };
+        void * copy[2] = { nullptr, nullptr };
+    };
+    std::vector<shard_plan> plans;
+    std::map<const ggml_tensor *, int64_t> unit_of;
+    size_t total_host = 0, sharded_bytes = 0, est_maps = 0;
+    int n_dense = 0, n_experts = 0;
+
+    for (auto buf : model.bufs) {
+        if (!buf || !ggml_backend_buffer_is_host(buf)) continue;
+        shard_plan p;
+        p.buf   = buf;
+        p.base  = (char *) ggml_backend_buffer_get_base(buf);
+        p.size  = ggml_backend_buffer_get_size(buf);
+        p.alloc = (p.size + huge - 1) & ~(huge - 1);
+        total_host += p.size;
+        for (struct ggml_context * ctx : model.ctxs) {
+            for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+                if (!t->data || t->view_src || t->buffer != buf) continue;
+                auto vit = views.find(t);
+                const int64_t unit = llama_numa_shard_unit(t, vit == views.end() ? nullptr : &vit->second);
+                if (!unit) continue;
+                const size_t off = (size_t) ((char *) t->data - p.base);
+                p.st.push_back({t, off, unit});
+                p.ext.push_back({off, off + ggml_nbytes(t)});
+                unit_of[t] = unit;
+                sharded_bytes += ggml_nbytes(t);
+                (t->ne[2] > 1 ? n_experts : n_dense)++;
+            }
+        }
+        llama_byte_ranges_merge(p.ext);
+        // node 0 copy: its own rows only (mirrored tensors stay in the original buffer, as with the mirror);
+        // node 1 copy: everything outside the sharded extents plus its own rows
+        for (const auto & s : p.st) llama_numa_shard_owned(s.t, s.off, s.unit, 0, p.keep[0]);
+        p.keep[1] = llama_byte_ranges_complement(p.ext, 0, p.size);
+        for (const auto & s : p.st) llama_numa_shard_owned(s.t, s.off, s.unit, 1, p.keep[1]);
+        for (int n = 0; n < 2; ++n) {
+            for (auto & r : p.keep[n]) r = { pg_dn(r.first), pg_up(r.second) };   // whole pages, real data
+            llama_byte_ranges_merge(p.keep[n]);
+            for (const auto & r : p.keep[n]) p.populated[n] += std::min(r.second, pg_up(p.size)) - r.first;
+            est_maps += 2*p.keep[n].size() + 2*p.ext.size() + 4;   // populated/hole alternation, THP advice
+        }
+        est_maps += 2*p.ext.size() + 2;                            // released ranges of the original
+        plans.push_back(std::move(p));
+    }
+    if (plans.empty()) return true;
+
+    size_t populated_total = 0, populated_node[2] = { 0, 0 };
+    for (const auto & p : plans) {
+        for (int n = 0; n < 2; ++n) { populated_node[n] += p.populated[n]; populated_total += p.populated[n]; }
+    }
+    const size_t avail = llama_get_available_ram_bytes();
+    LLAMA_LOG_INFO("%s: NUMA shard: host weights %.2f GiB, sharded %.2f GiB (%d dense, %d expert tensors); "
+            "copies need %.2f GiB (node 0 %.2f, node 1 %.2f; %.2f GiB available)\n", __func__,
+            total_host/1073741824.0, sharded_bytes/1073741824.0, n_dense, n_experts, populated_total/1073741824.0,
+            populated_node[0]/1073741824.0, populated_node[1]/1073741824.0, avail/1073741824.0);
+
+    // every populated run and every hole is its own mapping: check the process map limit up front
+    const size_t max_maps = llama_read_size_file("/proc/sys/vm/max_map_count");
+    const size_t cur_maps = llama_count_maps();
+    if (max_maps > 0 && cur_maps + est_maps + 4096 > max_maps) {
+        LLAMA_LOG_ERROR("%s: NUMA shard: needs about %zu more memory mappings (%zu in use, vm.max_map_count = %zu). "
+                "Raise vm.max_map_count (e.g. sysctl -w vm.max_map_count=1048576).\n",
+                __func__, est_maps, cur_maps, max_maps);
+        return false;
+    }
+    if (avail > 0 && populated_total + (2ull << 30) > avail) {
+        LLAMA_LOG_ERROR("%s: NUMA shard: insufficient free RAM for the node copies (need %.2f GiB, %.2f GiB available)\n",
+                __func__, populated_total/1073741824.0, avail/1073741824.0);
+        return false;
+    }
+
+    // Reserve bookkeeping while the source is still intact. Avoid vector allocation
+    // failures after releasing original weights but before registering their cleanup.
+    size_t protected_capacity = model.numa_shard_protected.size();
+    for (const auto & p : plans) protected_capacity += p.ext.size();
+    model.numa_shard_protected.reserve(protected_capacity);
+    model.numa_mirror_bufs.reserve(model.numa_mirror_bufs.size() + plans.size() + 1);
+
+    const int64_t t_start = ggml_time_us();
+    auto free_copies = [&plans]() {
+        for (auto & p : plans) {
+            for (int n = 0; n < 2; ++n) { ggml_numa_free(p.copy[n], p.size); p.copy[n] = nullptr; }
+        }
+    };
+
+    // phase 1: node copies. Nothing in the original buffers changes yet, so a failure here rolls back fully.
+    try {
+        for (auto & p : plans) {
+            for (int n = 0; n < 2; ++n) {
+                char * c = (char *) ggml_numa_alloc(p.size, n);
+                if (!c) {
+                    LLAMA_LOG_ERROR("%s: NUMA shard: allocation of the node %d copy failed\n", __func__, n);
+                    free_copies();
+                    return false;
+                }
+                p.copy[n] = c;
+                // 4 KiB pages in the sparse extents (before anything is populated): a huge page would back the holes
+                for (const auto & r : p.ext) {
+                    const size_t lo = pg_dn(r.first), hi = std::min(pg_up(r.second), p.alloc);
+                    if (lo < hi && madvise(c + lo, hi - lo, MADV_NOHUGEPAGE) != 0) {
+                        LLAMA_LOG_ERROR("%s: NUMA shard: madvise(MADV_NOHUGEPAGE) failed: %s\n", __func__, strerror(errno));
+                        free_copies();
+                        return false;
+                    }
+                }
+                llama_numa_copy_ranges(c, p.base, p.size, p.keep[n], n);
+                for (const auto & h : llama_byte_ranges_complement(p.keep[n], 0, p.alloc)) {
+                    if (mprotect(c + h.first, h.second - h.first, PROT_NONE) != 0) {
+                        LLAMA_LOG_ERROR("%s: NUMA shard: mprotect of a node %d hole failed: %s\n", __func__, n, strerror(errno));
+                        free_copies();
+                        return false;
+                    }
+                }
+            }
+        }
+    } catch (const std::exception & e) {
+        // The launch helper has joined all workers; no copy can still write into
+        // these buffers. The originals are intact, so phase 1 can roll back.
+        free_copies();
+        LLAMA_LOG_ERROR("%s: NUMA shard: preparing sparse copies failed: %s\n", __func__, e.what());
+        return false;
+    } catch (...) {
+        free_copies();
+        throw;
+    }
+
+    // phase 2: release the sharded extents of the original buffers (whole pages inside each extent: pages
+    // shared with a mirrored neighbour stay), then bind what remains to node 0, then make the released
+    // ranges inaccessible. After this point there is no rollback: any failure, including an exception
+    // (allocation, thread creation in the bind), would leave released pages readable as zeros, so it aborts.
+    size_t released = 0;
+    try {
+    for (auto & p : plans) {
+        std::vector<std::pair<void *, size_t>> rel;
+        rel.reserve(p.ext.size());
+        for (const auto & r : p.ext) {
+            const uintptr_t lo = ((uintptr_t) (p.base + r.first) + page - 1) & ~(uintptr_t) (page - 1);
+            const uintptr_t hi =  (uintptr_t) (p.base + r.second)            & ~(uintptr_t) (page - 1);
+            if (lo >= hi) continue;
+            munlock((void *) lo, hi - lo);   // --mlock: MADV_DONTNEED refuses locked pages
+            if (madvise((void *) lo, hi - lo, MADV_DONTNEED) != 0) {
+                GGML_ABORT("NUMA shard: discarding original weight pages failed (%s); cannot complete storage sharding",
+                           strerror(errno));
+            } else {
+                released += hi - lo;
+            }
+            rel.push_back({(void *) lo, hi - lo});
+        }
+        llama_numa_bind_parallel(p.base, p.size, 0);
+        for (const auto & r : rel) {
+            if (mprotect(r.first, r.second, PROT_NONE) != 0) {
+                GGML_ABORT("NUMA shard: mprotect of a released original range failed: %s", strerror(errno));
+            }
+            model.numa_shard_protected.push_back(r);
+        }
+
+        llama_model::numa_mirror_buffer mb;
+        mb.buf  = p.buf;
+        mb.size = p.size;
+        for (int n = 0; n < GGML_NUMA_MAX_NODES; ++n) mb.node_base[n] = nullptr;
+        mb.node_base[0] = p.base;      // mirrored tensors on node 0: the original buffer
+        mb.node_base[1] = p.copy[1];
+        mb.shard0       = p.copy[0];   // sharded tensors on node 0: its sparse copy
+        model.numa_mirror_bufs.push_back(mb);
+    }
+    } catch (const std::exception & e) {
+        GGML_ABORT("NUMA shard: failure after original weight pages were released: %s", e.what());
+    }
+
+    // point every (non-view) host weight tensor at its per-node data and mark the sharded ones
+    int n_mirrored = 0;
+    for (struct ggml_context * ctx : model.ctxs) {
+        for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (!t->data || t->view_src || !t->buffer || !ggml_backend_buffer_is_host(t->buffer)) continue;
+            const llama_model::numa_mirror_buffer * mb = nullptr;
+            for (auto & cand : model.numa_mirror_bufs) {
+                if (cand.buf == t->buffer) { mb = &cand; break; }
+            }
+            if (!mb) continue;
+            const size_t off  = (size_t) ((const char *) t->data - (const char *) mb->node_base[0]);
+            const auto   uit  = unit_of.find(t);
+            void * node_data[GGML_NUMA_MAX_NODES] = { nullptr };
+            node_data[0] = (char *) (uit != unit_of.end() ? mb->shard0 : mb->node_base[0]) + off;
+            node_data[1] = (char *) mb->node_base[1] + off;
+            ggml_numa_tensor_set_mirror(t, node_data);
+            if (uit != unit_of.end()) ggml_numa_tensor_set_shard_unit(t, uit->second);
+            ++n_mirrored;
+        }
+    }
+
+    // the requantized output head (-mtprot) has its own buffer: mirrored in full, as with --numa mirror
+    ggml_tensor * extra_out = model.output_mtp_ptr.get();
+    if (extra_out && extra_out->data && extra_out->buffer && ggml_backend_buffer_is_host(extra_out->buffer)) {
+        llama_model::numa_mirror_buffer mb;
+        mb.buf  = extra_out->buffer;
+        mb.size = ggml_backend_buffer_get_size(extra_out->buffer);
+        void * base = ggml_backend_buffer_get_base(extra_out->buffer);
+        for (int n = 0; n < GGML_NUMA_MAX_NODES; ++n) mb.node_base[n] = nullptr;
+        mb.node_base[0] = base;
+        llama_numa_bind_parallel(base, mb.size, 0);
+        void * p1 = llama_numa_copy_to_node(base, mb.size, 1);
+        if (p1) {
+            mb.node_base[1] = p1;
+            const size_t off = (size_t) ((const char *) extra_out->data - (const char *) base);
+            void * node_data[GGML_NUMA_MAX_NODES] = { nullptr };
+            node_data[0] = (char *) base + off;
+            node_data[1] = (char *) p1 + off;
+            ggml_numa_tensor_set_mirror(extra_out, node_data);
+            model.numa_mirror_bufs.push_back(mb);
+            ++n_mirrored;
+        } else {
+            LLAMA_LOG_WARN("%s: NUMA shard: could not mirror %s\n", __func__, extra_out->name);
+        }
+    }
+
+    size_t reserved = 0;
+    for (const auto & p : plans) reserved += p.alloc;
+    LLAMA_LOG_INFO("%s: NUMA shard: %d weight tensors placed in %.1f s; per node copy: reserved %.2f GiB, "
+            "populated node 0 %.2f GiB (sharded rows only), node 1 %.2f GiB; original released %.2f GiB\n",
+            __func__, n_mirrored, (ggml_time_us() - t_start)*1e-6, reserved/1073741824.0,
+            populated_node[0]/1073741824.0, populated_node[1]/1073741824.0, released/1073741824.0);
+    return true;
+}
+#else
+static bool llama_numa_shard_model_weights(const llama_model & model) {
+    GGML_UNUSED(model);
+    LLAMA_LOG_ERROR("%s: --numa shard is only supported on Linux\n", __func__);
+    return false;
+}
+#endif
 
 // Duplicate the model's host weight buffers once per NUMA node and point each weight tensor at its
 // per-node copies (see ggml_numa_tensor_data). Must run AFTER all weight repacking (load-time and
@@ -10033,6 +10442,9 @@ static bool llama_mirror_model_weights(const llama_model & model) {
     const int n_nodes = ggml_numa_node_count();
     if (n_nodes < 2) {
         return true;
+    }
+    if (ggml_numa_shard_active()) {
+        return llama_numa_shard_model_weights(model);
     }
 
     size_t total_host = 0;
@@ -10364,6 +10776,11 @@ static void llama_repack_up_gate_exps(llama_context & lctx) {
         }
     }
     if (!needs_repack) return;
+    if (ggml_numa_shard_active() && !model.numa_mirror_bufs.empty()) {
+        // the source rows were released when the weights were sharded (first context)
+        GGML_ABORT("--numa shard: up/gate expert repacking requested after the weights were sharded; "
+                   "create a single context per model");
+    }
 
     std::vector<char> aux_buffer_up, aux_buffer_gate, aux_buffer_up_gate;
     for (int il = 0; il < int(model.layers.size()); ++il) {
@@ -11208,6 +11625,12 @@ struct llama_context * llama_init_from_model(
 
             if (pipeline_parallel) {
                 LLAMA_LOG_INFO("%s: pipeline parallelism enabled (n_copies=%d)\n", __func__, ggml_backend_sched_get_n_copies(ctx->sched));
+            }
+
+            if (ggml_numa_shard_active() && (cparams.prefetch_experts || cparams.moe_cache_size > 0)) {
+                LLAMA_LOG_ERROR("%s: --numa shard does not support expert prefetch or the MoE cache\n", __func__);
+                llama_free(ctx);
+                return nullptr;
             }
 
             llama_repack_up_gate_exps(*ctx);
