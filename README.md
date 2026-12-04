@@ -1,19 +1,19 @@
-# ik_llama.cpp with NUMA mirror and shard modes and faster decoding
+# ik_llama.cpp with extra NUMA modes and faster decoding
 
 This is a fork of [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) — itself a
 performance-focused fork of [llama.cpp](https://github.com/ggerganov/llama.cpp) (see the
-original README below) — that adds two NUMA modes for fast CPU inference on multi-socket /
+original README below) — that adds extra NUMA modes for fast CPU inference on multi-socket /
 multi-NUMA-node servers: **`--numa mirror`** keeps a full copy of the model on every node, and
-**`--numa shard`** keeps on each node only the weight rows that node computes, for about half
+**`--numa shard`** keeps only the weight rows each node computes, using about half
 the weight memory.
+In both modes, it generates at 1.62–1.64× the speed of a single node and 1.79–1.84× that of both nodes using **`--numa split`**, **`--numa isolate`**, or **`--numa distribute`** (see [Mirror](#mirror)).
+
+**NUMA mirrororing**
 
 The NUMA mirroring code is borrowed from the upstream
 [mikechambers84/ik_llama.cpp](https://github.com/mikechambers84/ik_llama.cpp/tree/numa-mirror)
 `numa-mirror` branch by Mike Chambers. This fork merges it into current ik_llama.cpp `main`,
-keeps it up to date (last sync: e7742f52, 2026-12-02), and adds the changes below. Several
-general ones have since been merged upstream; they are marked with their pull request.
-
-**For the NUMA mirror**
+keeps it up to date (last sync: e7742f52, 2026-12-02), and adds the changes below.
 
 - **Coverage of newer ik_llama.cpp code paths:** the expert-chunking MoE kernels and fused
   up/gate ops read the node-local weight copies; the `-mtprot` requantized MTP output head
@@ -33,15 +33,11 @@ general ones have since been merged upstream; they are marked with their pull re
   in free RAM now fails at startup instead of silently running unmirrored
   (`LLAMA_NUMA_MIRROR_FALLBACK=1` restores the fallback).
 
-With all changes, `--numa mirror` on two nodes generates 58.0 / 60.3 / 62.3 tok/s at MTP draft
-1 / 2 / 3 (see [Mirror](#mirror)): 1.62–1.64× a single node and 1.79–1.84× both nodes without
-mirroring, on the same upstream base.
-
-**For the NUMA sharding**
+**NUMA sharding**
 
 - **`--numa shard`:** a weight mirror in which each node's copy holds only the rows that node
   computes, for large dense weights and MoE experts; small tensors, embeddings, the output heads
-  and dense gate/up stay mirrored. On this model it saves 19.15 GiB of 45.6 GiB process memory
+  and dense gate/up stay mirrored. On this model it saves ~40% process memory compared to mirroring mode
   (see [NUMA sharding](#numa-sharding)).
 - **Fixed row ownership:** one boundary per tensor, independent of path and thread count
   (B = rows/2 rounded down to 16; per half for merged gate/up experts). Dense matmuls split their
@@ -55,7 +51,8 @@ mirroring, on the same upstream base.
   pages are released right after, so loading peaks at about the final footprint (23.0 GiB)
   instead of the original plus all copies (41.8 GiB).
 
-**General (also without the mirror)**
+**General (also without the mirror|shard)**
+Several general changes have since been merged upstream; they are marked with their pull request.
 
 - **Faster delta-net (Qwen3-Next / Qwen3.5 / Qwen3.6 linear attention):** work is balanced
   by (head, row block), with an AVX-512 path.
@@ -101,51 +98,114 @@ link (UPI / Infinity Fabric). That cross-socket traffic becomes the bottleneck �
 second socket's cores often gives little speedup, and can even make **token generation
 slower** than using a single socket.
 
-`--numa mirror` fixes this by keeping one **full, node-local copy** of the read-mostly data
-on **every NUMA node**:
+`--numa mirror` and `--numa shard` solve this by keeping data **node-local** so each socket
+runs at its full local memory bandwidth:
+
+### `--numa mirror` (full copy per node)
+
+`--numa mirror` keeps one **full, node-local copy** of the read-mostly data on **every NUMA
+node**:
 
 - **Model weights** are duplicated once per node.
 - **The KV cache** is duplicated once per node (writes are replicated to all copies; reads
   stay local).
 - **Inference threads are pinned per node** and only ever touch their node-local copies, so
   no model data is read across the inter-socket link.
-- A **NUMA-aware hierarchical barrier** keeps the per-op thread synchronization (otherwise a
+- A **NUMA-aware hierarchical barrier** keeps per-op thread synchronization (otherwise a
   major cross-socket cost during token generation) from becoming the new bottleneck.
 
-Each socket then runs at its full *local* memory bandwidth, so a multi-socket box can
-actually put all of its sockets to work. The gain is largest for **token generation**
-(memory-bandwidth bound) and more modest for prompt processing (compute bound).
+The gain is largest for **token generation** (memory-bandwidth bound) and more modest for
+prompt processing (compute bound).
 
-The trade-off is memory: mirroring uses **N× RAM** (N = number of NUMA nodes), so the model
-has to fit that many times. Because of this, `--numa mirror` implies `--no-mmap`.
+The trade-off is memory: mirroring uses **N× RAM** (`N` = number of NUMA nodes), so the
+model must fit that many times. Because of this, `--numa mirror` implies `--no-mmap`. To
+avoid this memory overhead on dual-socket systems, use **`--numa shard`**.
+
+### `--numa shard` (split weights across two nodes)
+
+`--numa shard` is a memory-saving variant of mirror mode: each node keeps only its own half
+of the rows for large weights and computes only those rows, so it never needs the other
+half.
+
+- **Large model weights are split in half by row:** Node 0 owns the top half of each eligible
+  weight matrix and node 1 owns the bottom half (covering ~96% of model weights on
+  Qwen3.6-35B-A3B). Only a node's assigned rows are backed by physical RAM.
+- **Small weights and the KV cache stay mirrored:** Embeddings, norms, routers, merged QKV
+  weights, and the KV cache are still duplicated on both nodes so every layer has local
+  access to them.
+- **Inference threads compute only their node's rows:** Each socket runs matrix
+  multiplications strictly on its own weight rows with its own local threads, avoiding
+  cross-socket memory reads.
+- **Uses the same NUMA-aware barrier** as mirror mode to keep per-op thread synchronization
+  fast across sockets.
+
+![Memory per NUMA node with --numa shard](docs/images/numa-shard-memory.svg)
+
+*Qwen3.6-35B-A3B Q4_K_M on two nodes, steady state: process pages per node, including the KV
+cache and, on node 0, the compute buffers.*
+
+---
 
 ## How to use it
 
-```
-# auto-detect the NUMA nodes and mirror weights + KV across all of them
+### Using `--numa mirror`
+
+```bash
+# Auto-detect NUMA nodes and mirror weights + KV across all of them
 ./build/bin/llama-cli -m model.gguf --numa mirror -t <total physical cores> -p "..."
+
 ```
 
-- `--numa mirror` works in every tool that supports `--numa` (`llama-cli`, `llama-server`,
-  `llama-bench`, …).
-- `--numa-mirror <list>` selects *what* to mirror: `weights`, `kv`, `all` (default) or
-  `none` — e.g. `--numa-mirror weights` to mirror only the weights. This component selector is
-  available in the main tools (`llama-cli`, `llama-server`, …); `llama-bench` accepts
-  `--numa mirror` only and always mirrors everything (`weights` + `kv`).
-- **Requirements:** Linux, more than one NUMA node, and enough RAM to hold the model N times.
-  For best results, disable kernel auto-balancing:
-  `echo 0 | sudo tee /proc/sys/kernel/numa_balancing`.
-- **Thread count:** token generation is memory-bandwidth bound and may peak *below* the full
-  physical-core count; it can be worth sweeping `-t` to find the sweet spot for your machine.
-- **Pin threads to CPUs:** add `-cr <cpus>` (e.g. `-cr 0-23`) so thread *i* runs on the
-  *i*-th listed CPU. List node 0's CPUs first, then node 1's, matching the mirror's
-  split of threads into one block per node. This cut barrier imbalance from 23.5% to
-  16.7% of thread time in our tests.
+* **Supported tools:** `--numa mirror` works in every tool that supports `--numa`
+(`llama-cli`, `llama-server`, `llama-bench`, etc.).
+* **Component selection:** `--numa-mirror <list>` selects *what* to mirror: `weights`, `kv`,
+`all` (default), or `none` (e.g., `--numa-mirror weights` to mirror only the weights). This
+selector is available in the main tools (`llama-cli`, `llama-server`, etc.); `llama-bench`
+accepts `--numa mirror` only and always mirrors everything (`weights` + `kv`).
+* **Requirements:** Linux, 2 or more NUMA nodes, and enough RAM to hold the model `N` times.
+For best results, disable kernel NUMA auto-balancing:
+```bash
+echo 0 | sudo tee /proc/sys/kernel/numa_balancing
 
-- **Recommended for Qwen3.5 / Qwen3.6 MoE with MTP:**
-  `--numa mirror -t <all cores> -cr <cpus> -rtr -mtprot iq4_xs -ub 1024 --spec-type mtp:n_max=3,p_min=0.75`.
-  `-ub 1024` makes prompt processing 8–9% faster at 4k–8k tokens and costs nothing in
-  generation (compute buffers grow from 0.5 to 1 GB).
+```
+* **Thread count:** Token generation is memory-bandwidth bound and may peak *below* the full
+physical-core count; it is worth sweeping `-t` to find the sweet spot for your machine.
+* **Pin threads to CPUs:** Add `-cr <cpus>` (e.g., `-cr 0-23`) so thread *i* runs on the
+*i*-th listed CPU. List node 0's CPUs first, then node 1's, matching how mirror mode splits
+threads into one block per node. In our tests, this cut barrier imbalance from 23.5% to
+16.7% of thread time.
+* **Recommended for Qwen3.5 / Qwen3.6 MoE with MTP:**
+```bash
+--numa mirror -t <all cores> -cr <cpus> -rtr -mtprot iq4_xs -ub 1024 --spec-type mtp:n_max=3,p_min=0.75
+
+```
+
+Using `-ub 1024` makes prompt processing 8–9% faster at 4k–8k tokens and costs nothing in
+token generation (compute buffers grow from 0.5 to 1 GiB).
+
+### Using `--numa shard`
+
+```bash
+./build/bin/llama-server -m model.gguf --numa shard -t <total physical cores> -cr <cpus> ...
+
+```
+
+* **Supported tools:** `--numa shard` replaces `--numa mirror` in `llama-cli`, `llama-server`,
+and other tools using the common arguments (not supported in `llama-bench`). `--numa-mirror`
+still controls KV cache mirroring and must include `weights`.
+* **Requirements:** Linux, **exactly two NUMA nodes**, and a high enough memory-mapping limit.
+The sparse copies use about 128,000 memory mappings on Qwen3.6-35B-A3B, exceeding the common
+default of 65,530. Startup checks this limit and prompts you to raise it if needed:
+```bash
+echo 1048576 | sudo tee /proc/sys/vm/max_map_count
+
+```
+*(As with mirror mode, disabling `/proc/sys/kernel/numa_balancing` and pinning CPUs with
+`-cr` is recommended.)*
+* **Not supported in shard mode:** Expert prefetch, the MoE cache, the guard audit, and
+creating a second context on the same model that would repack up/gate experts again.
+* **Tuning:** `LLAMA_NUMA_SHARD_WINDOW_MIB` (default `512`; must be even and ≥ 16) sets the
+setup window size.
 
 **Switches for A/B tests** (environment variables; unset = the default behaviour):
 
@@ -163,54 +223,6 @@ The switches `IQK_FA_NO_MT_SPLIT`, `IQK_FA_OLD_CHUNKS`, `LLAMA_SERIAL_STATE_REST
 those changes (#3005, #3006).
 
 See [`examples/main/README.md`](examples/main/README.md) for the full list of `--numa` modes.
-
-## NUMA sharding
-
-`--numa shard` is a memory mode of the mirror: each node keeps only its own half of the rows of
-the large weights. Shard mode has each node compute only its own rows, so it never needs the
-other half.
-
-![Memory per NUMA node with --numa shard](docs/images/numa-shard-memory.svg)
-
-*Qwen3.6-35B-A3B Q4_K_M on two nodes, steady state: process pages per node, including the KV
-cache and, on node 0, the compute buffers.*
-
-### What it does
-
-- **Rows are owned by node.** For every eligible tensor, node 0 owns rows [0, B) and node 1
-  rows [B, end), with B = rows/2 rounded down to a multiple of 16. Merged gate/up experts are
-  split per half, so matching gate and up rows stay on one node.
-- **What is sharded:** 2D weights with ≥ 768 rows (divisible by 32) and ≥ 1 MiB, and MoE
-  expert stacks (≥ 64 rows per unit, divisible by 32). On Qwen3.6-35B-A3B that is 113 dense
-  and 123 expert tensors, 19.39 of 20.22 GiB.
-- **What stays mirrored:** `token_embd` and `output` (read outside the graph), small tensors
-  (norms, router, conv weights, the shared expert's up/gate), dense gate/up (the fused dense
-  op has no owned path yet), weights that have views (e.g. merged QKV), the `-mtprot` output
-  head and the KV cache.
-- **Memory layout:** each node's copy keeps the buffer's full address layout; only its own
-  rows, rounded out to whole 4 KiB pages, are backed by memory, and every other page is
-  inaccessible. Node 0 reads its sharded rows from its own copy and its mirrored weights from
-  the original buffer, whose sharded parts are released.
-- **Dispatch:** every matmul over a sharded weight runs node-first: each node computes only
-  its rows, with its own threads. Anything else that would read a sharded weight (another op,
-  a fallback kernel, a whole-tensor copy) stops with an error naming the op and tensor.
-
-### How to use it
-
-```
-./build/bin/llama-server -m model.gguf --numa shard -t <total physical cores> -cr <cpus> ...
-```
-
-- `--numa shard` replaces `--numa mirror` in `llama-cli`, `llama-server` and the other tools
-  using the common arguments (not `llama-bench`). `--numa-mirror` still selects the KV cache;
-  it must include `weights`.
-- **Requirements:** Linux, exactly two NUMA nodes, and a high enough mapping limit: the sparse
-  copies use about 128,000 memory mappings on this model, above the common default of 65,530.
-  Startup checks it and asks you to raise it:
-  `echo 1048576 | sudo tee /proc/sys/vm/max_map_count`.
-- **Not supported in shard mode:** expert prefetch, the MoE cache, the guard audit, and a
-  second context on the same model that would repack up/gate experts again.
-- `LLAMA_NUMA_SHARD_WINDOW_MIB` (default 512, even, ≥ 16) sets the setup window size.
 
 ### Results
 
