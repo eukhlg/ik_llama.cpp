@@ -102,6 +102,7 @@ void llama_set_mtp_n_heads(struct llama_context * ctx, int32_t mtp_n_heads);
 #include <algorithm>
 #include <cassert>
 #include <cctype>
+#include <cerrno>
 #include <cfloat>
 #include <cinttypes>
 #include <climits>
@@ -10056,7 +10057,9 @@ static void llama_numa_bind_parallel(void * ptr, size_t size, int node) {
 // of the node 1 copy keep THP. Node 0 reads its sharded rows from its own sparse copy; the original
 // buffer keeps the mirrored tensors (node 0's copy of those, as with --numa mirror) and releases the full
 // extents of the sharded ones (MADV_DONTNEED + PROT_NONE), so any non-owned read of a sharded tensor via
-// tensor->data faults too. Peak memory during setup is the original plus the populated copies.
+// tensor->data faults too. The copies are populated window by window, each window's sharded extents released
+// in the original right after, limiting copy overlap to a window. Retained mirrored copies and page/THP
+// overhead still contribute to the peak; physical reclamation must be measured.
 #if defined(__linux__)
 using llama_byte_range = std::pair<size_t, size_t>;   // [first, second)
 
@@ -10132,11 +10135,14 @@ static void llama_numa_shard_owned(const ggml_tensor * t, size_t off, int64_t un
     }
 }
 
-// copy the `keep` ranges (sorted, merged, clamped to `size`) of src into dst on `node`'s threads
+// copy the parts of the `keep` ranges (sorted, merged) inside the window [lo, hi), clamped to `size`,
+// from src into dst on `node`'s threads (same offsets on both sides)
 static void llama_numa_copy_ranges(char * dst, const char * src, size_t size,
-                                   const std::vector<llama_byte_range> & keep, int node) {
-    if (keep.empty()) return;
-    llama_numa_parallel_range(node, std::min(keep.back().second, size), [&](size_t b, size_t e) {
+                                   const std::vector<llama_byte_range> & keep, size_t lo, size_t hi, int node) {
+    hi = std::min(hi, size);
+    if (keep.empty() || lo >= hi) return;
+    llama_numa_parallel_range(node, hi - lo, [&](size_t b0, size_t e0) {
+        const size_t b = lo + b0, e = lo + e0;
         auto it = std::partition_point(keep.begin(), keep.end(), [b](const llama_byte_range & r) { return r.second <= b; });
         for (; it != keep.end() && it->first < e; ++it) {
             const size_t lo = std::max(it->first, b);
@@ -10144,6 +10150,21 @@ static void llama_numa_copy_ranges(char * dst, const char * src, size_t size,
             if (lo < hi) memcpy(dst + lo, src + lo, hi - lo);
         }
     });
+}
+
+// Window size for interleaved copy/release. This bounds logical copy overlap, not
+// container memory charges: retained mirrors, page rounding and THP also contribute.
+static size_t llama_numa_shard_window_bytes() {
+    const char * e = getenv("LLAMA_NUMA_SHARD_WINDOW_MIB");
+    if (!e) return (size_t) 512 << 20;
+    char * end = nullptr;
+    errno = 0;
+    const unsigned long long mib = strtoull(e, &end, 10);
+    if (errno == ERANGE || e[0] < '0' || e[0] > '9' || end == e || *end != '\0' ||
+        mib < 16 || mib % 2 != 0 || mib > (SIZE_MAX >> 20)) {
+        GGML_ABORT("LLAMA_NUMA_SHARD_WINDOW_MIB must be an even integer >= 16 that fits in size_t bytes");
+    }
+    return (size_t) mib << 20;
 }
 
 static size_t llama_read_size_file(const char * path) {
@@ -10244,15 +10265,31 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
     }
     if (plans.empty()) return true;
 
-    size_t populated_total = 0, populated_node[2] = { 0, 0 };
+    size_t populated_total = 0, populated_node[2] = { 0, 0 }, release_est = 0;
     for (const auto & p : plans) {
         for (int n = 0; n < 2; ++n) { populated_node[n] += p.populated[n]; populated_total += p.populated[n]; }
+        for (const auto & r : p.ext) {
+            const uintptr_t lo = ((uintptr_t) (p.base + r.first) + page - 1) & ~(uintptr_t) (page - 1);
+            const uintptr_t hi =  (uintptr_t) (p.base + r.second)            & ~(uintptr_t) (page - 1);
+            if (lo < hi) release_est += hi - lo;
+        }
     }
+    const size_t window_cap = llama_numa_shard_window_bytes();
+    // Logical working-set estimate assuming prompt reclamation. This is not an RSS
+    // or cgroup bound: page rounding, deferred THP splits and file cache can add charges.
+    const size_t retained_growth = populated_total > release_est ? populated_total - release_est : 0;
+    if (window_cap > SIZE_MAX - retained_growth) {
+        LLAMA_LOG_ERROR("%s: NUMA shard: window size overflows the setup-memory estimate\n", __func__);
+        return false;
+    }
+    const size_t peak_growth = retained_growth + window_cap;
     const size_t avail = llama_get_available_ram_bytes();
     LLAMA_LOG_INFO("%s: NUMA shard: host weights %.2f GiB, sharded %.2f GiB (%d dense, %d expert tensors); "
-            "copies need %.2f GiB (node 0 %.2f, node 1 %.2f; %.2f GiB available)\n", __func__,
+            "copies %.2f GiB (node 0 %.2f, node 1 %.2f), original to release %.2f GiB; estimated setup growth %.2f GiB "
+            "(windows of %zu MiB; %.2f GiB available)\n", __func__,
             total_host/1073741824.0, sharded_bytes/1073741824.0, n_dense, n_experts, populated_total/1073741824.0,
-            populated_node[0]/1073741824.0, populated_node[1]/1073741824.0, avail/1073741824.0);
+            populated_node[0]/1073741824.0, populated_node[1]/1073741824.0, release_est/1073741824.0,
+            peak_growth/1073741824.0, window_cap >> 20, avail/1073741824.0);
 
     // every populated run and every hole is its own mapping: check the process map limit up front
     const size_t max_maps = llama_read_size_file("/proc/sys/vm/max_map_count");
@@ -10263,9 +10300,9 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
                 __func__, est_maps, cur_maps, max_maps);
         return false;
     }
-    if (avail > 0 && populated_total + (2ull << 30) > avail) {
+    if (avail > 0 && (peak_growth > avail || (2ull << 30) > avail - peak_growth)) {
         LLAMA_LOG_ERROR("%s: NUMA shard: insufficient free RAM for the node copies (need %.2f GiB, %.2f GiB available)\n",
-                __func__, populated_total/1073741824.0, avail/1073741824.0);
+                __func__, peak_growth/1073741824.0, avail/1073741824.0);
         return false;
     }
 
@@ -10283,7 +10320,8 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
         }
     };
 
-    // phase 1: node copies. Nothing in the original buffers changes yet, so a failure here rolls back fully.
+    // phase 1: reserve the node copies (address space only) and set their page policy. Nothing is populated
+    // and the originals are untouched, so a failure here rolls back fully.
     try {
         for (auto & p : plans) {
             for (int n = 0; n < 2; ++n) {
@@ -10303,48 +10341,74 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
                         return false;
                     }
                 }
-                llama_numa_copy_ranges(c, p.base, p.size, p.keep[n], n);
-                for (const auto & h : llama_byte_ranges_complement(p.keep[n], 0, p.alloc)) {
-                    if (mprotect(c + h.first, h.second - h.first, PROT_NONE) != 0) {
-                        LLAMA_LOG_ERROR("%s: NUMA shard: mprotect of a node %d hole failed: %s\n", __func__, n, strerror(errno));
-                        free_copies();
-                        return false;
-                    }
-                }
             }
         }
     } catch (const std::exception & e) {
-        // The launch helper has joined all workers; no copy can still write into
-        // these buffers. The originals are intact, so phase 1 can roll back.
         free_copies();
-        LLAMA_LOG_ERROR("%s: NUMA shard: preparing sparse copies failed: %s\n", __func__, e.what());
+        LLAMA_LOG_ERROR("%s: NUMA shard: reserving sparse copies failed: %s\n", __func__, e.what());
         return false;
     } catch (...) {
         free_copies();
         throw;
     }
 
-    // phase 2: release the sharded extents of the original buffers (whole pages inside each extent: pages
-    // shared with a mirrored neighbour stay), then bind what remains to node 0, then make the released
-    // ranges inaccessible. After this point there is no rollback: any failure, including an exception
-    // (allocation, thread creation in the bind), would leave released pages readable as zeros, so it aborts.
-    size_t released = 0;
+    // phase 2: populate the copies window by window: [lo, lo + window_cap) of the buffer. Once both node copies
+    // hold a window's bytes, the original's pages that lie inside a sharded extent (whole pages: pages shared
+    // with a mirrored neighbour stay) and end at or before the window's end are released; a page across the
+    // window's end is released with the next window. A window copies only bytes at offsets inside it and
+    // releases only pages it has copied, so no window reads a released page. Then the copies' unpopulated
+    // pages and the released ranges become PROT_NONE, and what remains of the original is bound to node 0.
+    // From the first release on there is no rollback: any failure, including an exception (allocation,
+    // thread creation), would leave released pages readable as zeros, so it aborts.
+    size_t released = 0, max_window = 0;
+    int n_windows = 0;
     try {
     for (auto & p : plans) {
         std::vector<std::pair<void *, size_t>> rel;
         rel.reserve(p.ext.size());
-        for (const auto & r : p.ext) {
-            const uintptr_t lo = ((uintptr_t) (p.base + r.first) + page - 1) & ~(uintptr_t) (page - 1);
-            const uintptr_t hi =  (uintptr_t) (p.base + r.second)            & ~(uintptr_t) (page - 1);
-            if (lo >= hi) continue;
-            munlock((void *) lo, hi - lo);   // --mlock: MADV_DONTNEED refuses locked pages
-            if (madvise((void *) lo, hi - lo, MADV_DONTNEED) != 0) {
-                GGML_ABORT("NUMA shard: discarding original weight pages failed (%s); cannot complete storage sharding",
-                           strerror(errno));
-            } else {
-                released += hi - lo;
+        size_t k = 0;   // first extent not yet fully released
+        for (size_t lo = 0; lo < p.size; ) {
+            const size_t hi = lo + std::min(window_cap, p.size - lo);
+            for (int n = 0; n < 2; ++n) {
+                llama_numa_copy_ranges((char *) p.copy[n], p.base, p.size, p.keep[n], lo, hi, n);
             }
-            rel.push_back({(void *) lo, hi - lo});
+            const uintptr_t done = ((uintptr_t) (p.base + hi)) & ~(uintptr_t) (page - 1);   // pages ending <= hi
+            for (; k < p.ext.size(); ++k) {
+                const uintptr_t elo = ((uintptr_t) (p.base + p.ext[k].first) + page - 1) & ~(uintptr_t) (page - 1);
+                const uintptr_t ehi =  (uintptr_t) (p.base + p.ext[k].second)            & ~(uintptr_t) (page - 1);
+                if (elo >= done) break;                                   // starts in a later window
+                uintptr_t rlo = elo;
+                if (!rel.empty() && (uintptr_t) rel.back().first + rel.back().second > rlo &&
+                                    (uintptr_t) rel.back().first < ehi) {
+                    rlo = (uintptr_t) rel.back().first + rel.back().second;  // part released by the last window
+                }
+                const uintptr_t rhi = std::min(ehi, done);
+                if (rlo < rhi) {
+                    munlock((void *) rlo, rhi - rlo);   // --mlock: MADV_DONTNEED refuses locked pages
+                    if (madvise((void *) rlo, rhi - rlo, MADV_DONTNEED) != 0) {
+                        GGML_ABORT("NUMA shard: discarding original weight pages failed (%s); cannot complete storage sharding",
+                                   strerror(errno));
+                    }
+                    released += rhi - rlo;
+                    if (!rel.empty() && (uintptr_t) rel.back().first + rel.back().second == rlo) {
+                        rel.back().second += rhi - rlo;                    // same extent, continued
+                    } else {
+                        rel.push_back({(void *) rlo, rhi - rlo});
+                    }
+                }
+                if (ehi > done) break;                                    // rest of this extent: next window
+            }
+            max_window = std::max(max_window, hi - lo);
+            ++n_windows;
+            lo = hi;
+        }
+        for (int n = 0; n < 2; ++n) {
+            char * c = (char *) p.copy[n];
+            for (const auto & h : llama_byte_ranges_complement(p.keep[n], 0, p.alloc)) {
+                if (mprotect(c + h.first, h.second - h.first, PROT_NONE) != 0) {
+                    GGML_ABORT("NUMA shard: mprotect of a node %d hole failed: %s", n, strerror(errno));
+                }
+            }
         }
         llama_numa_bind_parallel(p.base, p.size, 0);
         for (const auto & r : rel) {
@@ -10364,7 +10428,7 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
         model.numa_mirror_bufs.push_back(mb);
     }
     } catch (const std::exception & e) {
-        GGML_ABORT("NUMA shard: failure after original weight pages were released: %s", e.what());
+        GGML_ABORT("NUMA shard: failure while populating copies / releasing original weight pages: %s", e.what());
     }
 
     // point every (non-view) host weight tensor at its per-node data and mark the sharded ones
@@ -10415,9 +10479,9 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
 
     size_t reserved = 0;
     for (const auto & p : plans) reserved += p.alloc;
-    LLAMA_LOG_INFO("%s: NUMA shard: %d weight tensors placed in %.1f s; per node copy: reserved %.2f GiB, "
-            "populated node 0 %.2f GiB (sharded rows only), node 1 %.2f GiB; original released %.2f GiB\n",
-            __func__, n_mirrored, (ggml_time_us() - t_start)*1e-6, reserved/1073741824.0,
+    LLAMA_LOG_INFO("%s: NUMA shard: %d weight tensors placed in %.1f s (%d windows, largest %.0f MiB); per node copy: "
+            "reserved %.2f GiB, populated node 0 %.2f GiB (sharded rows only), node 1 %.2f GiB; original released %.2f GiB\n",
+            __func__, n_mirrored, (ggml_time_us() - t_start)*1e-6, n_windows, max_window/1048576.0, reserved/1073741824.0,
             populated_node[0]/1073741824.0, populated_node[1]/1073741824.0, released/1073741824.0);
     return true;
 }
