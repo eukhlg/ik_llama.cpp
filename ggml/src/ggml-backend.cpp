@@ -774,17 +774,24 @@ GGML_CALL static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer
         return NULL;
     }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-    // Large buffers (weights, KV cache) are streamed on every token. Ask for transparent huge
-    // pages before the first touch: with THP in "madvise" mode (the Ubuntu default) they would
-    // otherwise get 4 KB pages, while the NUMA mirror's own per-node copies already use 2 MB
-    // pages. Only whole 2 MB blocks inside the buffer are advised.
-    if (size >= (32u << 20)) {
-        const uintptr_t huge = 2u << 20;
-        const uintptr_t b = ((uintptr_t) data + huge - 1) & ~(huge - 1);
-        const uintptr_t e = ((uintptr_t) data + size) & ~(huge - 1);
-        if (e > b) {
-            madvise((void *) b, e - b, MADV_HUGEPAGE);
+    // Transparent huge pages per allocation class (GGML_THP, see ggml.h): the caller set the calling thread's
+    // class (weights, compute, kv, state; anything else is "other"), and the advice is given here, before the
+    // first touch. A class that asks: large buffers (>= 32 MiB) get MADV_HUGEPAGE on the whole 2 MB blocks
+    // inside them, as before GGML_THP existed (with THP in "madvise" mode they would otherwise get 4 KB pages).
+    // A class that refuses: all whole pages get MADV_NOHUGEPAGE, so THP=always or advice left on
+    // reused memory cannot promote them, including buffers smaller than 2 MiB. Memory that
+    // malloc reuses already populated keeps the pages it has.
+    if (ggml_thp_enabled(ggml_thp_get_alloc_class())) {
+        if (size >= (32u << 20)) {
+            const uintptr_t huge = 2u << 20;
+            const uintptr_t b = ((uintptr_t) data + huge - 1) & ~(huge - 1);
+            const uintptr_t e = ((uintptr_t) data + size) & ~(huge - 1);
+            if (e > b) {
+                madvise((void *) b, e - b, MADV_HUGEPAGE);
+            }
         }
+    } else {
+        ggml_thp_refuse(data, size);
     }
 #endif
 

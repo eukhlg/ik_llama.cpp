@@ -6657,7 +6657,90 @@ static long ggml_sys_mbind(void * addr, unsigned long len, int mode,
 
 #define GGML_NUMA_HUGE_ALIGN ((size_t) (2u << 20)) // 2 MiB, for transparent huge pages
 
+// ---------------------------------------------------------------------------
+// Transparent huge pages per allocation class (GGML_THP, see ggml.h). The class is fixed when memory is
+// allocated: callers that know what a buffer is for set the calling thread's class around the allocation, so
+// the advice lands before any load, repack, clear or first write populates the pages.
+static GGML_THREAD_LOCAL int g_thp_alloc_class = GGML_THP_OTHER;
+static atomic_int g_thp_mask = -1;   // bit per class that asks for huge pages; -1 = not parsed yet
+
+static int ggml_thp_mask(void) {
+    int mask = atomic_load(&g_thp_mask);
+    if (mask >= 0) return mask;
+    static const char * const names[GGML_THP_CLASS_COUNT] = { "other", "weights", "compute", "kv", "state" };
+    const int all = (1 << GGML_THP_CLASS_COUNT) - 1;
+    const char * e = getenv("GGML_THP");
+    if (!e || strcmp(e, "all") == 0) {
+        mask = all;
+    } else if (strcmp(e, "none") == 0) {
+        mask = 0;
+    } else {
+        mask = 0;
+        for (const char * tok = e; ; ) {   // comma list; an empty item (",,", leading or trailing ",") is an error
+            const char * end = strchr(tok, ',');
+            const size_t len = end ? (size_t) (end - tok) : strlen(tok);
+            int c = -1;
+            for (int i = 0; i < GGML_THP_CLASS_COUNT; ++i) {
+                if (strlen(names[i]) == len && strncmp(tok, names[i], len) == 0) c = i;
+            }
+            if (c < 0) GGML_ABORT("GGML_THP='%s': expected all, none or a comma list of weights,compute,kv,state,other", e);
+            mask |= 1 << c;
+            if (!end) break;
+            tok = end + 1;
+        }
+    }
+    // first use is single-threaded in practice (model load); a race would only parse and log twice
+    atomic_store(&g_thp_mask, mask);
+    if (e) {
+        // logged only when the variable is set, so default runs keep their log unchanged
+        fprintf(stderr, "ggml: GGML_THP policy (%s): weights=%s compute=%s kv=%s state=%s other=%s\n", e,
+                mask & (1 << GGML_THP_WEIGHTS) ? "huge" : "no", mask & (1 << GGML_THP_COMPUTE) ? "huge" : "no",
+                mask & (1 << GGML_THP_KV)      ? "huge" : "no", mask & (1 << GGML_THP_STATE)   ? "huge" : "no",
+                mask & (1 << GGML_THP_OTHER)   ? "huge" : "no");
+    }
+    return mask;
+}
+
+enum ggml_thp_class ggml_thp_set_alloc_class(enum ggml_thp_class cls) {
+    GGML_ASSERT((int) cls >= 0 && (int) cls < GGML_THP_CLASS_COUNT);
+    const enum ggml_thp_class prev = (enum ggml_thp_class) g_thp_alloc_class;
+    g_thp_alloc_class = cls;
+    return prev;
+}
+
+enum ggml_thp_class ggml_thp_get_alloc_class(void) {
+    return (enum ggml_thp_class) g_thp_alloc_class;
+}
+
+bool ggml_thp_enabled(enum ggml_thp_class cls) {
+    GGML_ASSERT((int) cls >= 0 && (int) cls < GGML_THP_CLASS_COUNT);
+    return (ggml_thp_mask() >> cls) & 1;
+}
+
+// MADV_NOHUGEPAGE on the whole pages inside [ptr, ptr + size). Refusing (rather than not asking) also keeps
+// THP=always hosts and advice inherited by reused memory from backing the range with huge pages. Pages that
+// are already huge stay huge, so callers do this before populating.
+void ggml_thp_refuse(void * ptr, size_t size) {
+#if defined(__gnu_linux__) && defined(MADV_NOHUGEPAGE)
+    const uintptr_t page = (uintptr_t) ggml_numa_page_size();
+    const uintptr_t lo = ((uintptr_t) ptr + page - 1) & ~(page - 1);
+    const uintptr_t hi = ((uintptr_t) ptr + size) & ~(page - 1);
+    if (hi > lo && madvise((void *) lo, hi - lo, MADV_NOHUGEPAGE) != 0) {
+        static atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set(&warned)) {
+            fprintf(stderr, "ggml: madvise(MADV_NOHUGEPAGE) failed: %s; huge pages may still back some buffers\n", strerror(errno));
+        }
+    }
+#else
+    UNUSED(ptr); UNUSED(size);
+#endif
+}
+
 void * ggml_numa_alloc(size_t size, int node) {
+    return ggml_numa_alloc_class(size, node, GGML_THP_OTHER);
+}
+
+void * ggml_numa_alloc_class(size_t size, int node, enum ggml_thp_class cls) {
 #if defined(__gnu_linux__)
     size_t aligned = (size + GGML_NUMA_HUGE_ALIGN - 1) & ~(GGML_NUMA_HUGE_ALIGN - 1);
     void * p = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -6673,10 +6756,14 @@ void * ggml_numa_alloc(size_t size, int node) {
         nodemask[node / bits] |= 1UL << (node % bits);
         ggml_sys_mbind(p, aligned, MPOL_BIND, nodemask, GGML_NUMA_MAX_NODES + 1, 0);
     }
-    madvise(p, aligned, MADV_HUGEPAGE);
+    if (ggml_thp_enabled(cls)) {
+        madvise(p, aligned, MADV_HUGEPAGE);   // as before GGML_THP existed
+    } else {
+        ggml_thp_refuse(p, aligned);
+    }
     return p;
 #else
-    UNUSED(node);
+    UNUSED(node); UNUSED(cls);
     return malloc(size);
 #endif
 }

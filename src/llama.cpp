@@ -421,6 +421,17 @@ static const size_t kiB = 1024;
 static const size_t MiB = 1024*kiB;
 static const size_t GiB = 1024*MiB;
 
+// Transparent-huge-page class (GGML_THP, see ggml.h) of the CPU buffers this thread allocates in a scope.
+// The class is set at allocation because loading, repacking and buffer clears populate memory before any
+// later usage flag could take effect.
+struct llama_thp_class_scope {
+    enum ggml_thp_class prev;
+    explicit llama_thp_class_scope(enum ggml_thp_class cls) : prev(ggml_thp_set_alloc_class(cls)) {}
+    ~llama_thp_class_scope() { ggml_thp_set_alloc_class(prev); }
+    llama_thp_class_scope(const llama_thp_class_scope &) = delete;
+    llama_thp_class_scope & operator=(const llama_thp_class_scope &) = delete;
+};
+
 static const char * llama_expert_gating_func_name(llm_expert_gating_func_type type) {
     switch (type) {
         case LLM_EXPERT_GATING_FUNC_SOFTMAX: return "softmax";
@@ -1841,7 +1852,11 @@ static bool llama_kv_cache_init(
             ++ntensor;
         }
         if (ntensor > 0) {
-            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            ggml_backend_buffer_t buf = nullptr;
+            {
+                llama_thp_class_scope thp_scope(GGML_THP_KV);   // before the clear below populates it
+                buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            }
             if (!buf) {
                 LLAMA_LOG_ERROR("%s: failed to allocate buffer for kv cache\n", __func__);
                 return false;
@@ -2266,7 +2281,11 @@ bool llama_kv_cache::checkpoint_alloc_shadows(llama_ckpt_data ckpt_type, bool co
             entry.primary = shadow;
         }
 
-        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        ggml_backend_buffer_t buf = nullptr;
+        {
+            llama_thp_class_scope thp_scope(GGML_THP_STATE);   // MTP checkpoint shadows (GGML_THP)
+            buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        }
         if (!buf) {
             LLAMA_LOG_ERROR("%s: failed to allocate buffer for shadow tensors\n", __func__);
             ggml_free(ctx);
@@ -2814,7 +2833,11 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, i
             }
         }
 
-        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        ggml_backend_buffer_t buf = nullptr;
+        {
+            llama_thp_class_scope thp_scope(GGML_THP_STATE);   // MTP per-step checkpoints (GGML_THP)
+            buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        }
         if (!buf) {
             LLAMA_LOG_ERROR("%s: failed to allocate buffer for per-step checkpoints\n", __func__);
             ggml_free(ctx);
@@ -6086,6 +6109,7 @@ static bool llm_load_tensors(
 
 // Returns 0 on success, -1 on error, and -2 on cancellation via llama_progress_callback
 static int llama_model_load(const std::string & fname, llama_model & model, llama_model_params & params) {
+    llama_thp_class_scope thp_scope(GGML_THP_WEIGHTS);   // weight buffers made while loading (GGML_THP)
     try {
         // NUMA weight mirroring needs writable, owned (non-mmap) weight buffers: the per-node
         // copies are made from the repacked bytes, and repacking only runs for non-mmap loads.
@@ -10023,7 +10047,7 @@ static void llama_numa_parallel_range(int node, size_t size, const std::function
 
 // Allocate a node-bound copy of [src, src + size) on `node`, filled in parallel by that node's threads
 static void * llama_numa_copy_to_node(const void * src, size_t size, int node) {
-    void * p = ggml_numa_alloc(size, node);
+    void * p = ggml_numa_alloc_class(size, node, GGML_THP_WEIGHTS);   // weight mirrors and the -mtprot head
     if (!p) return nullptr;
     try {
         llama_numa_parallel_range(node, size, [p, src](size_t b, size_t e) {
@@ -10325,7 +10349,7 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
     try {
         for (auto & p : plans) {
             for (int n = 0; n < 2; ++n) {
-                char * c = (char *) ggml_numa_alloc(p.size, n);
+                char * c = (char *) ggml_numa_alloc_class(p.size, n, GGML_THP_WEIGHTS);
                 if (!c) {
                     LLAMA_LOG_ERROR("%s: NUMA shard: allocation of the node %d copy failed\n", __func__, n);
                     free_copies();
@@ -10721,7 +10745,7 @@ static bool llama_mirror_kv_cache(struct llama_kv_cache & cache, const llama_hpa
         llama_numa_bind_parallel(base, mb.size, 0);  // best-effort migrate it onto node 0
         bool ok = true;
         for (int n = 1; n < n_nodes; ++n) {
-            void * p = ggml_numa_alloc(mb.size, n); // mmap(ANON) is zero-filled, matching the cleared buffer
+            void * p = ggml_numa_alloc_class(mb.size, n, GGML_THP_KV); // mmap(ANON) is zero-filled, matching the cleared buffer
             if (!p) { ok = false; break; }
             // fault the pages now (and place them node-locally) so this allocation actually counts
             // against MemAvailable; otherwise the weight-mirror RAM check can't see this reservation
@@ -12596,7 +12620,11 @@ static bool alloc_conv_windows(llama_kv_cache & kv, int history, int max_tokens)
             ggml_format_name(window, "conv_window_l%d", il);
             ckpt.conv_windows[il] = window;
         }
-        auto buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+        ggml_backend_buffer_t buf = nullptr;
+        {
+            llama_thp_class_scope thp_scope(GGML_THP_STATE);   // conv-state windows (GGML_THP)
+            buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft);
+        }
         if (!buf) {
             ckpt.release_per_step();
             return false;

@@ -770,7 +770,10 @@ bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, c
 #endif
 
             ggml_backend_buffer_free(galloc->buffers[i]);
+            // compute buffers: classified at allocation (GGML_THP), not by the usage set below
+            const enum ggml_thp_class thp_prev = ggml_thp_set_alloc_class(GGML_THP_COMPUTE);
             galloc->buffers[i] = ggml_backend_buft_alloc_buffer(galloc->bufts[i], new_size);
+            ggml_thp_set_alloc_class(thp_prev);
             if (galloc->buffers[i] == NULL) {
                 fprintf(stderr, "%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                 return false;

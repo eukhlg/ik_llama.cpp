@@ -1048,8 +1048,33 @@ extern "C" {
     GGML_API uint32_t ggml_numa_get_mirror(void);                  // current mirror flags
     GGML_API int      ggml_numa_node_for_thread(int ith, int nth); // block split of threads across nodes
 
-    // allocate/free memory bound to a specific NUMA node (mmap + mbind + THP)
+    // Transparent huge pages per allocation class (GGML_THP). Large CPU allocations are classified when they are
+    // made, before anything populates them, and each class either asks for huge pages (MADV_HUGEPAGE, today's
+    // behaviour) or refuses them (MADV_NOHUGEPAGE). GGML_THP unset or "all": every class asks, as before;
+    // "none": every class refuses; else a comma list of the classes that ask: weights, compute, kv, state, other.
+    // Sparse --numa shard extents always refuse, whatever the policy.
+    // This controls anonymous CPU backend buffers and NUMA copies, not file mappings, explicit -thp
+    // MAP_HUGETLB allocations, GPU/pinned buffers or ordinary application malloc allocations. Refusal
+    // covers whole pages inside a buffer; it does not split existing huge pages in reused malloc memory.
+    enum ggml_thp_class {
+        GGML_THP_OTHER   = 0, // everything not classified below, e.g. NUMA barrier nodes, the logits output
+                              // buffer, scheduler input copies, LoRA adapters, control vectors, the MoE cache,
+                              // weight reload buffers, draft-model I/O clones, kbench buffers
+        GGML_THP_WEIGHTS = 1, // model weight buffers made while loading, and their NUMA mirror / shard copies
+        GGML_THP_COMPUTE = 2, // graph compute buffers (ggml-alloc)
+        GGML_THP_KV      = 3, // KV cache buffers, including the recurrent state stored in them, and their mirrors
+        GGML_THP_STATE   = 4, // recurrent-state checkpoints: MTP shadows, per-step checkpoints, conv windows
+        GGML_THP_CLASS_COUNT
+    };
+    // class of the CPU buffers the calling thread allocates from now on; returns the previous one (restore it)
+    GGML_API enum ggml_thp_class ggml_thp_set_alloc_class(enum ggml_thp_class cls);
+    GGML_API enum ggml_thp_class ggml_thp_get_alloc_class(void);
+    GGML_API bool     ggml_thp_enabled(enum ggml_thp_class cls);    // does this class ask for huge pages?
+    GGML_API void     ggml_thp_refuse(void * ptr, size_t size);     // MADV_NOHUGEPAGE on the whole pages inside
+
+    // allocate/free memory bound to a specific NUMA node (mmap + mbind + THP per class; ggml_numa_alloc: other)
     GGML_API void *   ggml_numa_alloc(size_t size, int node);
+    GGML_API void *   ggml_numa_alloc_class(size_t size, int node, enum ggml_thp_class cls);
     GGML_API void     ggml_numa_free(void * ptr, size_t size);
     // best-effort migrate an already-populated range onto a node (mbind + MPOL_MF_MOVE);
     // returns false (errno set) when mbind fails or is unavailable
