@@ -1,9 +1,11 @@
-# ik_llama.cpp with NUMA mirroring and faster decoding
+# ik_llama.cpp with NUMA mirror and shard modes and faster decoding
 
 This is a fork of [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) — itself a
 performance-focused fork of [llama.cpp](https://github.com/ggerganov/llama.cpp) (see the
-original README below) — that adds a **`--numa mirror`** mode for fast CPU inference on
-multi-socket / multi-NUMA-node servers.
+original README below) — that adds two NUMA modes for fast CPU inference on multi-socket /
+multi-NUMA-node servers: **`--numa mirror`** keeps a full copy of the model on every node, and
+**`--numa shard`** keeps on each node only the weight rows that node computes, for about half
+the weight memory.
 
 The NUMA mirroring code is borrowed from the upstream
 [mikechambers84/ik_llama.cpp](https://github.com/mikechambers84/ik_llama.cpp/tree/numa-mirror)
@@ -34,6 +36,24 @@ general ones have since been merged upstream; they are marked with their pull re
 With all changes, `--numa mirror` on two nodes generates 58.0 / 60.3 / 62.3 tok/s at MTP draft
 1 / 2 / 3 (see [Mirror](#mirror)): 1.62–1.64× a single node and 1.79–1.84× both nodes without
 mirroring, on the same upstream base.
+
+**For the NUMA sharding**
+
+- **`--numa shard`:** a weight mirror in which each node's copy holds only the rows that node
+  computes, for large dense weights and MoE experts; small tensors, embeddings, the output heads
+  and dense gate/up stay mirrored. On this model it saves 19.15 GiB of 45.6 GiB process memory
+  (see [NUMA sharding](#numa-sharding)).
+- **Fixed row ownership:** one boundary per tensor, independent of path and thread count
+  (B = rows/2 rounded down to 16; per half for merged gate/up experts). Dense matmuls split their
+  rows by node first, then among each node's threads; MoE experts take row chunks from a queue
+  per node. Shard mode always uses this dispatch, for every batch size; with `--numa mirror` it
+  is opt-in (`GGML_NUMA_OWNER_SPLIT`).
+- **Fail-fast holes:** pages a node does not own are never backed and are inaccessible, so a
+  read outside the plan stops the server instead of returning zeros. Kernels and a graph check
+  name the op and tensor when a sharded weight would be read outside its owned path.
+- **Bounded setup peak:** the node copies are filled in 512 MiB windows and each window's source
+  pages are released right after, so loading peaks at about the final footprint (23.0 GiB)
+  instead of the original plus all copies (41.8 GiB).
 
 **General (also without the mirror)**
 
@@ -136,12 +156,80 @@ has to fit that many times. Because of this, `--numa mirror` implies `--no-mmap`
 | `GGML_RESTORE_COPY_THREADS=<k>` | at most k copy threads per node for the state restore (0 = all) |
 | `LLAMA_NUMA_MIRROR_FALLBACK=1` | run without mirroring if the mirror does not fit in RAM |
 | `LLAMA_COMPUTE_BUF_NUMA=interleave\|node0\|node1` | NUMA placement of compute buffers (default: first touch; measured no effect) |
+| `GGML_NUMA_OWNER_SPLIT=1\|2\|3` | with `--numa mirror`: node-owned rows for dense small batches (1), MoE experts (2) or both (3); always on with `--numa shard` |
 
 The switches `IQK_FA_NO_MT_SPLIT`, `IQK_FA_OLD_CHUNKS`, `LLAMA_SERIAL_STATE_RESTORE` and
 `LLAMA_RESTORE_OWN_THREADS`, used in the benchmarks below, were removed when upstream merged
 those changes (#3005, #3006).
 
 See [`examples/main/README.md`](examples/main/README.md) for the full list of `--numa` modes.
+
+## NUMA sharding
+
+`--numa shard` is a memory mode of the mirror: each node keeps only its own half of the rows of
+the large weights. Shard mode has each node compute only its own rows, so it never needs the
+other half.
+
+![Memory per NUMA node with --numa shard](docs/images/numa-shard-memory.svg)
+
+*Qwen3.6-35B-A3B Q4_K_M on two nodes, steady state: process pages per node, including the KV
+cache and, on node 0, the compute buffers.*
+
+### What it does
+
+- **Rows are owned by node.** For every eligible tensor, node 0 owns rows [0, B) and node 1
+  rows [B, end), with B = rows/2 rounded down to a multiple of 16. Merged gate/up experts are
+  split per half, so matching gate and up rows stay on one node.
+- **What is sharded:** 2D weights with ≥ 768 rows (divisible by 32) and ≥ 1 MiB, and MoE
+  expert stacks (≥ 64 rows per unit, divisible by 32). On Qwen3.6-35B-A3B that is 113 dense
+  and 123 expert tensors, 19.39 of 20.22 GiB.
+- **What stays mirrored:** `token_embd` and `output` (read outside the graph), small tensors
+  (norms, router, conv weights, the shared expert's up/gate), dense gate/up (the fused dense
+  op has no owned path yet), weights that have views (e.g. merged QKV), the `-mtprot` output
+  head and the KV cache.
+- **Memory layout:** each node's copy keeps the buffer's full address layout; only its own
+  rows, rounded out to whole 4 KiB pages, are backed by memory, and every other page is
+  inaccessible. Node 0 reads its sharded rows from its own copy and its mirrored weights from
+  the original buffer, whose sharded parts are released.
+- **Dispatch:** every matmul over a sharded weight runs node-first: each node computes only
+  its rows, with its own threads. Anything else that would read a sharded weight (another op,
+  a fallback kernel, a whole-tensor copy) stops with an error naming the op and tensor.
+
+### How to use it
+
+```
+./build/bin/llama-server -m model.gguf --numa shard -t <total physical cores> -cr <cpus> ...
+```
+
+- `--numa shard` replaces `--numa mirror` in `llama-cli`, `llama-server` and the other tools
+  using the common arguments (not `llama-bench`). `--numa-mirror` still selects the KV cache;
+  it must include `weights`.
+- **Requirements:** Linux, exactly two NUMA nodes, and a high enough mapping limit: the sparse
+  copies use about 128,000 memory mappings on this model, above the common default of 65,530.
+  Startup checks it and asks you to raise it:
+  `echo 1048576 | sudo tee /proc/sys/vm/max_map_count`.
+- **Not supported in shard mode:** expert prefetch, the MoE cache, the guard audit, and a
+  second context on the same model that would repack up/gate experts again.
+- `LLAMA_NUMA_SHARD_WINDOW_MIB` (default 512, even, ≥ 16) sets the setup window size.
+
+### Results
+
+Same setup as [Benchmarks](#benchmarks); `--numa mirror` vs `--numa shard` with `-t 24 -cr 0-23
+-rtr -mtprot iq4_xs -ub 1024 --spec-type mtp:n_max=3,p_min=0.75`, short and ~7k-token prompts,
+temperature 0, six alternating paired starts (image 66da614c).
+
+| | `--numa mirror` | `--numa shard` |
+|---|---|---|
+| Process memory, steady (GiB) | 45.62 | **26.47** (−19.15) |
+| Process pages node 0 / node 1 (GiB) | 24.43 / 21.19 | **14.38 / 12.09** |
+| Peak during load (GiB) | 42.14 | **22.99** |
+| Generation, short / long prompt (tok/s) | 59.32 / 54.98 | 58.86 / 54.48 |
+| Prompt processing, 7k tokens (tok/s) | 438 | **466** |
+
+Outputs are identical. Generation is about 0.5% slower across three timing runs (paired
+−0.05 to −0.86%), prompt processing 4–7% faster. The sharded weights use 4 KiB pages where the
+mirror uses transparent huge pages (2.5 vs ~40 GiB); whether that explains the generation cost
+is being measured.
 
 ## Diagnostics
 
@@ -150,6 +238,7 @@ Opt-in tools used to find and verify the changes above; all are off unless the v
 | Tool | Scope | What it reports |
 |---|---|---|
 | `GGML_NUMA_BARRIER_STATS=<N>` | NUMA mirror | every N graphs: how thread time splits into compute, imbalance and barrier handoff, per op and per thread |
+| `GGML_NUMA_GUARD_AUDIT=<N>` | NUMA mirror | every N graphs: reads of each node's weight copy outside the rows that node owns, sampled by tensor, node, token bucket and op (unowned pages made inaccessible; `GGML_NUMA_GUARD_AUDIT_TENSORS=all` adds MoE experts). Not with `--numa shard` |
 | `GGML_NUMA_BARRIER_TRACE=<N>` | NUMA mirror | with barrier stats: every N-th graph traced per barrier, keyed by op, shape, K, weight type and fused matmul call; completion time, exit and arrival spread, mean / max work, and the exact latest worker |
 | `LLAMA_PHASE_STATS=<N>` | general | every N decodes: wall time per decode cycle split into graph build, compute, thread wake-up, sampling, state restore and MTP draft, with sub-phases for restore and sampling; `=req` reports one window per server request, aligned with the server's own token and decode counts |
 | `GGML_OP_BYTES=<N>` | general | every N graphs: time per op category and logical weight throughput (GB/s), separately for main, MTP and prompt-processing graphs |
