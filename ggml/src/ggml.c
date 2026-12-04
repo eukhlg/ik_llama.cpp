@@ -6662,15 +6662,46 @@ static long ggml_sys_mbind(void * addr, unsigned long len, int mode,
 // allocated: callers that know what a buffer is for set the calling thread's class around the allocation, so
 // the advice lands before any load, repack, clear or first write populates the pages.
 static GGML_THREAD_LOCAL int g_thp_alloc_class = GGML_THP_OTHER;
-static atomic_int g_thp_mask = -1;   // bit per class that asks for huge pages; -1 = not parsed yet
+// bit per class that asks for huge pages; -1 = not parsed yet, -2 = GGML_THP unset (default policy)
+static atomic_int g_thp_mask = -1;
+static atomic_flag g_thp_default_logged = ATOMIC_FLAG_INIT;
+
+static const char * const g_thp_names[GGML_THP_CLASS_COUNT] = { "other", "weights", "compute", "kv", "state" };
+
+static void ggml_thp_log_policy(const char * what, int mask) {
+    fprintf(stderr, "ggml: GGML_THP policy (%s): weights=%s compute=%s kv=%s state=%s other=%s\n", what,
+            mask & (1 << GGML_THP_WEIGHTS) ? "huge" : "no", mask & (1 << GGML_THP_COMPUTE) ? "huge" : "no",
+            mask & (1 << GGML_THP_KV)      ? "huge" : "no", mask & (1 << GGML_THP_STATE)   ? "huge" : "no",
+            mask & (1 << GGML_THP_OTHER)   ? "huge" : "no");
+}
+
+// Default policy (GGML_THP unset): every class asks for huge pages, except compute buffers under --numa mirror
+// or shard. Those have no fixed owner node: threads of both nodes write and read them, so a 2 MiB page placed by
+// its first toucher serves both nodes' threads, and huge compute pages measured 6-10% slower prefill on two
+// nodes. 4 KiB pages place each part where it is first written. Evaluated per call, not cached, because the
+// NUMA strategy may be set after the first allocation.
+static int ggml_thp_default_mask(void) {
+    const int all = (1 << GGML_THP_CLASS_COUNT) - 1;
+    if (!ggml_numa_mirror_active()) return all;
+    const int mask = all & ~(1 << GGML_THP_COMPUTE);
+    if (!atomic_flag_test_and_set(&g_thp_default_logged)) {
+        ggml_thp_log_policy("default, NUMA mirror/shard", mask);
+    }
+    return mask;
+}
 
 static int ggml_thp_mask(void) {
     int mask = atomic_load(&g_thp_mask);
     if (mask >= 0) return mask;
-    static const char * const names[GGML_THP_CLASS_COUNT] = { "other", "weights", "compute", "kv", "state" };
+    if (mask == -2) return ggml_thp_default_mask();
+    const char * const * names = g_thp_names;
     const int all = (1 << GGML_THP_CLASS_COUNT) - 1;
     const char * e = getenv("GGML_THP");
-    if (!e || strcmp(e, "all") == 0) {
+    if (!e) {
+        atomic_store(&g_thp_mask, -2);
+        return ggml_thp_default_mask();
+    }
+    if (strcmp(e, "all") == 0) {
         mask = all;
     } else if (strcmp(e, "none") == 0) {
         mask = 0;
@@ -6691,13 +6722,7 @@ static int ggml_thp_mask(void) {
     }
     // first use is single-threaded in practice (model load); a race would only parse and log twice
     atomic_store(&g_thp_mask, mask);
-    if (e) {
-        // logged only when the variable is set, so default runs keep their log unchanged
-        fprintf(stderr, "ggml: GGML_THP policy (%s): weights=%s compute=%s kv=%s state=%s other=%s\n", e,
-                mask & (1 << GGML_THP_WEIGHTS) ? "huge" : "no", mask & (1 << GGML_THP_COMPUTE) ? "huge" : "no",
-                mask & (1 << GGML_THP_KV)      ? "huge" : "no", mask & (1 << GGML_THP_STATE)   ? "huge" : "no",
-                mask & (1 << GGML_THP_OTHER)   ? "huge" : "no");
-    }
+    ggml_thp_log_policy(e, mask);
     return mask;
 }
 

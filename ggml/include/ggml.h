@@ -1050,8 +1050,10 @@ extern "C" {
 
     // Transparent huge pages per allocation class (GGML_THP). Large CPU allocations are classified when they are
     // made, before anything populates them, and each class either asks for huge pages (MADV_HUGEPAGE, today's
-    // behaviour) or refuses them (MADV_NOHUGEPAGE). GGML_THP unset or "all": every class asks, as before;
-    // "none": every class refuses; else a comma list of the classes that ask: weights, compute, kv, state, other.
+    // behaviour) or refuses them (MADV_NOHUGEPAGE). GGML_THP unset: every class asks, except compute buffers
+    // under --numa mirror or shard (no fixed owner node; huge pages there slowed prefill); "all": every class
+    // asks; "none": every class refuses; else a comma list of the classes that ask: weights, compute, kv, state,
+    // other.
     // Sparse --numa shard extents always refuse, whatever the policy.
     // This controls anonymous CPU backend buffers and NUMA copies, not file mappings, explicit -thp
     // MAP_HUGETLB allocations, GPU/pinned buffers or ordinary application malloc allocations. Refusal

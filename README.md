@@ -155,7 +155,8 @@ cache and, on node 0, the compute buffers.*
 | `LLAMA_NUMA_SHARD_WINDOW_MIB=<n>` | `--numa shard`: size of the windows the node copies are filled in at startup (default 512, even, ≥ 16); the loading peak grows by about one window |
 | `LLAMA_COMPUTE_BUF_NUMA=interleave\|node0\|node1` | NUMA placement of compute buffers (default: first touch; measured no effect) |
 | `GGML_NUMA_OWNER_SPLIT=1\|2\|3` | with `--numa mirror`: node-owned rows for dense small batches (1), MoE experts (2) or both (3); always on with `--numa shard` |
-| `GGML_THP=all\|none\|<classes>` | transparent huge pages per allocation class: `all` (default) asks for them as before, `none` refuses them (`MADV_NOHUGEPAGE`), or a comma list of the classes that ask (`weights`, `compute`, `kv`, `state`, `other`); sparse shard regions always refuse |
+| `GGML_THP=all\|none\|<classes>` | transparent huge pages per allocation class: unset: every class asks except `compute` under `--numa mirror`/`shard` (compute buffers have no owner node; huge pages there slowed prefill by 6–10%), `all` asks for every class, `none` refuses them (`MADV_NOHUGEPAGE`), or a comma list of the classes that ask (`weights`, `compute`, `kv`, `state`, `other`); sparse shard regions always refuse |
+| `LLAMA_NUMA_KV_PREPLACE=0` | mirror/shard: place the KV cache and delta-net state after clearing it, as before (default 1: place before the clear, so pages land on their node; the startup log reports state residency) |
 
 The switches `IQK_FA_NO_MT_SPLIT`, `IQK_FA_OLD_CHUNKS`, `LLAMA_SERIAL_STATE_RESTORE` and
 `LLAMA_RESTORE_OWN_THREADS`, used in the benchmarks below, were removed when upstream merged
@@ -231,8 +232,11 @@ Outputs are identical in every run. With host THP `madvise` (the Ubuntu default)
 generates 0.05–1% slower than mirror across three timing runs and processes prompts 4–7%
 faster. With host THP `never` (one run, not paired across settings) both modes are faster —
 generation mirror 61.47 / 56.44, shard 62.48 / 57.31 tok/s — and shard is ahead of mirror
-(paired +1.61% / +1.44%). Which allocations cause the huge-page cost is being measured with
-`GGML_THP`.
+(paired +1.61% / +1.44%). `GGML_THP` found two causes. Huge pages on the KV cache put 47% of the
+delta-net state on the wrong node: a 2 MiB page holds both nodes' head ranges and was not moved after
+the cache was cleared. The state is now placed before the clear (`LLAMA_NUMA_KV_PREPLACE`), which made
+generation 4.0–4.4% faster (6 paired runs, shard). Huge pages on compute buffers slowed prompt
+processing by 6–10%; they are now off by default under mirror and shard.
 
 ### Long context
 
