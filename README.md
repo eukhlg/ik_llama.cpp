@@ -3,12 +3,14 @@
 This is a fork of [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) — itself a
 performance-focused fork of [llama.cpp](https://github.com/ggerganov/llama.cpp) (see the
 original README below) — that adds extra NUMA modes for fast CPU inference on multi-socket /
-multi-NUMA-node servers: **`--numa mirror`** keeps a full copy of the model on every node, and
-**`--numa shard`** keeps only the weight rows each node computes, using about half
+multi-NUMA-node servers: 
+- **`--numa mirror`** keeps a full copy of the model on every node
+- **`--numa shard`** keeps only the weight rows each node computes, using about half
 the weight memory.
+
 In both modes, it generates at 1.62–1.64× the speed of a single node and 1.79–1.84× that of both nodes using **`--numa split`**, **`--numa isolate`**, or **`--numa distribute`** (see [Mirror](#mirror)).
 
-**NUMA mirrororing**
+**NUMA mirroring**
 
 The NUMA mirroring code is borrowed from the upstream
 [mikechambers84/ik_llama.cpp](https://github.com/mikechambers84/ik_llama.cpp/tree/numa-mirror)
@@ -52,6 +54,7 @@ keeps it up to date (last sync: e7742f52, 2026-12-02), and adds the changes belo
   instead of the original plus all copies (41.8 GiB).
 
 **General (also without the mirror|shard)**
+
 Several general changes have since been merged upstream; they are marked with their pull request.
 
 - **Faster delta-net (Qwen3-Next / Qwen3.5 / Qwen3.6 linear attention):** work is balanced
