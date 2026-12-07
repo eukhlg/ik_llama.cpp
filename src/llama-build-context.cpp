@@ -1110,7 +1110,7 @@ void llm_build_context::llm_build_kv_store(
     const int64_t n_head_kv     = hparams.n_head_kv(il);
     const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
 
-    GGML_ASSERT(kv.size == n_ctx);
+    GGML_ASSERT(kv.size - kv.n_reserved == n_ctx);
 
     //struct ggml_tensor * k_cache_view = ggml_view_1d(ctx, kv.k_l[il], n_tokens*n_embd_k_gqa,
     //        (ggml_row_size(kv.k_l[il]->type, n_embd_k_gqa))*kv_head);
@@ -2154,6 +2154,10 @@ llm_expert_gating_func_type   gating_op,
                             fused_up_gate_op());
                 }
                 set_fused_up_gate_params(value);
+                // CPU down ignores empty inputs, eval callbacks may still read them.
+                if (!gpu && !lctx.cparams.cb_eval) {
+                    ggml_moe_up_gate_set_no_write_empty(value);
+                }
                 ops.push_back(value);
                 return value;
             }
@@ -2225,8 +2229,13 @@ llm_expert_gating_func_type   gating_op,
             supported &= placement.force_op(gpu_backend, gpu_down, gpu_ops);
             supported &= placement.force_op(cpu_backend, cpu_down, cpu_ops);
         }
-        // Visit CPU first so planning precedes GPU consumption of the paired map.
-        ggml_tensor * experts = ggml_add(ctx, cpu_down, gpu_down);
+        // Visit CPU first so planning precedes GPU consumption of the paired map. With overlap the GPU
+        // side is visited first instead and starts a new split; the lookups are expanded ahead of it
+        // (below, once the mixed path is supported), so the scheduler can copy the CPU inputs early
+        // and the CPU experts run while the GPU computes the cached ones.
+        const bool overlap = cache_lookup.overlap && graph && !gpu_ops.empty();
+        if (overlap) llm_moe_cache_detail::mark_share_split_start(gpu_ops.front());
+        ggml_tensor * experts = overlap ? ggml_add(ctx, gpu_down, cpu_down) : ggml_add(ctx, cpu_down, gpu_down);
         supported &= placement.force_op(gpu_backend, experts, gpu_ops);
 
         if (down_exps_s && !lctx.cparams.fused_mmad) {
@@ -2260,6 +2269,13 @@ llm_expert_gating_func_type   gating_op,
         supported &= placement.force_op(gpu_backend, result, gpu_ops);
         supported &= placement.supports_all(gpu_backend, cpu_backend);
         if (supported) {
+            if (overlap) {
+                // CPU map first = split boundary
+                ggml_build_forward_expand(graph, share_cpu_ids);
+                ggml_build_forward_expand(graph, share_gpu_ids);
+                ggml_build_forward_expand(graph, share_cpu_bias_ids);
+                ggml_build_forward_expand(graph, share_gpu_bias_ids);
+            }
             cb(gpu_par, "ffn_moe_gate_par_gpu", il);
             cb(cpu_par, "ffn_moe_gate_par_cpu", il);
             cb(gpu_down, "ffn_moe_down_gpu", il);
@@ -3714,6 +3730,10 @@ ggml_cgraph * llm_build_context::llama_build_graph(
             {
                 result = llm.build_minicpm();
             } break;
+        case LLM_ARCH_MINICPM5_MOE:
+            {
+                result = llm.build_minicpm5_moe();
+            } break;
         case LLM_ARCH_GEMMA:
             {
                 result = llm.build_gemma();
@@ -4140,7 +4160,7 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
                 const int64_t n_embd_head_k = hparams.n_embd_head_k(il);
                 const int64_t n_head_kv     = split_wk->ne[1] / n_embd_head_k;
 
-                GGML_ASSERT(kv_self.size == cparams.n_ctx);
+                GGML_ASSERT(kv_self.size - kv_self.n_reserved == cparams.n_ctx);
 
                 auto idx = 2*wq->n_device*il + 2*id;
                 GGML_ASSERT(idx+1 < (int)lctx.cache_copies.size());
@@ -4237,11 +4257,8 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
                         }
                     } else {
                         if (gate->ne[0] == n_embd_head_v * nh) {
-                            gate = ggml_sigmoid(ctx0, gate);
-                            cb(gate, "gate", il_cb);
                             cur = ggml_reshape_2d(ctx0, cur, gate->ne[0], gate->ne[1]);
-                            //gate = ggml_reshape_3d(ctx0, gate, cur->ne[0], cur->ne[1], cur->ne[2]);
-                            cur = ggml_mul(ctx0, cur, gate);
+                            cur = ggml_fused_mul_unary(ctx0, gate, cur, GGML_UNARY_OP_SIGMOID);
                         } else {
                             auto gate_3d = ggml_reshape_3d(ctx0, gate, 1, nh, n_tokens);
                             cur = ggml_fused_mul_unary(ctx0, gate_3d, attn_3d, GGML_UNARY_OP_SIGMOID);
@@ -4398,9 +4415,7 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
                 cur = ggml_fused_mul_unary(ctx0, gate_3d, attn_3d, GGML_UNARY_OP_SIGMOID);
             } else {
                 GGML_ASSERT(gate->ne[0] == n_embd_head_v * n_head_l);
-                gate = ggml_sigmoid(ctx0, gate);
-                cur  = ggml_mul(ctx0, cur, gate);
-                //cur = ggml_fused_mul_unary(ctx0, gate, cur, GGML_UNARY_OP_SIGMOID);
+                cur = ggml_fused_mul_unary(ctx0, gate, cur, GGML_UNARY_OP_SIGMOID);
             }
         }
         cb(cur, "attn_gated_3d", il);
