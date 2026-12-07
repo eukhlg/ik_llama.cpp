@@ -8,7 +8,7 @@ multi-NUMA-node servers:
 `--numa mirror` generates 1.62–1.64× as fast as a single node (`--numa isolate`) and 1.79–1.84×
 as fast as both nodes without copies (`--numa distribute`) (see [Mirror](#mirror)).
 
-`--numa shard` generates within about 1% of mirror and processes prompts faster, with 42% less
+`--numa shard` generates within 1% of mirror and processes long prompts 2% faster, with 42% less
 process memory (see [Shard](#shard)).
 
 ### NUMA mirroring
@@ -218,25 +218,27 @@ original `numa-mirror` branch (older base, measured earlier) it is 26–31% fast
 
 **Method:** `--numa mirror` vs `--numa shard` with `-t 24 -cr 0-23 -rtr -mtprot iq4_xs -ub 1024
 --spec-type mtp:n_max=3,p_min=0.75`, short and ~7k-token prompts, temperature 0, six alternating
-paired starts per run (66da614c), host THP `madvise` unless noted.
+paired starts (57bc9da0), host THP `madvise`.
 
 | | `--numa mirror` | `--numa shard` |
 |---|---|---|
 | Process memory, steady (GiB) | 45.62 | **26.47** (−19.15) |
-| Process pages node 0 / node 1 (GiB) | 24.43 / 21.19 | **14.38 / 12.09** |
+| Process pages node 0 / node 1 (GiB) | 24.20 / 21.43 | **14.46 / 12.00** |
 | Peak during load (GiB) | 42.14 | **22.99** |
-| Generation, short / long prompt (tok/s) | 59.32 / 54.98 | 58.86 / 54.48 |
-| Prompt processing, 7k tokens (tok/s) | 438 | **466** |
+| Generation, short / long prompt (tok/s) | 61.82 / 56.18 | 61.42 / 56.07 |
+| Prompt processing, 7k tokens (tok/s) | 482 | **492** |
 
-Outputs are identical in every run. With host THP `madvise` (the Ubuntu default), shard
-generates 0.05–1% slower than mirror across three timing runs and processes prompts 4–7%
-faster. With host THP `never` (one run, not paired across settings) both modes are faster —
-generation mirror 61.47 / 56.44, shard 62.48 / 57.31 tok/s — and shard is ahead of mirror
-(paired +1.61% / +1.44%). `GGML_THP` found two causes. Huge pages on the KV cache put 47% of the
-delta-net state on the wrong node: a 2 MiB page holds both nodes' head ranges and was not moved after
-the cache was cleared. The state is now placed before the clear (`LLAMA_NUMA_KV_PREPLACE`), which made
-generation 4.0–4.4% faster (6 paired runs, shard). Huge pages on compute buffers slowed prompt
-processing by 6–10%; they are now off by default under mirror and shard.
+Outputs are identical in every run. Shard generates 0.9% slower than mirror on the short prompt
+and the same on the long one (paired −0.88% / −0.09%), and processes prompts 2% faster (6 of 6
+pairs).
+
+Both modes got faster after two fixes found with `GGML_THP` (before, on 66da614c: mirror
+59.32 / 54.98, shard 58.86 / 54.48 tok/s, prompts 438 / 466). Huge pages on the KV cache put 47%
+of the delta-net state on the wrong node: a 2 MiB page holds both nodes' head ranges and was not
+moved after the cache was cleared. The state is now placed before the clear
+(`LLAMA_NUMA_KV_PREPLACE`), which made generation 4.0–4.4% faster (6 paired runs, shard). Huge
+pages on compute buffers slowed prompt processing by 6–10%; they are now off by default under
+mirror and shard.
 
 ### Long context
 
