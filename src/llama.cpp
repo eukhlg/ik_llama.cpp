@@ -10091,10 +10091,13 @@ static void llama_numa_bind_parallel(void * ptr, size_t size, int node) {
 // instead of reading zeros. Sparse extents get MADV_NOHUGEPAGE before population; mirrored (dense) parts
 // of the node 1 copy keep THP. Node 0 reads its sharded rows from its own sparse copy; the original
 // buffer keeps the mirrored tensors (node 0's copy of those, as with --numa mirror) and releases the full
-// extents of the sharded ones (MADV_DONTNEED + PROT_NONE), so any non-owned read of a sharded tensor via
+// extents of the sharded ones (replaced by a PROT_NONE mapping), so any non-owned read of a sharded tensor via
 // tensor->data faults too. The copies are populated window by window, each window's sharded extents released
 // in the original right after, limiting copy overlap to a window. Retained mirrored copies and page/THP
 // overhead still contribute to the peak; physical reclamation must be measured.
+// Commit charge: the copies are reserved PROT_NONE and only their owned pages are made writable, and the
+// released extents of the original are replaced by PROT_NONE mappings, so the commit charge (Committed_AS)
+// follows the populated pages instead of three full copies of the weights.
 #if defined(__linux__)
 using llama_byte_range = std::pair<size_t, size_t>;   // [first, second)
 
@@ -10355,14 +10358,16 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
         }
     };
 
-    // phase 1: reserve the node copies (address space only) and set their page policy. Nothing is populated
-    // and the originals are untouched, so a failure here rolls back fully.
+    // phase 1: reserve the node copies (address space only, PROT_NONE, no commit charge) and set their page
+    // policy. Nothing is populated and the originals are untouched, so a failure here rolls back fully. The
+    // owned pages are made writable (and charged) window by window in phase 2, just before they are filled,
+    // so under strict overcommit the charge peaks at the original plus about one window, like the RSS.
     try {
         for (auto & p : plans) {
             for (int n = 0; n < 2; ++n) {
-                char * c = (char *) ggml_numa_alloc_class(p.size, n, GGML_THP_WEIGHTS);
+                char * c = (char *) ggml_numa_reserve_class(p.size, n, GGML_THP_WEIGHTS);
                 if (!c) {
-                    LLAMA_LOG_ERROR("%s: NUMA shard: allocation of the node %d copy failed\n", __func__, n);
+                    LLAMA_LOG_ERROR("%s: NUMA shard: reserving the node %d copy failed\n", __func__, n);
                     free_copies();
                     return false;
                 }
@@ -10391,12 +10396,25 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
     // hold a window's bytes, the original's pages that lie inside a sharded extent (whole pages: pages shared
     // with a mirrored neighbour stay) and end at or before the window's end are released; a page across the
     // window's end is released with the next window. A window copies only bytes at offsets inside it and
-    // releases only pages it has copied, so no window reads a released page. Then the copies' unpopulated
-    // pages and the released ranges become PROT_NONE, and what remains of the original is bound to node 0.
+    // releases only pages it has copied, so no window reads a released page. Each window first makes the
+    // copies' owned pages inside it writable; the holes stay PROT_NONE and the released ranges are replaced
+    // by PROT_NONE mappings. Then what remains of the original is bound to node 0.
     // From the first release on there is no rollback: any failure, including an exception (allocation,
-    // thread creation), would leave released pages readable as zeros, so it aborts.
+    // thread creation) or a refused commit charge, would leave the model half placed, so it aborts.
     size_t released = 0, max_window = 0;
     int n_windows = 0;
+    const size_t mb_start = model.numa_mirror_bufs.size();   // nothing registered yet while this holds
+    // make the owned pages of node n's copy inside the window's pages writable (charges their commit);
+    // pages shared with the previous window are already writable, mprotect on them changes nothing
+    auto enable_window = [&](const shard_plan & p, int n, size_t lo, size_t hi) {
+        char * c = (char *) p.copy[n];
+        const size_t wlo = pg_dn(lo), whi = std::min(pg_up(hi), p.alloc);
+        for (const auto & r : p.keep[n]) {
+            const size_t a = std::max(r.first, wlo), b = std::min(std::min(r.second, p.alloc), whi);
+            if (a < b && mprotect(c + a, b - a, PROT_READ | PROT_WRITE) != 0) return false;
+        }
+        return true;
+    };
     try {
     for (auto & p : plans) {
         std::vector<std::pair<void *, size_t>> rel;
@@ -10405,6 +10423,18 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
         for (size_t lo = 0; lo < p.size; ) {
             const size_t hi = lo + std::min(window_cap, p.size - lo);
             for (int n = 0; n < 2; ++n) {
+                if (!enable_window(p, n, lo, hi)) {
+                    const int err = errno;
+                    if (released == 0 && model.numa_mirror_bufs.size() == mb_start) {
+                        // nothing released or registered yet: the originals are intact, roll back
+                        LLAMA_LOG_ERROR("%s: NUMA shard: making the node %d copy's owned pages writable failed: %s "
+                                "(commit limit, vm.overcommit_memory=2?)\n", __func__, n, strerror(err));
+                        free_copies();
+                        return false;
+                    }
+                    GGML_ABORT("NUMA shard: making the node %d copy's owned pages writable failed after original pages "
+                               "were released (%s; commit limit, vm.overcommit_memory=2?)", n, strerror(err));
+                }
                 llama_numa_copy_ranges((char *) p.copy[n], p.base, p.size, p.keep[n], lo, hi, n);
             }
             const uintptr_t done = ((uintptr_t) (p.base + hi)) & ~(uintptr_t) (page - 1);   // pages ending <= hi
@@ -10419,8 +10449,12 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
                 }
                 const uintptr_t rhi = std::min(ehi, done);
                 if (rlo < rhi) {
-                    munlock((void *) rlo, rhi - rlo);   // --mlock: MADV_DONTNEED refuses locked pages
-                    if (madvise((void *) rlo, rhi - rlo, MADV_DONTNEED) != 0) {
+                    // replace the copied pages by a fresh PROT_NONE mapping: frees them like MADV_DONTNEED, keeps
+                    // the address range reserved (nothing else can be mapped there), faults on any later access,
+                    // and drops their commit charge, which mprotect(PROT_NONE) would keep
+                    munlock((void *) rlo, rhi - rlo);
+                    if (mmap((void *) rlo, rhi - rlo, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                             -1, 0) == MAP_FAILED) {
                         GGML_ABORT("NUMA shard: discarding original weight pages failed (%s); cannot complete storage sharding",
                                    strerror(errno));
                     }
@@ -10437,19 +10471,9 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
             ++n_windows;
             lo = hi;
         }
-        for (int n = 0; n < 2; ++n) {
-            char * c = (char *) p.copy[n];
-            for (const auto & h : llama_byte_ranges_complement(p.keep[n], 0, p.alloc)) {
-                if (mprotect(c + h.first, h.second - h.first, PROT_NONE) != 0) {
-                    GGML_ABORT("NUMA shard: mprotect of a node %d hole failed: %s", n, strerror(errno));
-                }
-            }
-        }
+        // the copies' holes were never made writable, and the released ranges are already PROT_NONE mappings
         llama_numa_bind_parallel(p.base, p.size, 0);
         for (const auto & r : rel) {
-            if (mprotect(r.first, r.second, PROT_NONE) != 0) {
-                GGML_ABORT("NUMA shard: mprotect of a released original range failed: %s", strerror(errno));
-            }
             model.numa_shard_protected.push_back(r);
         }
 

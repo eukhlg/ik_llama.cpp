@@ -6765,10 +6765,14 @@ void * ggml_numa_alloc(size_t size, int node) {
     return ggml_numa_alloc_class(size, node, GGML_THP_OTHER);
 }
 
-void * ggml_numa_alloc_class(size_t size, int node, enum ggml_thp_class cls) {
 #if defined(__gnu_linux__)
+static void * ggml_numa_map_class(size_t size, int node, enum ggml_thp_class cls, bool reserve_only) {
     size_t aligned = (size + GGML_NUMA_HUGE_ALIGN - 1) & ~(GGML_NUMA_HUGE_ALIGN - 1);
-    void * p = mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    // a private writable mapping is charged to the commit limit in full at mmap time, populated or not; a
+    // PROT_NONE one is not, and later mprotect(PROT_WRITE) charges only the pages it makes writable
+    void * p = reserve_only
+        ? mmap(NULL, aligned, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)
+        : mmap(NULL, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) {
         return NULL;
     }
@@ -6787,9 +6791,24 @@ void * ggml_numa_alloc_class(size_t size, int node, enum ggml_thp_class cls) {
         ggml_thp_refuse(p, aligned);
     }
     return p;
+}
+#endif
+
+void * ggml_numa_alloc_class(size_t size, int node, enum ggml_thp_class cls) {
+#if defined(__gnu_linux__)
+    return ggml_numa_map_class(size, node, cls, false);
 #else
     UNUSED(node); UNUSED(cls);
     return malloc(size);
+#endif
+}
+
+void * ggml_numa_reserve_class(size_t size, int node, enum ggml_thp_class cls) {
+#if defined(__gnu_linux__)
+    return ggml_numa_map_class(size, node, cls, true);
+#else
+    UNUSED(size); UNUSED(node); UNUSED(cls);
+    return NULL;
 #endif
 }
 

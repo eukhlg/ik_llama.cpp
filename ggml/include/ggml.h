@@ -1077,6 +1077,10 @@ extern "C" {
     // allocate/free memory bound to a specific NUMA node (mmap + mbind + THP per class; ggml_numa_alloc: other)
     GGML_API void *   ggml_numa_alloc(size_t size, int node);
     GGML_API void *   ggml_numa_alloc_class(size_t size, int node, enum ggml_thp_class cls);
+    // like ggml_numa_alloc_class, but address space only: the whole range is PROT_NONE (no commit charge);
+    // the caller makes the parts it populates writable with mprotect. Free with ggml_numa_free. Linux only
+    // (NULL elsewhere).
+    GGML_API void *   ggml_numa_reserve_class(size_t size, int node, enum ggml_thp_class cls);
     GGML_API void     ggml_numa_free(void * ptr, size_t size);
     // best-effort migrate an already-populated range onto a node (mbind + MPOL_MF_MOVE);
     // returns false (errno set) when mbind fails or is unavailable
