@@ -6223,8 +6223,12 @@ static int ggml_numa_owner_mode(void) {
 
 static bool ggml_numa_owner_range(const struct ggml_tensor * w, int64_t ncols, int64_t nbatch, int ith, int nth,
                                   int64_t * row0, int64_t * row1, int * ith_n, int * nth_n) {
-    // --numa shard splits every batch size: a node's copy has no rows outside its own
-    if (!(ggml_numa_owner_mode() & 1) || (ncols >= 32 && !g_numa_shard) || nbatch != 1 || nth < 2) return false;
+    // --numa shard splits every batch size and batch count: a node's copy has no rows outside its own. The
+    // weight is 2D (ggml_numa_owner_eligible), so extra batches (ne12*ne13 > 1, e.g. Qwen4's MTP eh_proj on a
+    // [2*n_embd, hc, n_tokens] input) broadcast it: iqk_mul_mat_4d and the vec-dot fallback both take the owned
+    // row range for every batch. The opt-in mirror split keeps its tested shape (one batch).
+    if (!(ggml_numa_owner_mode() & 1) || (ncols >= 32 && !g_numa_shard) || (nbatch != 1 && !g_numa_shard) ||
+        nth < 2) return false;
     if (!ggml_numa_mirror_active() || ggml_numa_node_count() != 2) return false;
     if (!ggml_numa_owner_eligible(w) || w->ne[1] % 32 != 0) return false;
     const int node = ggml_numa_node_for_thread(ith, nth);
@@ -21205,15 +21209,27 @@ static int ggml_compute_forward_mul_mat(
         }
         if (src0_start >= src0_end) return node_n;
 
-        // If there are more than three rows in src1, use gemm; otherwise, use gemv.
-        if (gemm && (ne11 > 3)) {
-            gemm(ne00, (float *)((char *) dst->data) + src0_start, ne01, (const char *) src0_data + src0_start * nb01,
-                 (const char *) src1_wdata, ne11 - ne11 % 4, src0_end - src0_start);
-        }
-        for (int iter = gemm ? ne11 - ne11 % 4 : 0; iter < ne11; iter++) {
-            gemv(ne00, (float *)((char *) dst->data + (iter * nb1)) + src0_start, ne01,
-                 (const char *) src0_data + src0_start * nb01, (const char *) src1_wdata + (src1_col_stride * iter), 1,
-                 src0_end - src0_start);
+        // every batch slice of src1/dst (ne12*ne13 > 1 broadcasts the 2D src0; --numa shard owns rows for such
+        // shapes too): the converted src1 in wdata is laid out [ne11 rows][ne12][ne13], an unconverted one by its
+        // own strides. With one batch this is the original single pass.
+        const size_t wrow = ggml_row_size(vec_dot_type, ne10);
+        for (int64_t i13 = 0; i13 < ne13; ++i13) {
+            for (int64_t i12 = 0; i12 < ne12; ++i12) {
+                char * dst_b = (char *) dst->data + i12*nb2 + i13*nb3;
+                const char * src1_b = src1->type == vec_dot_type
+                    ? (const char *) src1_wdata + i12*nb12 + i13*nb13
+                    : (const char *) src1_wdata + (i13*ne12 + i12)*ne11*wrow;
+                // If there are more than three rows in src1, use gemm; otherwise, use gemv.
+                if (gemm && (ne11 > 3)) {
+                    gemm(ne00, (float *) dst_b + src0_start, ne01, (const char *) src0_data + src0_start * nb01,
+                         src1_b, ne11 - ne11 % 4, src0_end - src0_start);
+                }
+                for (int iter = gemm ? ne11 - ne11 % 4 : 0; iter < ne11; iter++) {
+                    gemv(ne00, (float *)(dst_b + (iter * nb1)) + src0_start, ne01,
+                         (const char *) src0_data + src0_start * nb01, src1_b + (src1_col_stride * iter), 1,
+                         src0_end - src0_start);
+                }
+            }
         }
         return node_n;
     }
