@@ -157,6 +157,7 @@ cache and, on node 0, the compute buffers.*
 | `GGML_NUMA_OWNER_SPLIT=1\|2\|3` | with `--numa mirror`: node-owned rows for dense small batches (1), MoE experts (2) or both (3); always on with `--numa shard` |
 | `GGML_THP=all\|none\|<classes>` | transparent huge pages per allocation class: unset: every class asks except `compute` under `--numa mirror`/`shard` (compute buffers have no owner node; huge pages there slowed prefill by 6–10%), `all` asks for every class, `none` refuses them (`MADV_NOHUGEPAGE`), or a comma list of the classes that ask (`weights`, `compute`, `kv`, `state`, `other`); sparse shard regions always refuse |
 | `LLAMA_NUMA_KV_PREPLACE=0` | mirror/shard: place the KV cache and delta-net state after clearing it, as before (default 1: place before the clear, so pages land on their node; the startup log reports state residency) |
+| `LLAMA_NUMA_SINGLE_COPY=0` | `--numa shard`: mirror token lookup tables (`token_embd`, per-layer token embeddings) in full again (default 1: one copy, split across both nodes; each token reads only a few rows; a table tied to the output head stays mirrored) |
 
 The switches `IQK_FA_NO_MT_SPLIT`, `IQK_FA_OLD_CHUNKS`, `LLAMA_SERIAL_STATE_RESTORE` and
 `LLAMA_RESTORE_OWN_THREADS`, used in the benchmarks below, were removed when upstream merged

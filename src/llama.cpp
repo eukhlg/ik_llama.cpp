@@ -10258,6 +10258,47 @@ static size_t llama_count_maps() {
     return n;
 }
 
+// Token-indexed lookup tables (token_embd, per-layer token embeddings such as Qwen4's or Gemma's
+// per_layer_token_embd): every token reads only a few rows, by token id, so ownership cannot shard them, and a
+// full copy per node buys almost nothing. With --numa shard they are kept as ONE copy in the original buffer,
+// its two halves placed on the two nodes; the other node reads the few rows it needs remotely. A table that is
+// also the output head (tied embeddings: all rows read every token) stays mirrored.
+// LLAMA_NUMA_SINGLE_COPY=0 mirrors them in full again (A/B).
+static bool llama_numa_single_copy_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_NUMA_SINGLE_COPY");
+        if (!e) return true;
+        if (strcmp(e, "0") != 0 && strcmp(e, "1") != 0) GGML_ABORT("LLAMA_NUMA_SINGLE_COPY must be 0 or 1");
+        return e[0] == '1';
+    }();
+    return enabled;
+}
+
+static bool llama_numa_is_lookup_table(const ggml_tensor * t) {
+    static const char suffix[] = "token_embd.weight";
+    const size_t n = strlen(t->name), k = sizeof(suffix) - 1;
+    return n >= k && strcmp(t->name + n - k, suffix) == 0;
+}
+
+// MemFree + reclaimable file pages of a node (host-wide sysfs view), 0 if unreadable
+static size_t llama_numa_node_available(int node) {
+    char path[96];
+    snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", node);
+    FILE * f = fopen(path, "r");
+    if (!f) return 0;
+    size_t free_kb = 0, file_kb = 0, shmem_kb = 0;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        int nd; char key[64]; size_t v;
+        if (sscanf(line, "Node %d %63[^:]: %zu", &nd, key, &v) != 3) continue;
+        if (strcmp(key, "MemFree") == 0) free_kb = v;
+        else if (strcmp(key, "FilePages") == 0) file_kb = v;
+        else if (strcmp(key, "Shmem") == 0) shmem_kb = v;
+    }
+    fclose(f);
+    return (free_kb + (file_kb > shmem_kb ? file_kb - shmem_kb : 0)) * 1024;
+}
+
 static bool llama_numa_shard_model_weights(const llama_model & model) {
     if (ggml_numa_node_count() != 2) {
         LLAMA_LOG_ERROR("%s: --numa shard supports exactly 2 NUMA nodes\n", __func__);
@@ -10290,14 +10331,31 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
         size_t alloc;                          // reservation length of a node copy (ggml_numa_alloc rounding)
         std::vector<shard_tensor> st;
         std::vector<llama_byte_range> ext;     // extents of the sharded tensors (offsets)
+        std::vector<llama_byte_range> single;  // extents of the single-copy lookup tables (offsets)
         std::vector<llama_byte_range> keep[2]; // populated pages of each node copy (offsets)
         size_t populated[2] = { 0, 0 };
         void * copy[2] = { nullptr, nullptr };
     };
     std::vector<shard_plan> plans;
     std::map<const ggml_tensor *, int64_t> unit_of;
-    size_t total_host = 0, sharded_bytes = 0, est_maps = 0;
-    int n_dense = 0, n_experts = 0;
+    size_t total_host = 0, sharded_bytes = 0, est_maps = 0, single_bytes = 0;
+    int n_dense = 0, n_experts = 0, n_single = 0;
+    std::set<const ggml_tensor *> single_set;
+    const bool single_ok = llama_numa_single_copy_enabled();
+    // A tied output head (output == token_embd, or a view of it) reads the whole matrix every token for the
+    // logits: that storage stays mirrored. Compare roots and data ranges, so aliases and views count too.
+    auto root_of = [](const ggml_tensor * t) { while (t && t->view_src) t = t->view_src; return t; };
+    auto shares_output = [&](const ggml_tensor * t) {
+        for (const ggml_tensor * o : { (const ggml_tensor *) model.output, (const ggml_tensor *) model.output_mtp }) {
+            if (!o || !o->data) continue;
+            const ggml_tensor * r = root_of(o);
+            if (r == t) return true;
+            const char * a0 = (const char *) t->data, * a1 = a0 + ggml_nbytes(t);
+            const char * b0 = (const char *) o->data, * b1 = b0 + ggml_nbytes(o);
+            if (a0 < b1 && b0 < a1) return true;
+        }
+        return false;
+    };
 
     for (auto buf : model.bufs) {
         if (!buf || !ggml_backend_buffer_is_host(buf)) continue;
@@ -10312,7 +10370,16 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
                 if (!t->data || t->view_src || t->buffer != buf) continue;
                 auto vit = views.find(t);
                 const int64_t unit = llama_numa_shard_unit(t, vit == views.end() ? nullptr : &vit->second);
-                if (!unit) continue;
+                if (!unit) {
+                    if (single_ok && llama_numa_is_lookup_table(t) && !shares_output(t)) {
+                        const size_t off = (size_t) ((char *) t->data - p.base);
+                        p.single.push_back({off, off + ggml_nbytes(t)});
+                        single_set.insert(t);
+                        single_bytes += ggml_nbytes(t);
+                        ++n_single;
+                    }
+                    continue;
+                }
                 const size_t off = (size_t) ((char *) t->data - p.base);
                 p.st.push_back({t, off, unit});
                 p.ext.push_back({off, off + ggml_nbytes(t)});
@@ -10322,10 +10389,16 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
             }
         }
         llama_byte_ranges_merge(p.ext);
+        llama_byte_ranges_merge(p.single);
         // node 0 copy: its own rows only (mirrored tensors stay in the original buffer, as with the mirror);
-        // node 1 copy: everything outside the sharded extents plus its own rows
+        // node 1 copy: everything outside the sharded extents and the single-copy tables, plus its own rows
         for (const auto & s : p.st) llama_numa_shard_owned(s.t, s.off, s.unit, 0, p.keep[0]);
-        p.keep[1] = llama_byte_ranges_complement(p.ext, 0, p.size);
+        {
+            std::vector<llama_byte_range> excl = p.ext;
+            excl.insert(excl.end(), p.single.begin(), p.single.end());
+            llama_byte_ranges_merge(excl);
+            p.keep[1] = llama_byte_ranges_complement(excl, 0, p.size);
+        }
         for (const auto & s : p.st) llama_numa_shard_owned(s.t, s.off, s.unit, 1, p.keep[1]);
         for (int n = 0; n < 2; ++n) {
             for (auto & r : p.keep[n]) r = { pg_dn(r.first), pg_up(r.second) };   // whole pages, real data
@@ -10377,6 +10450,106 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
         LLAMA_LOG_ERROR("%s: NUMA shard: insufficient free RAM for the node copies (need %.2f GiB, %.2f GiB available)\n",
                 __func__, peak_growth/1073741824.0, avail/1073741824.0);
         return false;
+    }
+
+    // Per-node check. Each copy is strictly bound to its node, so one node can run out while the total fits,
+    // and the kernel then kills the process (OOM with CONSTRAINT_MEMORY_POLICY). The placement is replayed in
+    // its real order: buffer by buffer, window by window, each window first adds both nodes' copy pages, then
+    // releases the original's sharded pages it has finished; after each buffer, its remaining original moves
+    // (to node 0, the second halves of the single-copy tables to node 1; the target gains before the source
+    // frees). Where the original's pages are now is sampled, one page per 2 MiB chunk, and a chunk's released
+    // pages count when the window that ends past the chunk is done. The peak growth per node plus a 2 GiB margin
+    // must fit the node's free memory plus its file pages (less shmem). That is an optimistic reclaim estimate,
+    // not MemAvailable (dirty or locked file pages may not be reclaimable), and the result is an estimate, not
+    // a bound: page rounding and later buffers (compute) come on top.
+    {
+        const size_t chunk = 2u << 20;
+        double cur[2] = { 0.0, 0.0 }, peak[2] = { 0.0, 0.0 };
+        auto bump = [&](int n, double d) { cur[n] += d; peak[n] = std::max(peak[n], cur[n]); };
+        // bytes of the sorted, merged ranges inside [lo, hi)
+        auto overlap = [](const std::vector<llama_byte_range> & v, size_t lo, size_t hi) {
+            size_t sum = 0;
+            auto it = std::partition_point(v.begin(), v.end(), [lo](const llama_byte_range & r) { return r.second <= lo; });
+            for (; it != v.end() && it->first < hi; ++it) sum += std::min(it->second, hi) - std::max(it->first, lo);
+            return sum;
+        };
+        bool sampled_any = false;
+        double unknown = 0.0;   // bytes in chunks whose node could not be read
+        for (const auto & p : plans) {
+            const size_t n_chunks = (p.size + chunk - 1) / chunk;
+            std::vector<int8_t> node_of(n_chunks, -1);
+            for (size_t c = 0; c < n_chunks; ++c) {
+                const int nd = ggml_numa_page_node(p.base + c * chunk);
+                if (nd == 0 || nd == 1) { node_of[c] = (int8_t) nd; sampled_any = true; }
+            }
+            // released bytes per chunk: whole pages inside the sharded extents
+            std::vector<llama_byte_range> rel;
+            for (const auto & r : p.ext) {
+                const size_t lo = pg_up(r.first), hi = pg_dn(r.second);
+                if (lo < hi) rel.push_back({lo, hi});
+            }
+            size_t next_chunk = 0;   // first chunk whose release is not yet counted
+            for (size_t lo = 0; lo < p.size; ) {
+                const size_t hi = lo + std::min(window_cap, p.size - lo);
+                for (int n = 0; n < 2; ++n) bump(n, (double) overlap(p.keep[n], pg_dn(lo), std::min(pg_up(hi), p.alloc)));
+                for (; next_chunk < n_chunks && std::min((next_chunk + 1) * chunk, p.size) <= hi; ++next_chunk) {
+                    const int nd = node_of[next_chunk];
+                    if (nd < 0) continue;
+                    const size_t c0 = next_chunk * chunk, c1 = std::min(c0 + chunk, p.size);
+                    bump(nd, -(double) overlap(rel, c0, c1));
+                }
+                lo = hi;
+            }
+            // remaining original: retained bytes per chunk, then the moves (node 0 ranges first, then to node 1)
+            std::vector<llama_byte_range> to1;
+            for (const auto & r : p.single) {
+                const size_t mid = std::min(pg_up(r.first + (r.second - r.first) / 2), r.second);
+                const size_t hi  = pg_dn(r.second);
+                if (mid < hi) to1.push_back({mid, hi});
+            }
+            // A chunk of unknown placement is taken at its worst: its released pages free nothing (above), and
+            // its retained pages land on their destination without freeing anything on either node.
+            double move[2][2] = { { 0, 0 }, { 0, 0 } };   // [from][to]
+            double unk_to[2] = { 0, 0 };
+            for (size_t c = 0; c < n_chunks; ++c) {
+                const int nd = node_of[c];
+                const size_t c0 = c * chunk, c1 = std::min(c0 + chunk, p.size);
+                const double kept = (double) (c1 - c0) - (double) overlap(rel, c0, c1);
+                const double to_1 = (double) overlap(to1, c0, c1);
+                if (nd < 0) {
+                    unknown += (double) (c1 - c0);
+                    unk_to[0] += kept - to_1;
+                    unk_to[1] += to_1;
+                    continue;
+                }
+                move[nd][0] += kept - to_1;
+                move[nd][1] += to_1;
+            }
+            bump(0, move[1][0] + unk_to[0]); bump(1, -move[1][0]);   // node 0 phase: node 1's part comes over
+            bump(1, move[0][1] + unk_to[1]); bump(0, -move[0][1]);   // node 1 phase: second halves of single-copy tables
+        }
+        if (!sampled_any) {
+            LLAMA_LOG_WARN("%s: NUMA shard: page placement not readable (get_mempolicy), per-node check inconclusive "
+                    "and skipped\n", __func__);
+        } else if (unknown > 0) {
+            LLAMA_LOG_INFO("%s: NUMA shard: placement of %.2f GiB of the original not readable; counted at worst case\n",
+                    __func__, unknown/1073741824.0);
+        }
+        for (int n = 0; n < 2 && sampled_any; ++n) {
+            const size_t node_avail = llama_numa_node_available(n);
+            if (node_avail == 0) {
+                LLAMA_LOG_WARN("%s: NUMA shard: node %d memory not readable, per-node check skipped\n", __func__, n);
+                continue;
+            }
+            LLAMA_LOG_INFO("%s: NUMA shard: node %d: estimated peak growth %.2f GiB during placement; %.2f GiB free + "
+                    "reclaimable file pages (optimistic)\n", __func__, n, peak[n]/1073741824.0, node_avail/1073741824.0);
+            if (peak[n] + (double) (2ull << 30) > (double) node_avail) {
+                LLAMA_LOG_ERROR("%s: NUMA shard: insufficient free RAM on node %d for its copy (estimated peak growth "
+                        "%.2f GiB + 2 GiB margin, %.2f GiB free + reclaimable)\n", __func__, n, peak[n]/1073741824.0,
+                        node_avail/1073741824.0);
+                return false;
+            }
+        }
     }
 
     // Reserve bookkeeping while the source is still intact. Avoid vector allocation
@@ -10506,8 +10679,25 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
             ++n_windows;
             lo = hi;
         }
-        // the copies' holes were never made writable, and the released ranges are already PROT_NONE mappings
-        llama_numa_bind_parallel(p.base, p.size, 0);
+        // the copies' holes were never made writable, and the released ranges are already PROT_NONE mappings.
+        // What remains of the original goes to node 0, except the second half of each single-copy table (node 1),
+        // so the one copy of a large lookup table is spread over both nodes. Node 0 first: that also frees node 1.
+        if (p.single.empty()) {
+            llama_numa_bind_parallel(p.base, p.size, 0);
+        } else {
+            std::vector<llama_byte_range> to1;
+            for (const auto & r : p.single) {
+                const size_t mid = std::min(pg_up(r.first + (r.second - r.first) / 2), r.second);
+                const size_t hi  = pg_dn(r.second);
+                if (mid < hi) to1.push_back({mid, hi});
+            }
+            for (const auto & r : llama_byte_ranges_complement(to1, 0, p.size)) {
+                llama_numa_bind_parallel(p.base + r.first, r.second - r.first, 0);
+            }
+            for (const auto & r : to1) {
+                llama_numa_bind_parallel(p.base + r.first, r.second - r.first, 1);
+            }
+        }
         for (const auto & r : rel) {
             model.numa_shard_protected.push_back(r);
         }
@@ -10535,6 +10725,7 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
                 if (cand.buf == t->buffer) { mb = &cand; break; }
             }
             if (!mb) continue;
+            if (single_set.count(t)) continue;   // one copy: every node reads tensor->data (the original)
             const size_t off  = (size_t) ((const char *) t->data - (const char *) mb->node_base[0]);
             const auto   uit  = unit_of.find(t);
             void * node_data[GGML_NUMA_MAX_NODES] = { nullptr };
@@ -10571,6 +10762,21 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
         }
     }
 
+    if (n_single > 0) {
+        // placement calls are best effort: report where the tables actually are (one page per 2 MiB sampled)
+        size_t on[3] = { 0, 0, 0 };
+        for (const auto & p : plans) {
+            for (const auto & r : p.single) {
+                for (size_t o = pg_up(r.first); o < r.second; o += (2u << 20)) {
+                    const int nd = ggml_numa_page_node(p.base + o);
+                    on[nd == 0 ? 0 : nd == 1 ? 1 : 2] += std::min((size_t) (2u << 20), r.second - o);
+                }
+            }
+        }
+        LLAMA_LOG_INFO("%s: NUMA shard: %d lookup tables (%.2f GiB) kept as one copy (LLAMA_NUMA_SINGLE_COPY=0 mirrors "
+                "them); sampled placement: node 0 %.2f GiB, node 1 %.2f GiB, unknown %.2f GiB\n", __func__, n_single,
+                single_bytes/1073741824.0, on[0]/1073741824.0, on[1]/1073741824.0, on[2]/1073741824.0);
+    }
     size_t reserved = 0;
     for (const auto & p : plans) reserved += p.alloc;
     LLAMA_LOG_INFO("%s: NUMA shard: %d weight tensors placed in %.1f s (%d windows, largest %.0f MiB); per node copy: "
