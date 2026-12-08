@@ -5793,6 +5793,23 @@ static void ggml_nbs_graph_done(int n_threads, const struct ggml_cgraph * cgraph
     ggml_nbs_print_reset(g_nbs_n_threads);
 }
 
+// tail stealing (see ggml_numa_owner_steal): flag and, while it is on, chunks per node and pass, reported with the
+// barrier stats so a run can tell "nothing stolen" from "stolen without gain"
+static atomic_int  g_numa_owner_steal = -1;
+static atomic_llong g_numa_own_chunks[2];     // chunks of a node's own queue computed by that node
+static atomic_llong g_numa_stolen_chunks[2];  // chunks of the other node's queue computed by this node
+
+static void ggml_numa_steal_print_reset(void) {
+    if (atomic_load(&g_numa_owner_steal) != 1) return;
+    long long own[2], st[2];
+    for (int n = 0; n < 2; ++n) {
+        own[n] = atomic_exchange(&g_numa_own_chunks[n], 0);
+        st[n]  = atomic_exchange(&g_numa_stolen_chunks[n], 0);
+    }
+    fprintf(stderr, "NUMA owner tail stealing: node 0 computed %lld own + %lld stolen chunks, node 1 %lld own + %lld stolen\n",
+            own[0], st[0], own[1], st[1]);
+}
+
 static void ggml_nbs_print_reset(int n_threads) {
     if (g_nbs_graphs == 0) return;
     uint64_t tot_c = 0, tot_i = 0, tot_h = 0;
@@ -5803,6 +5820,7 @@ static void ggml_nbs_print_reset(int n_threads) {
     const int    nn  = (int) g_state.numa.n_nodes;
     fprintf(stderr, "\n=== NUMA barrier stats: %lld graphs, %d threads, %.1f s ===\n",
             (long long) g_nbs_graphs, n_threads, (ggml_time_us() - g_nbs_t0_us) / 1e6);
+    ggml_numa_steal_print_reset();
     ggml_ins_print_modes();
     if (g_nbs_n_threads_min > 0 && g_nbs_n_threads_min != n_threads) {
         fprintf(stderr, "graphs with %d..%d threads (e.g. -td): per-thread rows and node labels use the %d-thread split\n",
@@ -6282,6 +6300,25 @@ static bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, 
     if (!nth_node[0] || !nth_node[1]) return false;
     *node = my; *ith_n = ith - t0; *nth_n = nth_node[my];
     return true;
+}
+
+// Tail stealing for node-owned expert rows (roadmap 3.5, GGML_NUMA_OWNER_STEAL=1, opt-in): a node whose own chunk
+// queue is empty takes the remaining chunks of the other node's queue (same counter, so every chunk is computed once,
+// by the same kernel call with the same arguments: output is identical). The stealer reads those rows from its own
+// full copy, so --numa mirror only; under --numa shard the other node's rows are holes in this node's copy.
+static bool ggml_numa_owner_steal(void) {
+    if (g_numa_shard) return false;
+    int on = atomic_load_explicit(&g_numa_owner_steal, memory_order_relaxed);
+    if (on < 0) {
+        const char * e = getenv("GGML_NUMA_OWNER_STEAL");
+        on = e && strcmp(e, "1") == 0;
+        if (e && strcmp(e, "0") != 0 && strcmp(e, "1") != 0) GGML_ABORT("GGML_NUMA_OWNER_STEAL must be 0 or 1");
+        // first use races at most to a duplicate line; logged so a run can confirm the setting took effect
+        if (atomic_exchange(&g_numa_owner_steal, on) < 0 && on) {
+            fprintf(stderr, "ggml: NUMA owner split: tail stealing on (GGML_NUMA_OWNER_STEAL=1)\n");
+        }
+    }
+    return on != 0;
 }
 
 // --numa shard: a sharded weight (or a view of one) must be read through an owned path whose ownership unit
@@ -21447,16 +21484,21 @@ static void ggml_compute_forward_mul_mat_id(
         const void * wdata_mm    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size_mm = ggml_row_size(vec_dot_type, ne10);
         const int64_t B   = ggml_numa_owner_boundary(ne01);
-        const int64_t r0  = own_node == 0 ? 0 : B;
-        const int64_t nrx = own_node == 0 ? B : ne01 - B;
-        const int chunks_per_expert = MAX(1, MIN(own_nth, (int)(nrx / 32)));
+        // pass 0: this node's queue; pass 1 (GGML_NUMA_OWNER_STEAL, mirror only): what is left of the other
+        // node's queue, with that node's row range and chunking so every chunk is the owner's exact call
+        const int n_pass = ggml_numa_owner_steal() ? 2 : 1;
+        for (int pass = 0; pass < n_pass; ++pass) {
+        const int k = pass == 0 ? own_node : 1 - own_node;
+        const int64_t r0  = k == 0 ? 0 : B;
+        const int64_t nrx = k == 0 ? B : ne01 - B;
+        const int chunks_per_expert = MAX(1, MIN(own_nthn[k], (int)(nrx / 32)));
 
         int total_chunks = 0;
         for (int a = 0; a < n_as; a++) {
             if (matrix_row_counts[a] > 0) total_chunks += chunks_per_expert;
         }
 
-        int chunk_id = own_ith;
+        int chunk_id = pass == 0 ? own_ith : atomic_fetch_add(&params->shared->node_chunk[k].v, 1);
         while (chunk_id < total_chunks) {
             int acc = 0, cur_a = -1, local_chunk = 0;
             for (int a = 0; a < n_as; a++) {
@@ -21477,7 +21519,9 @@ static void ggml_compute_forward_mul_mat_id(
                            ggml_type_name(src0->type));
             }
 
-            chunk_id = atomic_fetch_add(&params->shared->node_chunk[own_node].v, 1);
+            if (n_pass == 2) atomic_fetch_add(pass == 0 ? &g_numa_own_chunks[own_node] : &g_numa_stolen_chunks[own_node], 1);
+            chunk_id = atomic_fetch_add(&params->shared->node_chunk[k].v, 1);
+        }
         }
         return;
     }
@@ -21833,8 +21877,6 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     ggml_numa_shard_require(src0_1, nr0_base, own_x, "moe_fused_up_gate");
     ggml_numa_shard_require(src0_2, nr0_base, own_x, "moe_fused_up_gate");
     const int64_t own_B  = own_x ? ggml_numa_owner_boundary(nr0_base) : 0;
-    const int64_t own_r0 = own_x && own_node == 1 ? own_B : 0;
-    const int64_t own_nr = !own_x ? nr0_base : own_node == 0 ? own_B : nr0_base - own_B;
 
     if (ith == 0) {
         atomic_store(&params->shared->current_chunk, nth);
@@ -21853,7 +21895,14 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     const void * wdata_ug    = (src1->type == vec_dot_type) ? src1->data : params->wdata;
     const size_t row_size_ug = ggml_row_size(vec_dot_type, ne10);
 
-    const int chunks_per_expert_ug = MAX(1, MIN(own_nth, (int)(own_nr / 32)));
+    // pass 0: this node's queue (or the whole team's without ownership); pass 1 (GGML_NUMA_OWNER_STEAL, mirror
+    // only): what is left of the other node's queue, with that node's rows and chunking (see ggml_numa_owner_steal)
+    const int n_pass_ug = own_x && ggml_numa_owner_steal() ? 2 : 1;
+    for (int pass = 0; pass < n_pass_ug; ++pass) {
+    const int k_ug   = pass == 0 ? own_node : 1 - own_node;
+    const int64_t own_r0 = own_x && k_ug == 1 ? own_B : 0;
+    const int64_t own_nr = !own_x ? nr0_base : k_ug == 0 ? own_B : nr0_base - own_B;
+    const int chunks_per_expert_ug = MAX(1, MIN(own_x ? own_nthn[k_ug] : own_nth, (int)(own_nr / 32)));
 
     int total_chunks_ug = 0;
     for (int a = 0; a < n_as; a++) {
@@ -21862,7 +21911,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 
     int last_a = 0;
     int last_acc = 0;
-    int chunk_id_ug = own_ith;
+    int chunk_id_ug = pass == 0 ? own_ith : atomic_fetch_add(&params->shared->node_chunk[k_ug].v, 1);
     while (chunk_id_ug < total_chunks_ug) {
         int acc = last_acc, cur_a = -1, local_chunk = 0;
         for (int a = last_a; a < n_as; a++) {
@@ -21875,7 +21924,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
             acc += chunks_per_expert_ug;
         }
         if (cur_a < 0) {
-            return;
+            break;
         }
         last_a = cur_a;
         last_acc = acc;
@@ -21909,8 +21958,10 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
                             (float *)dst->data + own_r0, nb1, nb2,
                             matrix_rows + cur_a*ne12, limit, situ_beta, situ_beta_linear, local_chunk, chunks_per_expert_ug)) GGML_ABORT("fatal error");
 
-        chunk_id_ug = own_x ? atomic_fetch_add(&params->shared->node_chunk[own_node].v, 1)
+        if (n_pass_ug == 2) atomic_fetch_add(pass == 0 ? &g_numa_own_chunks[own_node] : &g_numa_stolen_chunks[own_node], 1);
+        chunk_id_ug = own_x ? atomic_fetch_add(&params->shared->node_chunk[k_ug].v, 1)
                             : atomic_fetch_add(&params->shared->current_chunk, 1);
+    }
     }
 
 #else
