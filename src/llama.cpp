@@ -1293,6 +1293,7 @@ static inline bool llama_kv_qnext_seq_id_in_range(const llama_kv_cache & cache, 
 }
 
 static bool llama_mirror_kv_cache(struct llama_kv_cache & cache, const llama_hparams & hparams); // defined below, near llama_mirror_model_weights
+static void llama_numa_kv_residency(const llama_kv_cache & cache, const char * when);
 static void llama_numa_preplace_kv(struct llama_kv_cache & cache, const llama_hparams & hparams, ggml_backend_buffer_t buf);
 
 static bool llama_mtp_tail_uses_layer_cache(const llama_model & model) {
@@ -8559,6 +8560,18 @@ static int llama_decode_internal(
             llama_phase_scope phase_scope(GGML_PHASE_COMPUTE);
             llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
         }
+        // NUMA mirror: KV residency once more, for pages first touched by inference: once at least min(512, cache
+        // size) cells are written, never on a warm-up batch, and only after the graph has finished (compute may be
+        // asynchronous); the flag is set after the check.
+        if (!kv_self.numa_kv_residency_rechecked && !kv_self.numa_mirror_bufs.empty() && !lctx.cparams.warmup) {
+            const uint32_t threshold = std::min<uint32_t>(512, kv_self.size);
+            if (kv_self.head + n_tokens >= threshold) {
+                llama_synchronize(&lctx);
+                const std::string when = "after " + std::to_string(threshold) + " KV cells were written";
+                llama_numa_kv_residency(kv_self, when.c_str());
+                kv_self.numa_kv_residency_rechecked = true;
+            }
+        }
         const int64_t phase_post_t0 = ggml_phase_enabled() ? ggml_phase_now_ns() : 0;
 
         if (llm_arch_is_dsv4(lctx.model.arch) &&
@@ -11283,6 +11296,99 @@ static void llama_numa_preplace_kv(struct llama_kv_cache & cache, const llama_hp
                              " slots) by head range").c_str() : "");
 }
 
+// KV residency (roadmap 4.14): where the pages of each node's KV copy actually are. Node 0's copy is the original
+// buffer (policy set before its clear, or migrated after it, best effort); node 1's is a separate copy filled on
+// node 1. The pages exist from the startup clear, so a startup check is meaningful; it runs again once after
+// inference has written min(512, cache size) KV cells (not on warm-up, synchronized), for pages first touched by inference. One page per 2 MiB of each K / V tensor copy, queried as
+// for the weights (move_pages, or the best-effort mincore + get_mempolicy fallback). The delta-net state (s_l) is
+// placed by head range and checked separately, so it is left out here.
+static void llama_numa_kv_residency(const llama_kv_cache & cache, const char * when) {
+    if (ggml_numa_node_count() != 2 || cache.numa_mirror_bufs.empty()) return;
+    const int64_t t_start = ggml_time_us();
+    const uintptr_t page = (uintptr_t) ggml_numa_page_size();
+    const uintptr_t step = (uintptr_t) 2 << 20;
+    enum { C_K, C_V, C_OTHER, C_N };
+    static const char * cname[C_N] = { "K", "V", "other" };
+    enum { R_ON, R_OTHER, R_ABSENT, R_UNKNOWN, R_N };
+    struct probe { void * addr; double bytes; const char * name; int8_t copy; int8_t cls; };
+    std::vector<probe> probes;
+    std::set<const ggml_tensor *> state(cache.s_l.begin(), cache.s_l.end());
+    for (struct ggml_context * ctx : cache.ctxs) {
+        for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (!t->data || t->view_src || !t->data_numa || state.count(t)) continue;
+            const int c = strncmp(t->name, "cache_k", 7) == 0 ? C_K : strncmp(t->name, "cache_v", 7) == 0 ? C_V : C_OTHER;
+            const size_t nb = ggml_nbytes(t);
+            for (int n = 0; n < 2; ++n) {
+                const uintptr_t ua = (uintptr_t) ggml_numa_tensor_node_data(t, n), ub = ua + nb;
+                for (uintptr_t o = ua & ~(page - 1); o < ub; o += step) {
+                    probes.push_back({ (void *) o, (double) (std::min(o + step, ub) - std::max(o, ua)), t->name, (int8_t) n, (int8_t) c });
+                }
+            }
+        }
+    }
+    if (probes.empty()) return;
+
+    double acc[2][C_N][R_N] = {};
+    size_t n_bad = 0;
+    const probe * first_bad = nullptr;
+    int first_bad_status = 0, call_errno = 0, method = -1;
+    const size_t batch = 1024;
+    std::vector<void *> addrs(batch);
+    std::vector<int> status(batch);
+    for (size_t i0 = 0; i0 < probes.size(); i0 += batch) {
+        const size_t n = std::min(batch, probes.size() - i0);
+        for (size_t i = 0; i < n; ++i) { addrs[i] = probes[i0 + i].addr; status[i] = -EINVAL; }
+        const int q = ggml_numa_query_pages(addrs.data(), n, status.data());
+        if (q < 0) {
+            if (call_errno == 0) call_errno = errno ? errno : EINVAL;
+            for (size_t i = 0; i < n; ++i) status[i] = -EINVAL;
+        } else {
+            method = std::max(method, q);
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const probe & pr = probes[i0 + i];
+            const int st = status[i];
+            const int r = st == -ENOENT ? R_ABSENT : st < 0 ? R_UNKNOWN : st == pr.copy ? R_ON : R_OTHER;
+            acc[pr.copy][pr.cls][r] += pr.bytes;
+            if (r != R_ON && n_bad++ == 0) { first_bad = &pr; first_bad_status = st; }
+        }
+    }
+
+    const double MiB = 1048576.0;
+    for (int n = 0; n < 2; ++n) {
+        std::string s;
+        double total = 0;
+        for (int c = 0; c < C_N; ++c) {
+            const double * a = acc[n][c];
+            const double t = a[R_ON] + a[R_OTHER] + a[R_ABSENT] + a[R_UNKNOWN];
+            if (t <= 0) continue;
+            total += t;
+            char buf[160];
+            snprintf(buf, sizeof(buf), "%s%s %.1f / %.1f / %.1f / %.1f", s.empty() ? "" : "; ", cname[c],
+                     a[R_ON] / MiB, a[R_OTHER] / MiB, a[R_ABSENT] / MiB, a[R_UNKNOWN] / MiB);
+            s += buf;
+        }
+        LLAMA_LOG_INFO("%s: NUMA mirror: KV residency %s, node %d copy (%.1f MiB sampled), MiB on node %d / other node / "
+                "absent / unknown: %s\n", __func__, when, n, total / MiB, n, s.c_str());
+    }
+    const double ms = (ggml_time_us() - t_start) * 1e-3;
+    const char * how = method == 0 ? " with move_pages" : method == 1 ? " with the best-effort mincore + get_mempolicy fallback" : "";
+    if (n_bad > 0) {
+        char first[256] = "";
+        if (first_bad) {
+            if (first_bad_status >= 0) snprintf(first, sizeof(first), "; first: %s (node %d copy) on node %d", first_bad->name, first_bad->copy, first_bad_status);
+            else snprintf(first, sizeof(first), "; first: %s (node %d copy), %s", first_bad->name, first_bad->copy, strerror(-first_bad_status));
+        }
+        char err[160] = "";
+        if (call_errno) snprintf(err, sizeof(err), "; query failed: %s", strerror(call_errno));
+        LLAMA_LOG_WARN("%s: NUMA mirror: KV residency %s: %zu of %zu sampled pages not on their node%s%s (sampled%s in %.1f ms)\n",
+                __func__, when, n_bad, probes.size(), first, err, how, ms);
+    } else {
+        LLAMA_LOG_INFO("%s: NUMA mirror: KV residency %s: every sampled page of both copies on its node "
+                "(%zu pages sampled%s in %.1f ms)\n", __func__, when, probes.size(), how, ms);
+    }
+}
+
 static bool llama_mirror_kv_cache(struct llama_kv_cache & cache, const llama_hparams & hparams) {
     if (!ggml_numa_mirror_active() || !(ggml_numa_get_mirror() & GGML_NUMA_MIRROR_KV)) {
         return true;
@@ -11391,6 +11497,7 @@ static bool llama_mirror_kv_cache(struct llama_kv_cache & cache, const llama_hpa
         }
     }
     LLAMA_LOG_INFO("%s: NUMA mirror: mirrored %d KV tensors across %d nodes\n", __func__, n_mirrored, n_nodes);
+    llama_numa_kv_residency(cache, "at startup");
 
     // Recurrent (linear-attention) state: the fused delta-net op reads and writes the primary copy
     // (tensor->data) in place, so per-node copies would never be read. Node k processes the k-th

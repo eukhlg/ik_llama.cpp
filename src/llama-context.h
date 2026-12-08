@@ -180,6 +180,8 @@ struct llama_kv_cache {
     // NUMA mirror: KV buffers whose node placement (node 0, delta-net state head ranges per node) was set
     // before their first touch (llama_numa_preplace_kv), so the mirror does not migrate them afterwards
     std::vector<ggml_backend_buffer_t> numa_preplaced_bufs;
+    // NUMA mirror: KV residency checked again after the first decode (roadmap 4.14)
+    bool numa_kv_residency_rechecked = false;
 
     size_t total_size() const {
         size_t size = 0;
