@@ -22080,8 +22080,16 @@ static void ggml_compute_forward_mul_mat_up_gate(
     const int numa_node = ggml_numa_node_for_thread(ith, nth);
     const void * const src0_1_data = ggml_numa_tensor_data(src0_1, numa_node);
     const void * const src0_2_data = ggml_numa_tensor_data(src0_2, numa_node);
-    ggml_numa_shard_require(src0_1, ne01, false, "fused_up_gate");   // no owned path: full rows per thread
-    ggml_numa_shard_require(src0_2, ne01, false, "fused_up_gate");
+    // node-owned rows (roadmap 4.11): with the dense owner split (GGML_NUMA_OWNER_SPLIT bit 1, small batches) or
+    // under --numa shard (every batch), up and gate are split at the same B (same shape), each node computes only
+    // its rows [0, B) / [B, rows) with its own threads, and writes the matching output rows
+    int64_t own_r0 = 0, own_r1 = ne01;
+    int own_ith = ith, own_nth = nth;
+    const bool own = ggml_numa_owner_range(src0_1, ne11, ne12*ne13, ith, nth, &own_r0, &own_r1, &own_ith, &own_nth) &&
+                     ggml_numa_tensor_data(src0_2, 0) != ggml_numa_tensor_data(src0_2, 1);
+    if (!own) { own_r0 = 0; own_r1 = ne01; own_ith = ith; own_nth = nth; }
+    ggml_numa_shard_require(src0_1, ne01, own, "fused_up_gate");
+    ggml_numa_shard_require(src0_2, ne01, own, "fused_up_gate");
 
     const enum ggml_type type = src0->type;
 
@@ -22137,12 +22145,14 @@ static void ggml_compute_forward_mul_mat_up_gate(
 
     const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
-    if (!iqk_moe_fused_up_gate(ne01, ne11, ne00, ne11, dst->op_params[0],
-                         type, src0_1_data, src0_2_data, nb01,
+    // owned: this node's rows of up and gate, output rows to match, node-local thread index (a declined kernel
+    // aborts, as before: no team-wide fallback after the split)
+    if (!iqk_moe_fused_up_gate(own_r1 - own_r0, ne11, ne00, ne11, dst->op_params[0],
+                         type, (const char *) src0_1_data + own_r0*nb01, (const char *) src0_2_data + own_r0*nb01, nb01,
                          vec_dot_type, (const char *)wdata, row_size,
                          NULL, NULL,
-                         (float *)dst->data, nb1, nb2,
-                         NULL, limit, situ_beta, situ_beta_linear, ith, nth)) GGML_ABORT("fatal error");
+                         (float *)dst->data + own_r0, nb1, nb2,
+                         NULL, limit, situ_beta, situ_beta_linear, own_ith, own_nth)) GGML_ABORT("fatal error");
 
 }
 #endif
@@ -34158,7 +34168,7 @@ static void ggml_numa_shard_check_graph(const struct ggml_cgraph * cgraph) {
             const struct ggml_tensor * src = node->src[j];
             if (!src || !ggml_numa_tensor_shard_unit(src)) continue;
             const bool ok = ((op == GGML_OP_MUL_MAT || op == GGML_OP_MUL_MAT_ID) && j == 0) ||
-                            (op == GGML_OP_MOE_FUSED_UP_GATE && (j == 0 || j == 1));
+                            ((op == GGML_OP_MOE_FUSED_UP_GATE || op == GGML_OP_FUSED_UP_GATE) && (j == 0 || j == 1));
             if (!ok) {
                 GGML_ABORT("NUMA shard: op %s (%s) reads sharded weight %s as operand %d; "
                            "use --numa mirror for this workload", ggml_op_desc(node), node->name, src->name, j);

@@ -10185,9 +10185,9 @@ static int64_t llama_numa_shard_unit(const ggml_tensor * t, const std::vector<co
     if (strstr(t->name, "token_embd") || strncmp(t->name, "output.", 7) == 0) return 0;
     const bool experts = strstr(t->name, "_exps") != nullptr && t->ne[2] > 1;
     if (!experts) {
-        // Dense gate/up may be consumed by GGML_OP_FUSED_UP_GATE, which has no owned
-        // dispatch yet. Keep both ordinary and shared-expert projections fully mirrored.
-        if (strstr(t->name, "ffn_up") || strstr(t->name, "ffn_gate")) return 0;
+        // Dense gate/up (roadmap 4.11): GGML_OP_FUSED_UP_GATE has an owned path, and the unfused fallback is two
+        // plain matmuls. Shared-expert projections follow the same rules: they stay mirrored only where they fail
+        // the size and shape rules below (e.g. Qwen3.6's 512-row ones), and are sharded where they pass.
         // dense: the kernels' rule is per addressed tensor, so a parent with views (merged QKV) stays mirrored
         if (t->ne[2] != 1 || t->ne[1] < 768 || t->ne[1] % 32 != 0 || ggml_nbytes(t) < (1u << 20)) return 0;
         return views && !views->empty() ? 0 : t->ne[1];
