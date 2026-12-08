@@ -10785,7 +10785,192 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
             populated_node[0]/1073741824.0, populated_node[1]/1073741824.0, released/1073741824.0);
     return true;
 }
+// Weight residency (roadmap 4.14): where the pages of each node's weight copy actually are. The placement calls
+// (bind with MPOL_MF_MOVE of the original, MPOL_BIND copies, shard windows) are best effort and their results
+// are not checked; the KV check (817e8a20) found 47% of the delta-net state on the wrong node that nothing else
+// reported. One page per 2 MiB of each copy's readable data is sampled (sharded tensors: only the rows the node
+// owns) and reported by copy and tensor class. Pages are queried with move_pages (nodes = NULL), which does not
+// fault them in: absent pages are reported as such. Under --numa mirror an estimated huge-page share per copy
+// is read from /proc/self/smaps too; under shard that report is skipped (a scope choice: the sparse copy regions
+// refuse THP, but fully mirrored regions may still use it). Diagnostic only: placement is not changed.
+static void llama_numa_weight_residency(const llama_model & model) {
+    if (ggml_numa_node_count() != 2 || model.numa_mirror_bufs.empty()) return;
+    const int64_t t_start = ggml_time_us();
+    const bool shard = ggml_numa_shard_active();
+    const uintptr_t page = (uintptr_t) ggml_numa_page_size();
+    const uintptr_t step = (uintptr_t) 2 << 20;
+    const double GiB = 1073741824.0;
+
+    enum { C_EXP, C_DENSE, C_OUT, C_TABLE, C_SMALL, C_N };
+    static const char * cname[C_N] = { "experts", "dense", "output", "tables", "small" };
+    enum { R_ON, R_OTHER, R_ABSENT, R_UNKNOWN, R_N };   // for one-copy tables: node 0, node 1, absent, unknown
+    struct probe { void * addr; double bytes; int8_t copy; int8_t cls; };   // copy 0 / 1, or 2 = one-copy table
+    std::vector<probe> probes;
+    // [a, b): one page per 2 MiB, each standing for the bytes up to the next sample
+    auto sample = [&](const char * a, const char * b, int copy, int cls) {
+        const uintptr_t ua = (uintptr_t) a, ub = (uintptr_t) b;
+        for (uintptr_t o = ua & ~(page - 1); o < ub; o += step) {
+            probes.push_back({ (void *) o, (double) (std::min(o + step, ub) - std::max(o, ua)), (int8_t) copy, (int8_t) cls });
+        }
+    };
+
+    auto root_of = [](const ggml_tensor * t) { while (t && t->view_src) t = t->view_src; return t; };
+    const ggml_tensor * outs[3] = { model.output, model.output_mtp, model.output_mtp_ptr.get() };
+    auto class_of = [&](const ggml_tensor * t) {
+        for (const ggml_tensor * o : outs) if (o && root_of(o) == t) return (int) C_OUT;
+        if (llama_numa_is_lookup_table(t)) return (int) C_TABLE;
+        if (strstr(t->name, "_exps")) return (int) C_EXP;
+        return ggml_nbytes(t) >= (1u << 20) ? (int) C_DENSE : (int) C_SMALL;
+    };
+    auto placed = [&](const ggml_tensor * t) {
+        for (const auto & mb : model.numa_mirror_bufs) if (mb.buf == t->buffer) return true;
+        return false;
+    };
+    std::vector<llama_byte_range> owned;
+    auto visit = [&](const ggml_tensor * t) {
+        if (!t || !t->data || t->view_src || !t->buffer || !placed(t)) return;
+        const int c = class_of(t);
+        const size_t nb = ggml_nbytes(t);
+        if (!t->data_numa) {
+            // shard: a lookup table kept as one copy, its halves on the two nodes (other tensors here are not placed)
+            if (shard && c == C_TABLE) sample((const char *) t->data, (const char *) t->data + nb, 2, c);
+            return;
+        }
+        const int64_t unit = ggml_numa_tensor_shard_unit(t);
+        for (int n = 0; n < 2; ++n) {
+            const char * d = (const char *) ggml_numa_tensor_node_data(t, n);
+            if (unit > 0) {
+                owned.clear();
+                llama_numa_shard_owned(t, 0, unit, n, owned);
+                for (const auto & r : owned) sample(d + r.first, d + r.second, n, c);
+            } else {
+                sample(d, d + nb, n, c);
+            }
+        }
+    };
+    for (struct ggml_context * ctx : model.ctxs) {
+        for (struct ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) visit(t);
+    }
+    visit(model.output_mtp_ptr.get());   // the requantized -mtprot head has its own buffer, outside model.ctxs
+
+    double acc[2][C_N][R_N] = {};
+    double one[R_N] = {};
+    int first_status = 0;      // first negative page status (-errno) other than -ENOENT
+    int call_errno = 0;        // errno of a failed query call (its pages count as unknown)
+    {
+        const size_t batch = 1024;
+        std::vector<void *> addrs(batch);
+        std::vector<int> status(batch);
+        for (size_t i0 = 0; i0 < probes.size(); i0 += batch) {
+            const size_t n = std::min(batch, probes.size() - i0);
+            for (size_t i = 0; i < n; ++i) { addrs[i] = probes[i0 + i].addr; status[i] = -EINVAL; }
+            if (ggml_numa_query_pages(addrs.data(), n, status.data()) != 0) {
+                if (call_errno == 0) call_errno = errno ? errno : EINVAL;
+                for (size_t i = 0; i < n; ++i) status[i] = -EINVAL;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                const probe & pr = probes[i0 + i];
+                const int st = status[i];
+                int r;
+                if (st == -ENOENT) r = R_ABSENT;
+                else if (st < 0) { r = R_UNKNOWN; if (first_status == 0) first_status = st; }
+                else if (pr.copy == 2) r = st == 0 ? R_ON : st == 1 ? R_OTHER : R_UNKNOWN;   // node 0 / node 1
+                else r = st == pr.copy ? R_ON : R_OTHER;
+                (pr.copy == 2 ? one : acc[pr.copy][pr.cls])[r] += pr.bytes;
+            }
+        }
+    }
+
+    // estimated huge-page share of each mirror copy: Rss and AnonHugePages of every mapping that overlaps a copy,
+    // prorated by address overlap. A mapping only partly inside a copy (merged with its neighbours) may hold
+    // pages that belong elsewhere, so the share is an estimate; the Rss taken from such mappings is reported.
+    double rss[2] = { 0, 0 }, thp[2] = { 0, 0 }, rss_partial[2] = { 0, 0 };
+    bool smaps_ok = false;
+    if (!shard) {
+        struct region { uintptr_t a, b; int n; };
+        std::vector<region> regs;
+        for (const auto & mb : model.numa_mirror_bufs) {
+            for (int n = 0; n < 2; ++n) {
+                if (mb.node_base[n]) regs.push_back({ (uintptr_t) mb.node_base[n], (uintptr_t) mb.node_base[n] + mb.size, n });
+            }
+        }
+        if (FILE * f = fopen("/proc/self/smaps", "r")) {
+            char line[512];
+            unsigned long long va = 0, vb = 0;
+            while (fgets(line, sizeof(line), f)) {
+                unsigned long long x0, x1;
+                char perms[8];
+                if (sscanf(line, "%llx-%llx %7s", &x0, &x1, perms) == 3) { va = x0; vb = x1; continue; }
+                char key[64];
+                size_t kb;
+                if (vb <= va || sscanf(line, "%63[^:]: %zu kB", key, &kb) != 2) continue;
+                const bool is_rss = strcmp(key, "Rss") == 0, is_thp = strcmp(key, "AnonHugePages") == 0;
+                if (!is_rss && !is_thp) continue;
+                for (const auto & r : regs) {
+                    const uintptr_t lo = std::max((uintptr_t) va, r.a), hi = std::min((uintptr_t) vb, r.b);
+                    if (lo >= hi) continue;
+                    const double v = kb * 1024.0 * (double) (hi - lo) / (double) (vb - va);
+                    if (is_thp) { thp[r.n] += v; continue; }
+                    rss[r.n] += v;
+                    if (lo != (uintptr_t) va || hi != (uintptr_t) vb) rss_partial[r.n] += v;
+                }
+            }
+            fclose(f);
+            smaps_ok = true;
+        }
+    }
+
+    const char * mode = shard ? "shard" : "mirror";
+    double other[2] = { 0, 0 }, absent = one[R_ABSENT], unknown = one[R_UNKNOWN];
+    for (int n = 0; n < 2; ++n) {
+        std::string s;
+        double total = 0;
+        for (int c = 0; c < C_N; ++c) {
+            const double * a = acc[n][c];
+            const double t = a[R_ON] + a[R_OTHER] + a[R_ABSENT] + a[R_UNKNOWN];
+            if (t <= 0) continue;
+            total += t;
+            other[n] += a[R_OTHER];
+            absent   += a[R_ABSENT];
+            unknown  += a[R_UNKNOWN];
+            char buf[160];
+            snprintf(buf, sizeof(buf), "%s%s %.2f / %.2f / %.2f / %.2f", s.empty() ? "" : "; ", cname[c],
+                     a[R_ON] / GiB, a[R_OTHER] / GiB, a[R_ABSENT] / GiB, a[R_UNKNOWN] / GiB);
+            s += buf;
+        }
+        LLAMA_LOG_INFO("%s: NUMA %s: weight residency, node %d copy (%.2f GiB sampled), GiB on node %d / other node / "
+                "absent / unknown: %s\n", __func__, mode, n, total / GiB, n, s.c_str());
+    }
+    if (one[R_ON] + one[R_OTHER] + one[R_ABSENT] + one[R_UNKNOWN] > 0) {
+        LLAMA_LOG_INFO("%s: NUMA %s: weight residency, one-copy tables: node 0 %.2f GiB, node 1 %.2f GiB, absent %.2f GiB, "
+                "unknown %.2f GiB\n", __func__, mode, one[R_ON] / GiB, one[R_OTHER] / GiB, one[R_ABSENT] / GiB, one[R_UNKNOWN] / GiB);
+    }
+    if (smaps_ok) {
+        LLAMA_LOG_INFO("%s: NUMA mirror: estimated huge-page share of the weight copies (smaps, prorated by mapping "
+                "overlap): node 0 %.2f of %.2f GiB resident (%.0f%%; %.2f GiB from partly covered mappings), "
+                "node 1 %.2f of %.2f GiB (%.0f%%; %.2f GiB)\n", __func__,
+                thp[0] / GiB, rss[0] / GiB, rss[0] > 0 ? 100.0 * thp[0] / rss[0] : 0.0, rss_partial[0] / GiB,
+                thp[1] / GiB, rss[1] / GiB, rss[1] > 0 ? 100.0 * thp[1] / rss[1] : 0.0, rss_partial[1] / GiB);
+    }
+    const double ms = (ggml_time_us() - t_start) * 1e-3;
+    if (other[0] + other[1] + absent + unknown > 0) {
+        char err[160] = "";
+        if (call_errno) snprintf(err, sizeof(err), "; query failed: %s", strerror(call_errno));
+        else if (first_status) snprintf(err, sizeof(err), "; first page status: %s", strerror(-first_status));
+        LLAMA_LOG_WARN("%s: NUMA %s: weight residency: %.2f GiB of node 0's copy and %.2f GiB of node 1's on the other "
+                "node; absent %.2f GiB, unknown %.2f GiB%s (%zu pages sampled in %.0f ms)\n", __func__, mode,
+                other[0] / GiB, other[1] / GiB, absent / GiB, unknown / GiB, err, probes.size(), ms);
+    } else {
+        LLAMA_LOG_INFO("%s: NUMA %s: weight residency: every sampled page of both copies on its node "
+                "(%zu pages sampled in %.0f ms)\n", __func__, mode, probes.size(), ms);
+    }
+}
+
 #else
+static void llama_numa_weight_residency(const llama_model & model) {
+    GGML_UNUSED(model);
+}
+
 static bool llama_numa_shard_model_weights(const llama_model & model) {
     GGML_UNUSED(model);
     LLAMA_LOG_ERROR("%s: --numa shard is only supported on Linux\n", __func__);
@@ -12101,11 +12286,15 @@ struct llama_context * llama_init_from_model(
 
             llama_repack_up_gate_exps(*ctx);
 
+            const bool numa_weights_new = ctx->model.numa_mirror_bufs.empty();
             // NUMA mirror: duplicate the (now final) weights per node before building graphs
             if (!llama_mirror_model_weights(ctx->model)) {
                 LLAMA_LOG_ERROR("%s: NUMA mirror of the model weights failed\n", __func__);
                 llama_free(ctx);
                 return nullptr;
+            }
+            if (numa_weights_new) {
+                llama_numa_weight_residency(ctx->model);   // once per model, right after placement
             }
 
             if (cparams.moe_cache_size > 0) {

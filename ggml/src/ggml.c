@@ -6916,6 +6916,19 @@ int ggml_numa_page_node(const void * addr) {
 #endif
 }
 
+int ggml_numa_query_pages(void * const * pages, size_t n, int * status) {
+#if defined(__gnu_linux__) && defined(SYS_move_pages)
+    if (n == 0) return 0;
+    return syscall(SYS_move_pages, 0, (unsigned long) n, (void **) pages, NULL, status, 0) == 0 ? 0 : -1;
+#else
+    UNUSED(pages);
+    UNUSED(n);
+    UNUSED(status);
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
 bool ggml_delta_net_thread_heads(int head_dim, int n_heads, int ith0, int ith1, int nth, int * h0, int * h1) {
 #if GGML_USE_IQK_MULMAT
     return iqk_fused_delta_net_thread_heads(head_dim, n_heads, ith0, ith1, nth, h0, h1);
@@ -6991,6 +7004,11 @@ void ggml_numa_tensor_set_mirror(struct ggml_tensor * tensor, void * const * nod
     for (int i = 0; i < n && i < GGML_NUMA_MAX_NODES; ++i) {
         m->data[i] = node_data[i];
     }
+}
+
+void * ggml_numa_tensor_node_data(const struct ggml_tensor * tensor, int node) {
+    GGML_ASSERT(tensor && node >= 0 && node < GGML_NUMA_MAX_NODES);
+    return ggml_numa_tensor_data(tensor, node);
 }
 
 void ggml_numa_tensor_set_shard_unit(struct ggml_tensor * tensor, int64_t unit) {

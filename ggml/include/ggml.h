@@ -1088,11 +1088,16 @@ extern "C" {
     GGML_API bool     ggml_numa_bind(void * ptr, size_t size, int node);
     GGML_API size_t   ggml_numa_page_size(void);                   // base page size (4096 if unknown)
     GGML_API int      ggml_numa_page_node(const void * addr);      // node of the page at addr, -1 (errno set) if unknown
+    // node of each page without faulting it in (move_pages with nodes = NULL): status[i] = node, or -errno
+    // (-ENOENT: not present, -EFAULT: not mapped or not accessible). Returns 0, or -1 (errno set) if unavailable.
+    GGML_API int      ggml_numa_query_pages(void * const * pages, size_t n, int * status);
     // heads whose state the fused delta-net op writes from threads [ith0, ith1) of nth (one sequence);
     // false when that range does not start and end on head boundaries or the split is not known
     GGML_API bool     ggml_delta_net_thread_heads(int head_dim, int n_heads, int ith0, int ith1, int nth, int * h0, int * h1);
     // attach/detach per-node copies to a tensor. node_data must have ggml_numa_node_count() entries.
     GGML_API void     ggml_numa_tensor_set_mirror(struct ggml_tensor * tensor, void * const * node_data);
+    // node's copy of a (possibly view) tensor's data, or tensor->data when it has no copy for that node
+    GGML_API void *   ggml_numa_tensor_node_data(const struct ggml_tensor * tensor, int node);
     // NUMA shard (--numa shard, roadmap 4.4/4.5): a weight mirror where each node's copy keeps only the rows
     // that node owns (see ggml_numa_owner_boundary); the other rows are inaccessible holes. Enables ownership
     // dispatch for every batch size. Set before the model is loaded; requires GGML_NUMA_STRATEGY_MIRROR.
