@@ -10299,6 +10299,17 @@ static size_t llama_numa_node_available(int node) {
     return (free_kb + (file_kb > shmem_kb ? file_kb - shmem_kb : 0)) * 1024;
 }
 
+// buffer offset o rounded up / down to a whole huge page of the absolute address base + o
+static size_t llama_numa_huge_up(const char * base, size_t o, size_t huge) {
+    const uintptr_t b = (uintptr_t) base;
+    return (size_t) (((b + o + huge - 1) & ~(uintptr_t) (huge - 1)) - b);
+}
+static size_t llama_numa_huge_dn(const char * base, size_t o, size_t huge) {
+    const uintptr_t b = (uintptr_t) base;
+    const uintptr_t end = (b + o) & ~(uintptr_t) (huge - 1);
+    return end > b ? (size_t) (end - b) : 0;   // no whole huge page before o: 0, never below base
+}
+
 static bool llama_numa_shard_model_weights(const llama_model & model) {
     if (ggml_numa_node_count() != 2) {
         LLAMA_LOG_ERROR("%s: --numa shard supports exactly 2 NUMA nodes\n", __func__);
@@ -10503,8 +10514,8 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
             // remaining original: retained bytes per chunk, then the moves (node 0 ranges first, then to node 1)
             std::vector<llama_byte_range> to1;
             for (const auto & r : p.single) {
-                const size_t mid = std::min(pg_up(r.first + (r.second - r.first) / 2), r.second);
-                const size_t hi  = pg_dn(r.second);
+                const size_t mid = std::min(llama_numa_huge_up(p.base, r.first + (r.second - r.first) / 2, huge), r.second);
+                const size_t hi  = llama_numa_huge_dn(p.base, r.second, huge);
                 if (mid < hi) to1.push_back({mid, hi});
             }
             // A chunk of unknown placement is taken at its worst: its released pages free nothing (above), and
@@ -10682,13 +10693,15 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
         // the copies' holes were never made writable, and the released ranges are already PROT_NONE mappings.
         // What remains of the original goes to node 0, except the second half of each single-copy table (node 1),
         // so the one copy of a large lookup table is spread over both nodes. Node 0 first: that also frees node 1.
+        // Node 1's half is taken in whole 2 MiB pages: mbind may move a huge page as a whole, so a range ending
+        // inside one could also move the tensors that share it (the likely reason output_norm was found on node 1).
         if (p.single.empty()) {
             llama_numa_bind_parallel(p.base, p.size, 0);
         } else {
             std::vector<llama_byte_range> to1;
             for (const auto & r : p.single) {
-                const size_t mid = std::min(pg_up(r.first + (r.second - r.first) / 2), r.second);
-                const size_t hi  = pg_dn(r.second);
+                const size_t mid = std::min(llama_numa_huge_up(p.base, r.first + (r.second - r.first) / 2, huge), r.second);
+                const size_t hi  = llama_numa_huge_dn(p.base, r.second, huge);
                 if (mid < hi) to1.push_back({mid, hi});
             }
             for (const auto & r : llama_byte_ranges_complement(to1, 0, p.size)) {
