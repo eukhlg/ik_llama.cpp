@@ -10806,13 +10806,13 @@ static void llama_numa_weight_residency(const llama_model & model) {
     enum { C_EXP, C_DENSE, C_OUT, C_TABLE, C_SMALL, C_N };
     static const char * cname[C_N] = { "experts", "dense", "output", "tables", "small" };
     enum { R_ON, R_OTHER, R_ABSENT, R_UNKNOWN, R_N };   // for one-copy tables: node 0, node 1, absent, unknown
-    struct probe { void * addr; double bytes; int8_t copy; int8_t cls; };   // copy 0 / 1, or 2 = one-copy table
+    struct probe { void * addr; double bytes; const char * name; int8_t copy; int8_t cls; };   // copy 0 / 1, or 2 = one-copy table
     std::vector<probe> probes;
     // [a, b): one page per 2 MiB, each standing for the bytes up to the next sample
-    auto sample = [&](const char * a, const char * b, int copy, int cls) {
+    auto sample = [&](const char * a, const char * b, int copy, int cls, const char * name) {
         const uintptr_t ua = (uintptr_t) a, ub = (uintptr_t) b;
         for (uintptr_t o = ua & ~(page - 1); o < ub; o += step) {
-            probes.push_back({ (void *) o, (double) (std::min(o + step, ub) - std::max(o, ua)), (int8_t) copy, (int8_t) cls });
+            probes.push_back({ (void *) o, (double) (std::min(o + step, ub) - std::max(o, ua)), name, (int8_t) copy, (int8_t) cls });
         }
     };
 
@@ -10835,7 +10835,7 @@ static void llama_numa_weight_residency(const llama_model & model) {
         const size_t nb = ggml_nbytes(t);
         if (!t->data_numa) {
             // shard: a lookup table kept as one copy, its halves on the two nodes (other tensors here are not placed)
-            if (shard && c == C_TABLE) sample((const char *) t->data, (const char *) t->data + nb, 2, c);
+            if (shard && c == C_TABLE) sample((const char *) t->data, (const char *) t->data + nb, 2, c, t->name);
             return;
         }
         const int64_t unit = ggml_numa_tensor_shard_unit(t);
@@ -10844,9 +10844,9 @@ static void llama_numa_weight_residency(const llama_model & model) {
             if (unit > 0) {
                 owned.clear();
                 llama_numa_shard_owned(t, 0, unit, n, owned);
-                for (const auto & r : owned) sample(d + r.first, d + r.second, n, c);
+                for (const auto & r : owned) sample(d + r.first, d + r.second, n, c, t->name);
             } else {
-                sample(d, d + nb, n, c);
+                sample(d, d + nb, n, c, t->name);
             }
         }
     };
@@ -10860,6 +10860,9 @@ static void llama_numa_weight_residency(const llama_model & model) {
     int first_status = 0;      // first negative page status (-errno) other than -ENOENT
     int call_errno = 0;        // errno of a failed query call (its pages count as unknown)
     int method = -1;           // 0 move_pages, 1 mincore + get_mempolicy
+    size_t n_bad = 0;          // sampled pages not on their node (other node, absent or unknown)
+    const probe * first_bad = nullptr;
+    int first_bad_status = 0;
     {
         const size_t batch = 1024;
         std::vector<void *> addrs(batch);
@@ -10883,6 +10886,9 @@ static void llama_numa_weight_residency(const llama_model & model) {
                 else if (pr.copy == 2) r = st == 0 ? R_ON : st == 1 ? R_OTHER : R_UNKNOWN;   // node 0 / node 1
                 else r = st == pr.copy ? R_ON : R_OTHER;
                 (pr.copy == 2 ? one : acc[pr.copy][pr.cls])[r] += pr.bytes;
+                if (r == R_ABSENT || r == R_UNKNOWN || (r == R_OTHER && pr.copy != 2)) {   // tables: R_OTHER = node 1
+                    if (n_bad++ == 0) { first_bad = &pr; first_bad_status = st; }
+                }
             }
         }
     }
@@ -10962,13 +10968,20 @@ static void llama_numa_weight_residency(const llama_model & model) {
     const char * how = method == 0 ? " with move_pages" :
                        method == 1 ? " with the best-effort mincore + get_mempolicy fallback (move_pages refused, e.g. by "
                                      "Docker's default seccomp profile even with SYS_NICE)" : "";
-    if (other[0] + other[1] + absent + unknown > 0) {
+    if (n_bad > 0) {
         char err[160] = "";
         if (call_errno) snprintf(err, sizeof(err), "; query failed: %s", strerror(call_errno));
         else if (first_status) snprintf(err, sizeof(err), "; first page status: %s", strerror(-first_status));
-        LLAMA_LOG_WARN("%s: NUMA %s: weight residency: %.2f GiB of node 0's copy and %.2f GiB of node 1's on the other "
-                "node; absent %.2f GiB, unknown %.2f GiB%s (%zu pages sampled%s in %.0f ms)\n", __func__, mode,
-                other[0] / GiB, other[1] / GiB, absent / GiB, unknown / GiB, err, probes.size(), how, ms);
+        char first[256] = "";
+        if (first_bad) {
+            const char * where = first_bad->copy == 2 ? "one-copy table" : first_bad->copy == 0 ? "node 0 copy" : "node 1 copy";
+            if (first_bad_status >= 0) snprintf(first, sizeof(first), "; first: %s (%s, %s) on node %d", first_bad->name, where, cname[first_bad->cls], first_bad_status);
+            else snprintf(first, sizeof(first), "; first: %s (%s, %s), %s", first_bad->name, where, cname[first_bad->cls], strerror(-first_bad_status));
+        }
+        LLAMA_LOG_WARN("%s: NUMA %s: weight residency: %zu of %zu sampled pages not on their node: %.1f MiB of node 0's copy "
+                "and %.1f MiB of node 1's on the other node; absent %.1f MiB, unknown %.1f MiB%s%s (sampled%s in %.0f ms)\n",
+                __func__, mode, n_bad, probes.size(), other[0] / 1048576.0, other[1] / 1048576.0, absent / 1048576.0,
+                unknown / 1048576.0, first, err, how, ms);
     } else {
         LLAMA_LOG_INFO("%s: NUMA %s: weight residency: every sampled page of both copies on its node "
                 "(%zu pages sampled%s in %.0f ms)\n", __func__, mode, probes.size(), how, ms);
