@@ -1088,8 +1088,12 @@ extern "C" {
     GGML_API bool     ggml_numa_bind(void * ptr, size_t size, int node);
     GGML_API size_t   ggml_numa_page_size(void);                   // base page size (4096 if unknown)
     GGML_API int      ggml_numa_page_node(const void * addr);      // node of the page at addr, -1 (errno set) if unknown
-    // node of each page without faulting it in (move_pages with nodes = NULL): status[i] = node, or -errno
-    // (-ENOENT: not present, -EFAULT: not mapped or not accessible). Returns 0, or -1 (errno set) if unavailable.
+    // node of each page: status[i] = node, or -errno (-ENOENT: not present, -EFAULT: not mapped or not accessible).
+    // Returns 0 when answered by move_pages with nodes = NULL, which never faults pages in. Where move_pages is
+    // refused (EPERM, e.g. Docker's default seccomp profile, which SYS_NICE does not lift; ENOSYS) it falls back to mincore and
+    // then get_mempolicy for pages mincore saw resident, and returns 1. That fallback is best effort, not strictly
+    // non-faulting: a page can leave memory between the two calls and get_mempolicy then faults it in, and
+    // get_mempolicy itself may be refused by the same policy (status -EPERM). Returns -1 (errno set) on failure.
     GGML_API int      ggml_numa_query_pages(void * const * pages, size_t n, int * status);
     // heads whose state the fused delta-net op writes from threads [ith0, ith1) of nth (one sequence);
     // false when that range does not start and end on head boundaries or the split is not known

@@ -10790,7 +10790,9 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
 // are not checked; the KV check (817e8a20) found 47% of the delta-net state on the wrong node that nothing else
 // reported. One page per 2 MiB of each copy's readable data is sampled (sharded tensors: only the rows the node
 // owns) and reported by copy and tensor class. Pages are queried with move_pages (nodes = NULL), which does not
-// fault them in: absent pages are reported as such. Under --numa mirror an estimated huge-page share per copy
+// fault them in; where it is refused (Docker's default seccomp profile blocks it) a best-effort mincore +
+// get_mempolicy fallback is used, which can fault in a page evicted between the two calls. Absent pages are
+// reported as such. Under --numa mirror an estimated huge-page share per copy
 // is read from /proc/self/smaps too; under shard that report is skipped (a scope choice: the sparse copy regions
 // refuse THP, but fully mirrored regions may still use it). Diagnostic only: placement is not changed.
 static void llama_numa_weight_residency(const llama_model & model) {
@@ -10857,6 +10859,7 @@ static void llama_numa_weight_residency(const llama_model & model) {
     double one[R_N] = {};
     int first_status = 0;      // first negative page status (-errno) other than -ENOENT
     int call_errno = 0;        // errno of a failed query call (its pages count as unknown)
+    int method = -1;           // 0 move_pages, 1 mincore + get_mempolicy
     {
         const size_t batch = 1024;
         std::vector<void *> addrs(batch);
@@ -10864,9 +10867,12 @@ static void llama_numa_weight_residency(const llama_model & model) {
         for (size_t i0 = 0; i0 < probes.size(); i0 += batch) {
             const size_t n = std::min(batch, probes.size() - i0);
             for (size_t i = 0; i < n; ++i) { addrs[i] = probes[i0 + i].addr; status[i] = -EINVAL; }
-            if (ggml_numa_query_pages(addrs.data(), n, status.data()) != 0) {
+            const int q = ggml_numa_query_pages(addrs.data(), n, status.data());
+            if (q < 0) {
                 if (call_errno == 0) call_errno = errno ? errno : EINVAL;
                 for (size_t i = 0; i < n; ++i) status[i] = -EINVAL;
+            } else {
+                method = std::max(method, q);
             }
             for (size_t i = 0; i < n; ++i) {
                 const probe & pr = probes[i0 + i];
@@ -10953,16 +10959,19 @@ static void llama_numa_weight_residency(const llama_model & model) {
                 thp[1] / GiB, rss[1] / GiB, rss[1] > 0 ? 100.0 * thp[1] / rss[1] : 0.0, rss_partial[1] / GiB);
     }
     const double ms = (ggml_time_us() - t_start) * 1e-3;
+    const char * how = method == 0 ? " with move_pages" :
+                       method == 1 ? " with the best-effort mincore + get_mempolicy fallback (move_pages refused, e.g. by "
+                                     "Docker's default seccomp profile even with SYS_NICE)" : "";
     if (other[0] + other[1] + absent + unknown > 0) {
         char err[160] = "";
         if (call_errno) snprintf(err, sizeof(err), "; query failed: %s", strerror(call_errno));
         else if (first_status) snprintf(err, sizeof(err), "; first page status: %s", strerror(-first_status));
         LLAMA_LOG_WARN("%s: NUMA %s: weight residency: %.2f GiB of node 0's copy and %.2f GiB of node 1's on the other "
-                "node; absent %.2f GiB, unknown %.2f GiB%s (%zu pages sampled in %.0f ms)\n", __func__, mode,
-                other[0] / GiB, other[1] / GiB, absent / GiB, unknown / GiB, err, probes.size(), ms);
+                "node; absent %.2f GiB, unknown %.2f GiB%s (%zu pages sampled%s in %.0f ms)\n", __func__, mode,
+                other[0] / GiB, other[1] / GiB, absent / GiB, unknown / GiB, err, probes.size(), how, ms);
     } else {
         LLAMA_LOG_INFO("%s: NUMA %s: weight residency: every sampled page of both copies on its node "
-                "(%zu pages sampled in %.0f ms)\n", __func__, mode, probes.size(), ms);
+                "(%zu pages sampled%s in %.0f ms)\n", __func__, mode, probes.size(), how, ms);
     }
 }
 
