@@ -1417,27 +1417,38 @@ void MulMat::relu(int n, const float * x, float * y) {
 
 #if defined(__AVX2__) && defined(__FMA__)
 
+// Position-independent activations: every element goes through the widest vector path; a tail shorter than the
+// vector width is zero-padded and computed by that same path, not by narrower vectors or scalar libm. Before, a
+// value depended on where its row fell in the caller's row range (the fused up/gate tiles follow the thread and
+// node partition), so --numa shard, whose node-first split moves those boundaries, could differ from distribute
+// in the last bit (and flip a near-tie token: Qwen3.5-122B UD-IQ3_XXS).
+#if defined __AVX512F__ && defined __AVX512DQ__
+#define IQK_ACT_VEC(EXPR) \
+    for (; i + 15 < n; i += 16) { __m512 v = _mm512_loadu_ps(x + i); _mm512_storeu_ps(y + i, EXPR); } \
+    if (i < n) { \
+        float t_[16] = {}; std::memcpy(t_, x + i, (n - i)*sizeof(float)); \
+        { __m512 v = _mm512_loadu_ps(t_); _mm512_storeu_ps(t_, EXPR); } \
+        std::memcpy(y + i, t_, (n - i)*sizeof(float)); \
+    }
+#define IQK_ACT_SET1 _mm512_set1_ps
+#else
+#define IQK_ACT_VEC(EXPR) \
+    for (; i + 7 < n; i += 8) { __m256 v = _mm256_loadu_ps(x + i); _mm256_storeu_ps(y + i, EXPR); } \
+    if (i < n) { \
+        float t_[8] = {}; std::memcpy(t_, x + i, (n - i)*sizeof(float)); \
+        { __m256 v = _mm256_loadu_ps(t_); _mm256_storeu_ps(t_, EXPR); } \
+        std::memcpy(y + i, t_, (n - i)*sizeof(float)); \
+    }
+#define IQK_ACT_SET1 _mm256_set1_ps
+#endif
+
 void MulMat::gelu(int n, const float * x, float * y) {
     constexpr float GELU_COEF_A = 0.044715f;
     constexpr float SQRT_2_OVER_PI  = 0.79788456080286535587989211986876f;
-    //GGML_ASSERT(n%8 == 0);
     int i = 0;
-#if defined __AVX512F__ && defined __AVX512DQ__
-    {
-        __m512 c1 = _mm512_set1_ps(GELU_COEF_A);
-        __m512 c2 = _mm512_set1_ps(2.f*SQRT_2_OVER_PI);
-        for (; i + 15 < n; i += 16) _mm512_storeu_ps(y + i, v_gelu(_mm512_loadu_ps(x + i), c1, c2));
-    }
-#endif
-#if defined __AVX2__ && defined __FMA__
-    if (i + 7 < n) {
-        __m256 c1 = _mm256_set1_ps(GELU_COEF_A);
-        __m256 c2 = _mm256_set1_ps(2.f*SQRT_2_OVER_PI);
-        for (; i + 7 < n; i += 8) _mm256_storeu_ps(y + i, v_gelu(_mm256_loadu_ps(x + i), c1, c2));
-
-    }
-#endif
-    for (; i < n; ++i) y[i] = 0.5f*x[i]*(1.0f + tanhf(SQRT_2_OVER_PI*x[i]*(1.0f + GELU_COEF_A*x[i]*x[i])));
+    const auto c1 = IQK_ACT_SET1(GELU_COEF_A);
+    const auto c2 = IQK_ACT_SET1(2.f*SQRT_2_OVER_PI);
+    IQK_ACT_VEC(v_gelu(v, c1, c2))
 }
 
 //void MulMat::swiglu_oai(int n, const float * x, float * y) {
@@ -1473,24 +1484,11 @@ void MulMat::gelu(int n, const float * x, float * y) {
 
 void MulMat::silu(int n, const float * x, float * y) {
     int i = 0;
-#if defined __AVX512F__ && defined __AVX512DQ__
-    for (; i + 15 < n; i += 16) _mm512_storeu_ps(y + i, v_silu(_mm512_loadu_ps(x + i)));
-#endif
-#if defined __AVX2__ && defined __FMA__
-    for (; i + 7 < n; i += 8) _mm256_storeu_ps(y + i, v_silu(_mm256_loadu_ps(x + i)));
-#endif
-    for (; i < n; ++i) y[i] = x[i]/(1.0f + expf(-x[i]));
+    IQK_ACT_VEC(v_silu(v))
 }
 void MulMat::situ(int n, const float * x, float * y, float beta) {
     int i = 0;
-    const float inv_beta = 1.0f/beta;
-#if defined __AVX512F__ && defined __AVX512DQ__
-    for (; i + 15 < n; i += 16) _mm512_storeu_ps(y + i, v_situ(_mm512_loadu_ps(x + i), beta));
-#endif
-#if defined __AVX2__ && defined __FMA__
-    for (; i + 7 < n; i += 8) _mm256_storeu_ps(y + i, v_situ(_mm256_loadu_ps(x + i), beta));
-#endif
-    for (; i < n; ++i) y[i] = beta*tanhf(x[i]*inv_beta)/(1.0f + expf(-x[i]));
+    IQK_ACT_VEC(v_situ(v, beta))
 }
 void MulMat::situ_up(int n, const float * x, float * y, float beta) {
     if (beta <= 0.0f) {
@@ -1498,15 +1496,10 @@ void MulMat::situ_up(int n, const float * x, float * y, float beta) {
         return;
     }
     int i = 0;
-    const float inv_beta = 1.0f/beta;
-#if defined __AVX512F__ && defined __AVX512DQ__
-    for (; i + 15 < n; i += 16) _mm512_storeu_ps(y + i, v_situ_up(_mm512_loadu_ps(x + i), beta));
-#endif
-#if defined __AVX2__ && defined __FMA__
-    for (; i + 7 < n; i += 8) _mm256_storeu_ps(y + i, v_situ_up(_mm256_loadu_ps(x + i), beta));
-#endif
-    for (; i < n; ++i) y[i] = beta*tanhf(x[i]*inv_beta);
+    IQK_ACT_VEC(v_situ_up(v, beta))
 }
+#undef IQK_ACT_VEC
+#undef IQK_ACT_SET1
 
 void MulMat::relu(int n, const float * x, float * y) {
     for (int j = 0; j < n; ++j) y[j] = x[j] > 0 ? x[j] : 0;
