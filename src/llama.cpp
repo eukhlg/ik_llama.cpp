@@ -11484,10 +11484,26 @@ static bool llama_mirror_kv_cache(struct llama_kv_cache & cache, const llama_hpa
         return true;
     }
 
-    const size_t extra = total * (size_t) (n_nodes - 1);
+    // Recurrent state (s_l): the fused delta-net op and every other reader use the primary copy (tensor->data),
+    // placed by head range below, so per-node copies would only take memory and replicated writes. It is left
+    // out of the mirror: not mirrored, and its whole pages in the node copies stay PROT_NONE (LLAMA_NUMA_STATE_MIRROR=1
+    // mirrors it as before, for A/B).
+    static const bool state_mirror = [] { const char * e = getenv("LLAMA_NUMA_STATE_MIRROR"); return e && atoi(e) != 0; }();
+    std::set<const ggml_tensor *> state;
+    size_t state_bytes = 0;
+    if (!state_mirror) {
+        for (const ggml_tensor * t : cache.s_l) {
+            if (t && t->data && !t->view_src && t->buffer && ggml_backend_buffer_is_host(t->buffer) && state.insert(t).second) {
+                state_bytes += ggml_nbytes(t);
+            }
+        }
+    }
+
+    const size_t extra = (total - std::min(total, state_bytes)) * (size_t) (n_nodes - 1);
     const size_t avail = llama_get_available_ram_bytes();
-    LLAMA_LOG_INFO("%s: NUMA mirror: KV cache %.2f GiB; +%.2f GiB for %d-node mirror (%.2f GiB available)\n",
-            __func__, total/1073741824.0, extra/1073741824.0, n_nodes, avail/1073741824.0);
+    LLAMA_LOG_INFO("%s: NUMA mirror: KV cache %.2f GiB; +%.2f GiB for %d-node mirror (%.2f GiB available)%s\n",
+            __func__, total/1073741824.0, extra/1073741824.0, n_nodes, avail/1073741824.0,
+            state_bytes ? (", recurrent state " + std::to_string((int) (state_bytes >> 20)) + " MiB not mirrored").c_str() : "");
     if (avail > 0 && extra + (2ull << 30) > avail) {
         if (llama_numa_mirror_fallback()) {
             LLAMA_LOG_WARN("%s: NUMA mirror: insufficient RAM to mirror the KV cache; continuing WITHOUT KV mirror "
@@ -11515,14 +11531,55 @@ static bool llama_mirror_kv_cache(struct llama_kv_cache & cache, const llama_hpa
         if (std::find(cache.numa_preplaced_bufs.begin(), cache.numa_preplaced_bufs.end(), buf) == cache.numa_preplaced_bufs.end()) {
             llama_numa_bind_parallel(base, mb.size, 0);  // best-effort migrate it onto node 0
         }   // else: already bound to node 0 before its first touch, with the delta-net state's head ranges per node
+        // whole pages inside the recurrent-state tensors of this buffer: never writable or populated in the node copies
+        std::vector<std::pair<size_t, size_t>> holes;
+        {
+            const size_t pg = (size_t) ggml_numa_page_size();
+            for (const ggml_tensor * t : state) {
+                if (t->buffer != buf) continue;
+                const size_t a = (size_t) ((const char *) t->data - (const char *) base), b = a + ggml_nbytes(t);
+                const size_t ha = (a + pg - 1) / pg * pg, hb = b / pg * pg;
+                if (ha < hb) holes.push_back({ ha, hb });
+            }
+            std::sort(holes.begin(), holes.end());
+        }
         bool ok = true;
         for (int n = 1; n < n_nodes; ++n) {
-            void * p = ggml_numa_alloc_class(mb.size, n, GGML_THP_KV); // mmap(ANON) is zero-filled, matching the cleared buffer
+            // mmap(ANON) is zero-filled, matching the cleared buffer. With state holes the copy is reserved PROT_NONE
+            // and only the pages around the holes are made writable, so the holes are never charged or populated
+            // (a huge page cannot span the writable and PROT_NONE parts).
+            void * p = nullptr;
+#if defined(__gnu_linux__)
+            if (!holes.empty()) {
+                p = ggml_numa_reserve_class(mb.size, n, GGML_THP_KV);
+                size_t at = 0;
+                for (size_t i = 0; p && i <= holes.size(); ++i) {
+                    const size_t end = i < holes.size() ? holes[i].first : mb.size;
+                    if (at < end && mprotect((char *) p + at, end - at, PROT_READ | PROT_WRITE) != 0) {
+                        LLAMA_LOG_WARN("%s: NUMA mirror: making the node %d KV copy writable failed: %s\n",
+                                __func__, n, strerror(errno));
+                        ggml_numa_free(p, mb.size);
+                        p = nullptr;
+                    }
+                    if (i < holes.size()) at = holes[i].second;
+                }
+            } else
+#endif
+            p = ggml_numa_alloc_class(mb.size, n, GGML_THP_KV);
             if (!p) { ok = false; break; }
             // fault the pages now (and place them node-locally) so this allocation actually counts
             // against MemAvailable; otherwise the weight-mirror RAM check can't see this reservation
             // and combined over-subscription would surface as a mid-decode SIGBUS instead of here.
-            llama_numa_parallel_range(n, mb.size, [p](size_t b, size_t e) { memset((char *) p + b, 0, e - b); });
+            // State holes are skipped.
+            llama_numa_parallel_range(n, mb.size, [p, &holes](size_t b, size_t e) {
+                for (const auto & h : holes) {
+                    if (h.second <= b) continue;
+                    if (h.first >= e) break;
+                    if (h.first > b) memset((char *) p + b, 0, h.first - b);
+                    b = std::max(b, h.second);
+                }
+                if (b < e) memset((char *) p + b, 0, e - b);
+            });
             mb.node_base[n] = p;
         }
         if (!ok) {
@@ -11557,7 +11614,7 @@ static bool llama_mirror_kv_cache(struct llama_kv_cache & cache, const llama_hpa
             for (auto & cand : cache.numa_mirror_bufs) {
                 if (cand.buf == t->buffer) { mb = &cand; break; }
             }
-            if (!mb) {
+            if (!mb || state.count(t)) {
                 continue;
             }
             const size_t off = (const char *) t->data - (const char *) mb->node_base[0];
