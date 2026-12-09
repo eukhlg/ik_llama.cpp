@@ -424,6 +424,40 @@ static const size_t GiB = 1024*MiB;
 // Transparent-huge-page class (GGML_THP, see ggml.h) of the CPU buffers this thread allocates in a scope.
 // The class is set at allocation because loading, repacking and buffer clears populate memory before any
 // later usage flag could take effect.
+// --numa shard (roadmap 4.16): the host weight buffers get an interleave policy over both nodes before loading, so
+// the loader's first touch spreads the original over both nodes instead of filling node 0 (which then had too
+// little room left for its copy before placement: Qwen3.5-122B was refused by the per-node check). Placement and
+// the per-node estimate work from where the pages actually are. --numa mirror keeps its original on node 0 (node
+// 0's copy). LLAMA_NUMA_SHARD_INTERLEAVE=0 restores the old first-touch placement (A/B).
+static bool llama_numa_shard_interleave_enabled() {
+    static const bool enabled = [] {
+        const char * e = getenv("LLAMA_NUMA_SHARD_INTERLEAVE");
+        if (!e) return true;
+        if (strcmp(e, "0") != 0 && strcmp(e, "1") != 0) GGML_ABORT("LLAMA_NUMA_SHARD_INTERLEAVE must be 0 or 1");
+        return e[0] == '1';
+    }();
+    return enabled;
+}
+
+static void llama_numa_shard_interleave_buffer(ggml_backend_buffer_t buf) {
+    if (!buf || !ggml_numa_shard_active() || !(ggml_numa_get_mirror() & GGML_NUMA_MIRROR_WEIGHTS) ||
+        !ggml_backend_buffer_is_host(buf) || ggml_backend_buffer_is_multi_buffer(buf) ||
+        !llama_numa_shard_interleave_enabled()) {
+        return;
+    }
+    void * base = ggml_backend_buffer_get_base(buf);
+    const size_t size = ggml_backend_buffer_get_size(buf);
+    if (!base || size < (32u << 20)) return;   // small buffers: not worth a policy range
+    if (ggml_numa_interleave(base, size)) {
+        // policy installed, not residency verified: pages malloc reuses already populated stay where they are
+        LLAMA_LOG_INFO("%s: NUMA shard: interleave policy set on a %.2f GiB weight buffer before loading "
+                "(LLAMA_NUMA_SHARD_INTERLEAVE=0 to disable)\n", __func__, size/1073741824.0);
+    } else {
+        LLAMA_LOG_WARN("%s: NUMA shard: could not set an interleave policy on a %.2f GiB weight buffer (%s); "
+                "it is filled by first touch\n", __func__, size/1073741824.0, strerror(errno));
+    }
+}
+
 struct llama_thp_class_scope {
     enum ggml_thp_class prev;
     explicit llama_thp_class_scope(enum ggml_thp_class cls) : prev(ggml_thp_set_alloc_class(cls)) {}
@@ -5802,6 +5836,7 @@ static bool llm_load_tensors(
                     throw std::runtime_error("unable to allocate backend buffer");
                 }
                 model.bufs.push_back(buf);
+                llama_numa_shard_interleave_buffer(buf);   // before any tensor data is loaded into it
                 if (use_mlock && ggml_backend_buffer_is_host(buf) && !ggml_backend_buffer_is_multi_buffer(buf)) {
                     model.mlock_bufs.emplace_back(new llama_mlock);
                     auto & mlock_buf = model.mlock_bufs.back();
@@ -10481,7 +10516,9 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
     // its real order: buffer by buffer, window by window, each window first adds both nodes' copy pages, then
     // releases the original's sharded pages it has finished; after each buffer, its remaining original moves
     // (to node 0, the second halves of the single-copy tables to node 1; the target gains before the source
-    // frees). Where the original's pages are now is sampled, one page per 2 MiB chunk, and a chunk's released
+    // frees). Where the original's pages are now is sampled per 2 MiB chunk: 16 pages spread over the chunk with
+    // alternating page parity (4.16 interleaves the original page by page or huge page by huge page, so one chunk
+    // can hold both nodes' pages), giving each chunk's fraction on node 0, node 1 and unknown; a chunk's released
     // pages count when the window that ends past the chunk is done. The peak growth per node plus a 2 GiB margin
     // must fit the node's free memory plus its file pages (less shmem). That is an optimistic reclaim estimate,
     // not MemAvailable (dirty or locked file pages may not be reclaimable), and the result is an estimate, not
@@ -10499,12 +10536,49 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
         };
         bool sampled_any = false;
         double unknown = 0.0;   // bytes in chunks whose node could not be read
+        const int k_samples = 16;
         for (const auto & p : plans) {
             const size_t n_chunks = (p.size + chunk - 1) / chunk;
-            std::vector<int8_t> node_of(n_chunks, -1);
-            for (size_t c = 0; c < n_chunks; ++c) {
-                const int nd = ggml_numa_page_node(p.base + c * chunk);
-                if (nd == 0 || nd == 1) { node_of[c] = (int8_t) nd; sampled_any = true; }
+            // frac[c][0 / 1 / 2] = share of chunk c on node 0 / node 1 / unknown
+            std::vector<std::array<double, 3>> frac(n_chunks, std::array<double, 3>{ 0.0, 0.0, 1.0 });
+            {
+                std::vector<void *> addrs;
+                std::vector<int> status;
+                addrs.reserve(n_chunks * k_samples);
+                const size_t pages_per_chunk = chunk / page;
+                const size_t step = pages_per_chunk / k_samples;   // even (32 pages with 4 KiB pages)
+                for (size_t c = 0; c < n_chunks; ++c) {
+                    const size_t c0 = c * chunk, c1 = std::min(c0 + chunk, p.size);
+                    for (int k = 0; k < k_samples; ++k) {
+                        // k*step + (k & 1): consecutive samples alternate page parity, so a page-by-page interleave
+                        // cannot put every sample on the same node
+                        const size_t off = c0 + ((size_t) k * step + (size_t) (k & 1)) * page;
+                        addrs.push_back(off < c1 ? (void *) (p.base + (off & ~(page - 1))) : nullptr);
+                    }
+                }
+                status.assign(addrs.size(), -EINVAL);
+                const size_t batch = 4096;
+                for (size_t i0 = 0; i0 < addrs.size(); i0 += batch) {
+                    // pack the valid addresses of this batch (samples past a short last chunk are skipped)
+                    std::vector<void *> a; std::vector<size_t> idx;
+                    for (size_t i = i0; i < std::min(i0 + batch, addrs.size()); ++i) if (addrs[i]) { a.push_back(addrs[i]); idx.push_back(i); }
+                    if (a.empty()) continue;
+                    std::vector<int> st(a.size(), -EINVAL);
+                    if (ggml_numa_query_pages(a.data(), a.size(), st.data()) < 0) continue;   // stays unknown
+                    for (size_t j = 0; j < a.size(); ++j) status[idx[j]] = st[j];
+                }
+                for (size_t c = 0; c < n_chunks; ++c) {
+                    int n0 = 0, n1 = 0, nv = 0;
+                    for (int k = 0; k < k_samples; ++k) {
+                        const size_t i = c * k_samples + k;
+                        if (!addrs[i]) continue;
+                        ++nv;
+                        if (status[i] == 0) ++n0; else if (status[i] == 1) ++n1;
+                    }
+                    if (nv == 0) continue;
+                    frac[c] = { (double) n0 / nv, (double) n1 / nv, (double) (nv - n0 - n1) / nv };
+                    if (n0 + n1 > 0) sampled_any = true;
+                }
             }
             // released bytes per chunk: whole pages inside the sharded extents
             std::vector<llama_byte_range> rel;
@@ -10517,10 +10591,10 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
                 const size_t hi = lo + std::min(window_cap, p.size - lo);
                 for (int n = 0; n < 2; ++n) bump(n, (double) overlap(p.keep[n], pg_dn(lo), std::min(pg_up(hi), p.alloc)));
                 for (; next_chunk < n_chunks && std::min((next_chunk + 1) * chunk, p.size) <= hi; ++next_chunk) {
-                    const int nd = node_of[next_chunk];
-                    if (nd < 0) continue;
+                    // released pages free memory on the node they are on; the unknown share frees nothing
                     const size_t c0 = next_chunk * chunk, c1 = std::min(c0 + chunk, p.size);
-                    bump(nd, -(double) overlap(rel, c0, c1));
+                    const double r = (double) overlap(rel, c0, c1);
+                    for (int n = 0; n < 2; ++n) if (frac[next_chunk][n] > 0) bump(n, -r * frac[next_chunk][n]);
                 }
                 lo = hi;
             }
@@ -10536,25 +10610,24 @@ static bool llama_numa_shard_model_weights(const llama_model & model) {
             double move[2][2] = { { 0, 0 }, { 0, 0 } };   // [from][to]
             double unk_to[2] = { 0, 0 };
             for (size_t c = 0; c < n_chunks; ++c) {
-                const int nd = node_of[c];
                 const size_t c0 = c * chunk, c1 = std::min(c0 + chunk, p.size);
                 const double kept = (double) (c1 - c0) - (double) overlap(rel, c0, c1);
                 const double to_1 = (double) overlap(to1, c0, c1);
-                if (nd < 0) {
-                    unknown += (double) (c1 - c0);
-                    unk_to[0] += kept - to_1;
-                    unk_to[1] += to_1;
-                    continue;
+                const double fu = frac[c][2];
+                unknown   += (double) (c1 - c0) * fu;
+                unk_to[0] += (kept - to_1) * fu;
+                unk_to[1] += to_1 * fu;
+                for (int n = 0; n < 2; ++n) {
+                    move[n][0] += (kept - to_1) * frac[c][n];
+                    move[n][1] += to_1 * frac[c][n];
                 }
-                move[nd][0] += kept - to_1;
-                move[nd][1] += to_1;
             }
             bump(0, move[1][0] + unk_to[0]); bump(1, -move[1][0]);   // node 0 phase: node 1's part comes over
             bump(1, move[0][1] + unk_to[1]); bump(0, -move[0][1]);   // node 1 phase: second halves of single-copy tables
         }
         if (!sampled_any) {
-            LLAMA_LOG_WARN("%s: NUMA shard: page placement not readable (get_mempolicy), per-node check inconclusive "
-                    "and skipped\n", __func__);
+            LLAMA_LOG_WARN("%s: NUMA shard: page placement not readable, per-node check inconclusive and skipped\n",
+                    __func__);
         } else if (unknown > 0) {
             LLAMA_LOG_INFO("%s: NUMA shard: placement of %.2f GiB of the original not readable; counted at worst case\n",
                     __func__, unknown/1073741824.0);

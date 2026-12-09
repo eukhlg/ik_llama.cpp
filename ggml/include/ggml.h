@@ -1086,6 +1086,9 @@ extern "C" {
     // best-effort migrate an already-populated range onto a node (mbind + MPOL_MF_MOVE);
     // returns false (errno set) when mbind fails or is unavailable
     GGML_API bool     ggml_numa_bind(void * ptr, size_t size, int node);
+    // set an interleave policy over all NUMA nodes on a range before its first touch (pages are then spread
+    // over the nodes as they are faulted in; already populated pages are not moved); false (errno set) on failure
+    GGML_API bool     ggml_numa_interleave(void * ptr, size_t size);
     GGML_API size_t   ggml_numa_page_size(void);                   // base page size (4096 if unknown)
     GGML_API int      ggml_numa_page_node(const void * addr);      // node of the page at addr, -1 (errno set) if unknown
     // node of each page: status[i] = node, or -errno (-ENOENT: not present, -EFAULT: not mapped or not accessible).

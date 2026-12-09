@@ -153,6 +153,7 @@ cache and, on node 0, the compute buffers.*
 | `GGML_RESTORE_COPY_THREADS=<k>` | at most k copy threads per node for the state restore (0 = all) |
 | `LLAMA_NUMA_MIRROR_FALLBACK=1` | run without mirroring if the mirror does not fit in RAM |
 | `LLAMA_NUMA_SHARD_WINDOW_MIB=<n>` | `--numa shard`: size of the windows the node copies are filled in at startup (default 512, even, ≥ 16); the loading peak grows by about one window |
+| `LLAMA_NUMA_SHARD_INTERLEAVE=0` | `--numa shard`: fill the weight buffers by first touch while loading, as before (default 1: interleaved over both nodes, so node 0 is not nearly full before placement) |
 | `LLAMA_COMPUTE_BUF_NUMA=interleave\|node0\|node1` | NUMA placement of compute buffers (default: first touch; measured no effect) |
 | `GGML_NUMA_OWNER_SPLIT=1\|2\|3` | with `--numa mirror`: node-owned rows for dense small batches (1), MoE experts (2) or both (3); always on with `--numa shard` |
 | `GGML_THP=all\|none\|<classes>` | transparent huge pages per allocation class: unset: every class asks except `compute` under `--numa mirror`/`shard` (compute buffers have no owner node; huge pages there slowed prefill by 6–10%), `all` asks for every class, `none` refuses them (`MADV_NOHUGEPAGE`), or a comma list of the classes that ask (`weights`, `compute`, `kv`, `state`, `other`); sparse shard regions always refuse |

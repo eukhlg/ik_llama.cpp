@@ -6685,6 +6685,9 @@ int ggml_numa_node_for_thread(int ith, int nth) {
 #ifndef MPOL_MF_MOVE
 #define MPOL_MF_MOVE (1 << 1)
 #endif
+#ifndef MPOL_INTERLEAVE
+#define MPOL_INTERLEAVE 3
+#endif
 
 static long ggml_sys_mbind(void * addr, unsigned long len, int mode,
                            const unsigned long * nodemask, unsigned long maxnode, unsigned flags) {
@@ -6887,6 +6890,32 @@ bool ggml_numa_bind(void * ptr, size_t size, int node) {
     return ggml_sys_mbind((void *) aligned_start, len, MPOL_BIND, nodemask, GGML_NUMA_MAX_NODES + 1, MPOL_MF_MOVE) == 0;
 #else
     UNUSED(ptr); UNUSED(size); UNUSED(node);
+    errno = ENOSYS;
+    return false;
+#endif
+}
+
+bool ggml_numa_interleave(void * ptr, size_t size) {
+#if defined(__gnu_linux__)
+    const int n_nodes = (int) g_state.numa.n_nodes;
+    if (!ptr || size == 0 || n_nodes < 2) {
+        errno = EINVAL;
+        return false;
+    }
+    const uintptr_t pg = (uintptr_t) ggml_numa_page_size();
+    const uintptr_t start = (uintptr_t) ptr;
+    const uintptr_t aligned_start = start & ~(pg - 1);
+    const size_t len = size + (size_t) (start - aligned_start);
+    const size_t bits = 8 * sizeof(unsigned long);
+    unsigned long nodemask[(GGML_NUMA_MAX_NODES + 8 * sizeof(unsigned long) - 1) / (8 * sizeof(unsigned long))];
+    memset(nodemask, 0, sizeof(nodemask));
+    for (int n = 0; n < n_nodes && n < GGML_NUMA_MAX_NODES; ++n) {
+        nodemask[n / bits] |= 1UL << (n % bits);
+    }
+    // no MPOL_MF_MOVE: a policy for pages not yet faulted in
+    return ggml_sys_mbind((void *) aligned_start, len, MPOL_INTERLEAVE, nodemask, GGML_NUMA_MAX_NODES + 1, 0) == 0;
+#else
+    UNUSED(ptr); UNUSED(size);
     errno = ENOSYS;
     return false;
 #endif
