@@ -5,18 +5,20 @@ performance-focused fork of [llama.cpp](https://github.com/ggerganov/llama.cpp) 
 original README below) — that adds two NUMA modes for fast CPU inference on multi-socket /
 multi-NUMA-node servers:
 
-`--numa mirror` generates 1.62–1.64× as fast as a single node (`--numa isolate`) and 1.79–1.84×
-as fast as both nodes without copies (`--numa distribute`) (see [Mirror](#mirror)).
+`--numa mirror` generates 1.5–1.8× as fast as a single node (`--numa isolate`) and 1.8–2.2× as
+fast as both nodes without copies (`--numa distribute`), with one model copy per node.
 
-`--numa shard` generates within 1% of mirror and processes long prompts 2% faster, with 42% less
-process memory (see [Shard](#shard)).
+`--numa shard` generates at mirror speed (−2.5% to +1.7%) and processes prompts as fast or
+faster, with one model copy in total: 1.03–1.06× the memory of `distribute` on large MoE models,
+where mirror needs 1.85–1.97×. It also runs models too large to mirror, 1.5–1.9× as fast as
+`distribute` (see [Benchmarks](#benchmarks), 11 models).
 
 ### NUMA mirroring
 
 The NUMA mirroring code is borrowed from the upstream
 [mikechambers84/ik_llama.cpp](https://github.com/mikechambers84/ik_llama.cpp/tree/numa-mirror)
 `numa-mirror` branch by Mike Chambers. This fork merges it into current ik_llama.cpp `main`,
-keeps it up to date (last sync: e7742f52, 2026-12-02), and adds the changes below.
+keeps it up to date (last sync: acb18b1d, 2026-12-07), and adds the changes below.
 
 - **Coverage of newer ik_llama.cpp code paths:** the expert-chunking MoE kernels and fused
   up/gate ops read the node-local weight copies; the `-mtprot` requantized MTP output head
@@ -35,6 +37,11 @@ keeps it up to date (last sync: e7742f52, 2026-12-02), and adds the changes belo
   each node's own CPUs (mirror copy 3.8 s instead of 20.7 s), and a mirror that does not fit
   in free RAM now fails at startup instead of silently running unmirrored
   (`LLAMA_NUMA_MIRROR_FALLBACK=1` restores the fallback).
+- **Residency report (mirror and shard):** every start logs where the weight copies (per class:
+  experts, dense, output, tables, small), the one-copy tables, the KV copies and the delta-net
+  state actually are; the KV copies are checked again once the first 512 cells are written.
+  Uses `move_pages`; where it is refused (Docker's default seccomp profile, even with
+  `SYS_NICE`), a best-effort `mincore` + `get_mempolicy` sample.
 
 **General (also without mirror or shard)**
 
@@ -45,16 +52,21 @@ Several general changes have since been merged upstream; they are marked with th
 - **Split-K attention for multi-token decode** (merged upstream: [#3005](https://github.com/ikawrakow/ik_llama.cpp/pull/3005)): Splits the KV cache across all threads when verifying 2–7 tokens (previously only for 1) and sizes chunks to fit in L2 cache—making flash attention 7–22% faster at 0.5k–14k context.
 - **Cheaper rollback after rejected MTP drafts** (merged upstream: [#3006](https://github.com/ikawrakow/ik_llama.cpp/pull/3006)): Uses all pinned compute threads in parallel to restore the ~66 MB recurrent state instead of a single thread (cutting restore time from 5.1 to 2.2 ms).
 - **Sampling fast path:** Skips building a huge 248k-entry candidate array when only the top token or top-k logits matter, falling back safely whenever grammar, biases, or ties require the full path (638 → 59 µs greedy; 493 → 124 µs at temp 0.7). Incorporates upstream shortcuts ([#3001](https://github.com/ikawrakow/ik_llama.cpp/pull/3001), [#3022](https://github.com/ikawrakow/ik_llama.cpp/pull/3022)), with the remaining cases open in [#3007](https://github.com/ikawrakow/ik_llama.cpp/pull/3007).
+- **Position-independent activations in fused up/gate** (open upstream: [#3127](https://github.com/ikawrakow/ik_llama.cpp/pull/3127)): SiLU, GELU and SITU computed the last partial vector of each call with narrower vectors or scalar `expf`, which round differently, so a value depended on the thread partition of the row range. Every element now goes through the widest vector path, with the tail zero-padded (no measurable speed change).
 - **Transparent huge pages** are requested for large CPU buffers (weights, KV cache), which would otherwise get 4 KB pages with the common THP `madvise` setting; `GGML_THP` sets this per allocation class.
 - **Fix: SSM_CONV layout dispatch** now checks `src[3]` instead of `src[4]` (merged upstream: [#3003](https://github.com/ikawrakow/ik_llama.cpp/pull/3003)).
 
-Together, the rollback and sampling changes boost generation speed by +5.7% (greedy) and +4.2% (temperature 0.7)—or +2.3% / +2.6% with repetition penalties on—with byte-identical output (see [MTP rollback and sampling](#mtp-rollback-and-sampling)).
+Together, the rollback and sampling changes made generation +5.7% faster (greedy) and +4.2% (temperature 0.7)—or +2.3% / +2.6% with repetition penalties on—with byte-identical output.
 
 ### NUMA sharding
 
-- **Fixed row ownership:** Each tensor has one fixed split boundary (`B = rows / 2` rounded down to 16; per half for merged gate/up experts) regardless of thread count. Dense matmuls split rows by node first and then across threads, while MoE experts pull row chunks from a per-node queue. Shard mode always uses this dispatch for every batch size; `--numa mirror` can opt in via `GGML_NUMA_OWNER_SPLIT`.
+- **Fixed row ownership:** Each tensor has one fixed split boundary (`B = rows / 2` rounded down to 16; per half for merged gate/up experts) regardless of thread count. Dense matmuls split rows by node first and then across threads, while MoE experts pull row chunks from a per-node queue. Shard mode always uses this dispatch for every batch size and batched shapes; `--numa mirror` can opt in via `GGML_NUMA_OWNER_SPLIT`.
+- **Dense gate/up sharded:** the fused dense up/gate op computes node-owned rows too, so dense gate/up and shared-expert projections are sharded like other weights (Qwen3.5 2B: 1.34 of 1.86 GiB sharded; gemma4 26B: 15.11 of 15.89 GiB).
+- **One copy of token lookup tables:** `token_embd` and per-layer token embeddings are kept once, first half on node 0 and second half on node 1 (in whole 2 MiB pages); each token reads only a few rows. A table tied to the output head stays mirrored.
 - **Fail-fast holes:** Pages a node doesn't own are never backed and can't be read, so a read outside a node's rows stops the server instead of returning zeros. Kernels and a graph check name the op and tensor when a sharded weight would be read outside its owned rows.
-- **Bounded setup peak:** Node copies are populated in 512 MiB windows and the source pages are freed right after each window, keeping peak loading RAM near the final footprint (23.0 GiB) instead of the original model plus all copies (41.8 GiB).
+- **Bounded setup peak:** Node copies are populated in 512 MiB windows and the source pages are freed right after each window, keeping peak loading RAM near the final footprint (Qwen3.6-35B-A3B: 22.7 GiB) instead of the original model plus all copies (41.8 GiB).
+- **Interleaved loading and a per-node check:** large weight buffers are interleaved over both nodes before the model is read, so node 0 is not nearly full when its copy is placed (Qwen3.5-122B now loads on the 64 GB test VM). Before placement, the peak on each node is estimated; if it does not fit, the server stops with "insufficient free RAM on node N" instead of being killed by the OOM killer.
+- **Reserved, not committed:** node copies are reserved without access and only the owned pages are made writable, window by window, so the commit charge follows the populated pages (`Committed_AS` 101 → 58 GB in the test); strict overcommit (`vm.overcommit_memory=2`) works.
 
 ## What it does
 
@@ -92,9 +104,10 @@ half.
 - **Large model weights are split in half by row:** node 0 owns the top half of each eligible
   weight matrix and node 1 owns the bottom half (covering ~96% of model weights on
   Qwen3.6-35B-A3B). Only a node's assigned rows are backed by physical RAM.
-- **Small weights and the KV cache stay mirrored:** embeddings and the output head, norms,
-  routers, the shared expert's up/gate, dense gate/up (the fused dense op has no node-owned
-  path yet), weights with views such as merged QKV, the `-mtprot` output head and the KV cache
+- **Token lookup tables are kept once:** `token_embd` and per-layer token embeddings, first
+  half on node 0 and second half on node 1; each token reads only a few rows.
+- **Small weights and the KV cache stay mirrored:** the output head, norms, routers, small
+  tensors, weights with views such as merged QKV, the `-mtprot` output head and the KV cache
   are still duplicated on both nodes, so every node reads them locally.
 - **Inference threads compute only their node's rows:** each socket runs matrix
   multiplications strictly on its own weight rows with its own local threads, avoiding
@@ -104,8 +117,8 @@ half.
 
 ![Memory per NUMA node with --numa shard](docs/images/numa-shard-memory.svg)
 
-*Qwen3.6-35B-A3B Q4_K_M on two nodes, steady state: process pages per node, including the KV
-cache and, on node 0, the compute buffers.*
+*Qwen3.6-35B-A3B Q4_K_M on two nodes, `-c 16384`, steady state after the benchmark requests:
+process pages per node, including the KV cache and, on node 0, the compute buffers.*
 
 ---
 
@@ -144,7 +157,8 @@ cache and, on node 0, the compute buffers.*
 - Not supported: expert prefetch, the MoE cache, the guard audit, and a second context on the
   same model that needs the up/gate expert merge again.
 
-**Switches for A/B tests** (environment variables; unset = the default behaviour):
+<details>
+<summary><b>Switches for A/B tests</b> (environment variables; unset = the default behaviour)</summary>
 
 | Variable | Effect |
 |---|---|
@@ -158,11 +172,13 @@ cache and, on node 0, the compute buffers.*
 | `GGML_NUMA_OWNER_SPLIT=1\|2\|3` | with `--numa mirror`: node-owned rows for dense small batches (1), MoE experts (2) or both (3); always on with `--numa shard` |
 | `GGML_THP=all\|none\|<classes>` | transparent huge pages per allocation class: unset: every class asks except `compute` under `--numa mirror`/`shard` (compute buffers have no owner node; huge pages there slowed prefill by 6–10%), `all` asks for every class, `none` refuses them (`MADV_NOHUGEPAGE`), or a comma list of the classes that ask (`weights`, `compute`, `kv`, `state`, `other`); sparse shard regions always refuse |
 | `LLAMA_NUMA_KV_PREPLACE=0` | mirror/shard: place the KV cache and delta-net state after clearing it, as before (default 1: place before the clear, so pages land on their node; the startup log reports state residency) |
+| `GGML_NUMA_OWNER_STEAL=1` | with `--numa mirror` and `GGML_NUMA_OWNER_SPLIT`: a node whose own expert chunks are done takes the remaining chunks of the other node's queue, reading them from its own full copy (measured +0.2% / +0.7%, not significant) |
 | `LLAMA_NUMA_SINGLE_COPY=0` | `--numa shard`: mirror token lookup tables (`token_embd`, per-layer token embeddings) in full again (default 1: one copy, split across both nodes; each token reads only a few rows; a table tied to the output head stays mirrored) |
 
 The switches `IQK_FA_NO_MT_SPLIT`, `IQK_FA_OLD_CHUNKS`, `LLAMA_SERIAL_STATE_RESTORE` and
-`LLAMA_RESTORE_OWN_THREADS`, used in the benchmarks below, were removed when upstream merged
-those changes (#3005, #3006).
+`LLAMA_RESTORE_OWN_THREADS` were removed when upstream merged those changes (#3005, #3006).
+
+</details>
 
 See [`examples/main/README.md`](examples/main/README.md) for the full list of `--numa` modes.
 
@@ -182,129 +198,85 @@ Opt-in tools used to find and verify the changes above; all are off unless the v
 
 ## Benchmarks
 
-**Setup (all sections):** Dell PowerEdge R650xs, 2× Xeon Gold 6326, VMware ESXi VM with 24 vCPU /
-64 GB in 2 vNUMA nodes (12 vCPU each); Docker container pinned with `--cpuset-cpus 0-23
---cpuset-mems 0,1 --cap-add SYS_NICE`. Model: Qwen3.6-35B-A3B Q4_K_M (20.2 GiB) with MTP
-speculative decoding (`--spec-type mtp:n_max=N,p_min=0.75`), `llama-server -np 1 -rtr`.
+**Setup:** Dell PowerEdge R650xs, 2× Xeon Gold 6326, VMware ESXi VM with 24 vCPU / 64 GB in
+2 vNUMA nodes (12 vCPU each), kernel NUMA balancing off, THP `madvise`; `llama-server -np 1` in a
+Docker container with `--cap-add SYS_NICE`. Models as pulled by Ollama (tags shown), plus
+Qwen3.5-122B-A10B UD-IQ3_XXS.
 
-Each section uses its own method (prompts, temperature, length), so absolute tok/s should only be
-compared within a section.
+**Method:** per model, one start in each mode, then a short prompt (768 tokens generated) and a
+~7k-token prompt (256 tokens generated), temperature 0, `-c 16384 -rtr -ub 1024`; with MTP
+(`-mtprot iq4_xs --spec-type mtp:n_max=3,p_min=0.75`) where the model has an MTP layer.
 
-### Mirror
+- `isolate`: one node (CPUs 0–11, memory node 0), 12 threads. `distribute`: both nodes, one copy,
+  24 threads. `mirror` / `shard`: 24 threads, `-cr 0-23`.
+- Process memory = VmRSS after the requests; pages = process pages per node (`numa_maps`); peak
+  = VmHWM at startup. In brackets: relative to `distribute` of the same model (one copy).
+- One start per mode: a survey, not a paired comparison; differences under ~2% are noise.
+- Builds: 28946fa0; the Qwen3.5-122B rows on e276fab1 (interleaved loading, position-independent
+  activations). gpt-oss:120b (65 GB) does not fit this VM in any mode.
 
-**Responsible:** the NUMA mirror itself, plus this fork's coverage of newer code paths (mirrored
-`-mtprot` head), parallel KV/state replication, faster delta-net and shared small-batch
-activation quantization, node-local MTP checkpoints and the sampling fast path. The split-K
-attention and rollback changes are merged upstream, so the upstream rows include them too.
+| Model | Mode | Process memory, steady (GiB) | Pages node 0 / node 1 (GiB) | Peak during load (GiB) | Generation, short / long prompt (tok/s) | Prompt processing, 7k tokens (tok/s) |
+|---|---|---:|---:|---:|---:|---:|
+| qwen3.5:0.8b | `isolate` | 1.34 (1.00×) | 1.33 / 0.01 | 1.07 (1.00×) | 78.1 / 70.6 | 1291 |
+|  | `distribute` | 1.34 (1.00×) | 0.82 / 0.52 | 1.07 (1.00×) | 63.4 / 56.2 | 1711 |
+|  | `mirror` | 2.29 (1.71×) | 1.16 / 1.13 | 2.02 (1.89×) | 123.1 / 108.6 | 1759 |
+|  | `shard` | **1.81 (1.35×)** | 0.92 / 0.89 | **1.77 (1.65×)** | 125.2 / 110.5 | 1765 |
+| qwen3.5:2b | `isolate` | 2.46 (1.00×) | 2.45 / 0.01 | 2.19 (1.00×) | 35.6 / 33.7 | 766 |
+|  | `distribute` | 2.46 (1.00×) | 1.46 / 1.00 | 2.19 (1.00×) | 33.8 / 31.7 | 1149 |
+|  | `mirror` | 4.54 (1.85×) | 2.28 / 2.25 | 4.26 (1.95×) | 61.3 / 57.4 | 1185 |
+|  | `shard` | **3.19 (1.30×)** | 1.71 / 1.48 | **3.39 (1.55×)** | 62.1 / 58.1 | 1189 |
+| granite3.1-moe | `isolate` | 3.10 (1.00×) | 3.10 / 0.01 | 2.96 (1.00×) | 95.3 / 47.4 | 616 |
+|  | `distribute` | 3.11 (1.00×) | 1.22 / 1.89 | 2.96 (1.00×) | 64.6 / 39.7 | 1111 |
+|  | `mirror` | 6.00 (1.93×) | 3.04 / 2.96 | 5.86 (1.98×) | 140.8 / 78.1 | 1116 |
+|  | `shard` | **4.25 (1.37×)** | 2.17 / 2.08 | **4.57 (1.54×)** | 142.2 / 77.8 | 1126 |
+| gpt-oss:20b | `isolate` | 13.93 (1.00×) | 13.93 / 0.01 | 13.73 (1.00×) | 20.0 / 18.3 | 239 |
+|  | `distribute` | 13.94 (1.00×) | 7.71 / 6.23 | 13.73 (1.00×) | 17.5 / 16.5 | 451 |
+|  | `mirror` | 27.52 (1.97×) | 13.71 / 13.82 | 27.31 (1.99×) | 35.3 / 32.8 | 454 |
+|  | `shard` | **15.95 (1.14×)** | 7.92 / 8.03 | **16.23 (1.18×)** | 35.4 / 32.3 | 455 |
+| gemma4:26b | `isolate` | 19.85 (1.00×) | 19.85 / 0.01 | 19.49 (1.00×) | 19.2 / 17.5 | 261 |
+|  | `distribute` | 19.86 (1.00×) | 8.70 / 11.16 | 19.49 (1.00×) | 16.3 / 15.0 | 475 |
+|  | `mirror` | 39.19 (1.97×) | 19.64 / 19.54 | 38.82 (1.99×) | 32.5 / 29.3 | 484 |
+|  | `shard` | **24.16 (1.22×)** | 12.23 / 11.94 | **24.28 (1.25×)** | 33.0 / 29.5 | 492 |
+| inkling-2-mini | `isolate` | 20.01 (1.00×) | 20.01 / 0.01 | 19.55 (1.00×) | 15.7 / 13.7 | 155 |
+|  | `distribute` | 20.02 (1.00×) | 9.82 / 10.20 | 19.56 (1.00×) | 12.0 / 11.0 | 248 |
+|  | `mirror` | 39.43 (1.97×) | 20.01 / 19.42 | 38.96 (1.99×) | 24.9 / 22.2 | 252 |
+|  | `shard` | **23.71 (1.18×)** | 11.89 / 11.82 | **23.73 (1.21×)** | 24.5 / 21.7 | 276 |
+| qwen3.6:35b-a3b (MTP) | `isolate` | 24.71 (1.00×) | 24.70 / 0.01 | 21.23 (1.00×) | 35.7 / 33.7 | 273 |
+|  | `distribute` | 24.71 (1.00×) | 16.40 / 8.31 | 21.24 (1.00×) | 29.8 / 28.6 | 413 |
+|  | `mirror` | 45.61 (1.85×) | 24.41 / 21.20 | 42.14 (1.98×) | 62.2 / 56.9 | 447 |
+|  | `shard` | **26.20 (1.06×)** | 14.34 / 11.85 | **22.72 (1.07×)** | 61.4 / 56.5 | 486 |
+| qwen3.5:35b-a3b | `isolate` | 20.85 (1.00×) | 20.84 / 0.01 | 20.20 (1.00×) | 29.2 / 27.3 | 319 |
+|  | `distribute` | 20.85 (1.00×) | 12.64 / 8.21 | 20.20 (1.00×) | 24.2 / 22.5 | 509 |
+|  | `mirror` | 40.93 (1.96×) | 20.70 / 20.23 | 40.28 (1.99×) | 46.5 / 44.2 | 522 |
+|  | `shard` | **22.02 (1.06×)** | 11.18 / 10.84 | **21.84 (1.08×)** | 46.5 / 43.1 | 561 |
+| qwen4:35b (MTP) | `isolate` | — | does not fit one node | | | |
+|  | `distribute` | 38.34 (1.00×) | 22.85 / 15.49 | 34.42 (1.00×) | 23.5 / 20.8 | 298 |
+|  | `mirror` | — | 2× weights > 64 GB | | | |
+|  | `shard` | **40.23 (1.05×)** | 21.24 / 18.99 | **36.50 (1.06×)** | 43.4 / 31.7 | 344 |
+| qwen3-next:80b | `isolate` | — | does not fit one node | | | |
+|  | `distribute` | 48.22 (1.00×) | 25.86 / 22.36 | 47.43 (1.00×) | 20.3 / 19.1 | 384 |
+|  | `mirror` | — | 2× weights > 64 GB | | | |
+|  | `shard` | **49.75 (1.03×)** | 25.18 / 24.57 | **49.43 (1.04×)** | 39.4 / 36.1 | 458 |
+| Qwen3.5-122B IQ3_XXS (MTP) | `isolate` | — | does not fit one node | | | |
+|  | `distribute` | 50.29 (1.00×) | 26.26 / 24.02 | 46.10 (1.00×) | 13.4 / 13.8 | 192 |
+|  | `mirror` | — | 2× weights > 64 GB | | | |
+|  | `shard` | **52.28 (1.04×)** | 27.03 / 25.26 | **48.10 (1.04×)** | 20.5 / 21.0 | 214 |
 
-**Method:** generation tok/s, median of 9 samples (3 prompts × 3 runs, 256
-tokens, temperature 0.7, `-c 8192`) per MTP draft length; draft acceptance 84–88% throughout.
-Upstream ik_llama.cpp main (e7742f52) and this fork synced to it (ff55ada7) were measured on
-2026-12-02 with the same flags apart from the NUMA mode (`-cr`, `-rtr -mtprot iq4_xs -ub
-1024`); the original `numa-mirror` branch earlier, on its July base.
+- **Mirror** generates 1.5–1.8× as fast as `isolate` and 1.8–2.2× as fast as `distribute`, for
+  1.7–2.0× the memory.
+- **Shard** generates within −2.5% to +1.7% of mirror and processes prompts as fast or faster
+  (up to +9.5%), for 1.03–1.06× the memory of `distribute` on the large MoE models.
+- **Models too large to mirror** (qwen4, qwen3-next, Qwen3.5-122B) run only in `distribute` or
+  `shard`; shard generates 1.5–1.9× as fast.
+- **Higher shard overhead** on small models (1.30–1.37×: fixed per-node buffers), gpt-oss and
+  inkling (1.14–1.18×: mirrored output head) and gemma4 (1.22×: mirrored KV cache, 3.4 GiB per
+  copy at 16k).
+- `distribute` generates slower than `isolate` on every model (half of its reads are remote),
+  but processes prompts faster.
 
-| Configuration | draft 1 | draft 2 | draft 3 |
-|---|---|---|---|
-| upstream main, `--numa isolate`, 1 node, 12 threads | 35.41 | 37.19 | 38.44 |
-| upstream main, `--numa distribute`, 24 threads | 31.45 | 33.65 | 34.86 |
-| mikechambers84 `numa-mirror` (July base), 24 threads | 46.00 | 46.10 | 48.14 |
-| this fork, `--numa mirror`, 24 threads | **57.96** | **60.28** | **62.25** |
-
-Mirror gives 1.62–1.64× over a single node and 1.79–1.84× over `distribute`, which spreads
-the threads over both nodes without copies and is 9–11% *slower* than one node. Against the
-original `numa-mirror` branch (older base, measured earlier) it is 26–31% faster.
-
-### Shard
-
-**Responsible:** `--numa shard` (storage sharding, node-owned dispatch, windowed setup).
-
-**Method:** `--numa mirror` vs `--numa shard` with `-t 24 -cr 0-23 -rtr -mtprot iq4_xs -ub 1024
---spec-type mtp:n_max=3,p_min=0.75`, short and ~7k-token prompts, temperature 0, six alternating
-paired starts (57bc9da0), host THP `madvise`.
-
-| | `--numa mirror` | `--numa shard` |
-|---|---|---|
-| Process memory, steady (GiB) | 45.62 | **26.47** (−19.15) |
-| Process pages node 0 / node 1 (GiB) | 24.20 / 21.43 | **14.46 / 12.00** |
-| Peak during load (GiB) | 42.14 | **22.99** |
-| Generation, short / long prompt (tok/s) | 61.82 / 56.18 | 61.42 / 56.07 |
-| Prompt processing, 7k tokens (tok/s) | 482 | **492** |
-
-Outputs are identical in every run. Shard generates 0.9% slower than mirror on the short prompt
-and the same on the long one (paired −0.88% / −0.09%), and processes prompts 2% faster (6 of 6
-pairs).
-
-Both modes got faster after two fixes found with `GGML_THP` (before, on 66da614c: mirror
-59.32 / 54.98, shard 58.86 / 54.48 tok/s, prompts 438 / 466). Huge pages on the KV cache put 47%
-of the delta-net state on the wrong node: a 2 MiB page holds both nodes' head ranges and was not
-moved after the cache was cleared. The state is now placed before the clear
-(`LLAMA_NUMA_KV_PREPLACE`), which made generation 4.0–4.4% faster (6 paired runs, shard). Huge
-pages on compute buffers slowed prompt processing by 6–10%; they are now off by default under
-mirror and shard.
-
-### Long context
-
-**Responsible:** split-K attention for multi-token decode (first table) and its balanced chunk
-count (second table).
-
-These changes don't depend on `--numa mirror`: they apply to ik_llama.cpp in general for CPU
-flash attention with GQA and multi-token decode (MTP or other speculative decoding). The numbers
-below were measured in mirror mode.
-
-**Split-K attention vs the previous path.** Method: `--numa mirror -mtprot iq4_xs -cr 0-23`, MTP
-draft 2, `-c 65536`, 256 tokens generated, median of 3. Commit 6401d01a.
-
-| Prompt tokens | Gen tok/s, split-K attention | Gen tok/s, previous path | Prompt tok/s |
-|---|---|---|---|
-| ~500 | 51.40 | 45.90 | 477 |
-| ~3,000 | 49.59 | 45.29 | 479 |
-| ~7,000 | 45.70 | 38.67 | 441 |
-| ~14,000 | 44.79 | 26.70 | 377 |
-
-**Balanced chunk count vs the previous one.** Method: same build (a38d4321), new and old
-chunking (`IQK_FA_OLD_CHUNKS=1`) alternated, 2 rounds × 2 runs, MTP draft 3, temperature 0,
-384 tokens generated, `-c 32768`; flash-attention time per call from `GGML_OP_BYTES`. The
-summation order changes the text slightly, and with it MTP acceptance, so tok/s also reflects
-acceptance (tokens per draft cycle shown); the attention time is the direct measure.
-
-| Prompt tokens | Attention µs/call, new | old | Gen tok/s, new | old | Tokens/cycle, new | old |
-|---|---|---|---|---|---|---|
-| ~500 | **80** | 102 | 55.65 | 57.37 | 2.30 | 2.54 |
-| ~3,000 | **204** | 247 | 54.15 | 53.53 | 2.35 | 2.48 |
-| ~7,000 | **320** | 406 | 51.38 | 50.52 | 2.37 | 2.44 |
-| ~14,000 | **679** | 729 | 47.56 | 45.98 | 2.38 | 2.41 |
-
-### MTP rollback and sampling
-
-**Responsible:** cheaper rollback after rejected MTP drafts and the sampling fast path (first
-table); the sampling fast path with repetition penalties on (second table).
-
-These changes don't depend on `--numa mirror` either: the rollback applies to recurrent models
-(Qwen3.5 / Qwen3.6, Qwen3-Next) with MTP or speculative decoding and the state in CPU memory, the
-sampling fast path to llama-server on any backend. The numbers below were measured in mirror mode.
-
-**Method:** same build (9f695023), new and old code paths (`LLAMA_RESTORE_OWN_THREADS=1
-LLAMA_SAMPLER_FAST=0`) alternated, 3 rounds × 2 runs, MTP draft 3, 1024 tokens generated,
-`-c 16384`, phase timers on in both (about 2% overhead); one essay prompt at temperature 0 and
-at temperature 0.7 / top_p 0.95 / seed 42. Outputs byte-identical between old and new.
-
-| Sampling | Gen tok/s, new | old | Gain | State restore per rollback, new / old | Sampling per token, new / old |
-|---|---|---|---|---|---|
-| temperature 0 | **55.87** | 52.87 | +5.7% | 2.2 / 5.1 ms | 59 / 638 µs |
-| temperature 0.7 | **53.58** | 51.42 | +4.2% | 2.2 / 5.2 ms | 124 / 493 µs |
-
-**With repetition penalties.** Method: repeat 1.1, frequency 0.5, presence 1.5,
-`repeat_last_n` 64; otherwise as above (3 rounds × 2 runs, MTP draft 3, 1024 tokens). Same build
-(e820ffd8) with and without the fast path (`LLAMA_SAMPLER_FAST=0`) alternated; both penalize
-only the recent tokens (in the full path, the approach of upstream #3001). Outputs byte-identical.
-
-| Sampling | Gen tok/s, fast path | full path | Gain | Sampling per token, fast path / full path |
-|---|---|---|---|---|
-| temperature 0 | **50.23** | 49.09 | +2.3% | 71 / 669 µs |
-| temperature 0.7 | **53.84** | 52.47 | +2.6% | 145 / 484 µs |
-
-Every change is also checked by comparing `--numa mirror` with `--numa distribute` output at
-temperature 0 (3 prompts × 2048 tokens, with and without MTP): identical.
+**Exactness:** `distribute`, `mirror` and `shard` give identical outputs on all 11 models at
+temperature 0. `isolate` (12 threads) differs on some, since a different thread count changes how
+rows are partitioned.
 
 ---
 
