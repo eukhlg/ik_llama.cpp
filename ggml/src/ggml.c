@@ -5157,6 +5157,22 @@ inline static void ggml_critical_section_start(void) {
     }
 }
 
+// The shard worker map is also used for affinity and row ownership. Keep the general barrier
+// independent of ggml NUMA state by passing the map and node-bound allocation callbacks here.
+static void ggml_graph_barrier_init(void * ptr, int n_threads, int batch_size) {
+    if (ggml_numa_shard_active()) {
+        const struct ggml_barrier_numa numa = {
+            .num_nodes = (size_t) ggml_numa_node_count(),
+            .node_for_thread = ggml_numa_node_for_thread,
+            .alloc = ggml_numa_alloc,
+            .free = ggml_numa_free,
+        };
+        ggml_barrier_init_numa(ptr, (size_t) n_threads, batch_size, &numa);
+    } else {
+        ggml_barrier_init(ptr, (size_t) n_threads, batch_size);
+    }
+}
+
 static inline void ggml_barrier_impl(struct ggml_compute_state_shared * shared, int ith) {
     if (shared->n_threads == 1 || !shared->hbt) {
         return;
@@ -31925,7 +31941,11 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
 #endif
 
-    char barrier_data[GGML_BARRIER_SIZE];
+#if defined(_MSC_VER)
+    __declspec(align(GGML_BARRIER_ALIGN)) char barrier_data[GGML_BARRIER_SIZE];
+#else
+    _Alignas(GGML_BARRIER_ALIGN) char barrier_data[GGML_BARRIER_SIZE];
+#endif
 
     struct ggml_compute_state_shared state_shared = {
         /*.cgraph                  =*/ cgraph,
@@ -31956,7 +31976,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
             {
                 // update the number of threads from the actual number of threads that we got from OpenMP
                 n_threads = omp_get_num_threads();
-                ggml_barrier_init(barrier_data, n_threads, cgraph->n_batch);
+                ggml_graph_barrier_init(barrier_data, n_threads, cgraph->n_batch);
                 state_shared.hbt = barrier_data;
                 state_shared.n_threads = n_threads;
             }
@@ -31992,7 +32012,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         };
     }
     if (n_threads > 1) {
-        ggml_barrier_init(barrier_data, n_threads, cgraph->n_batch);
+        ggml_graph_barrier_init(barrier_data, n_threads, cgraph->n_batch);
         state_shared.hbt = barrier_data;
     }
 
@@ -32016,7 +32036,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     }
 #endif
 
-    if (n_threads > 1) {
+    // OpenMP may return a one-thread team after a larger team was requested; release any initialized barrier.
+    if (state_shared.hbt) {
         ggml_barrier_destroy(state_shared.hbt);
     }
 
