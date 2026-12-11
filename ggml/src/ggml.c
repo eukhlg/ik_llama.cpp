@@ -20981,13 +20981,17 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
                 }
             }
 
+            struct iqk_exact_cols nt_up, nt_gate;
+            const bool nt = dst->src[6] != NULL;
+            if (nt) ggml_moe_nt_exact_cols(dst, a_found, &nt_up, &nt_gate);
             if (!iqk_moe_fused_up_gate(nr0_base, matrix_row_counts[a_found], ne00, ne11, dst->op_params[0],
                                 type, src0_1_cur, src0_2_cur, nb01,
                                 vec_dot_type, (const char *)wdata_ug, row_size_ug,
                                 up_b_cur, gate_b_cur,
                                 (float *)dst->data, nb1, nb2,
                                 matrix_rows + a_found*ne12, limit, situ_beta, situ_beta_linear,
-                                bs_band*per_node + (chunk - u*per_node), chunks_per_expert_ug)) GGML_ABORT("fatal error");
+                                bs_band*per_node + (chunk - u*per_node), chunks_per_expert_ug,
+                                nt ? &nt_up : NULL, nt ? &nt_gate : NULL)) GGML_ABORT("fatal error");
 
             chunk = atomic_fetch_add(&params->shared->moe_chunk_next[bs_node], 1) - bs_node;
         }
@@ -21186,13 +21190,13 @@ static void ggml_compute_forward_mul_mat_up_gate(
                          vec_dot_type, (const char *)wdata, row_size,
                          NULL, NULL,
                          (float *)dst->data + ds.r0, nb1, nb2,
-                         NULL, limit, situ_beta, situ_beta_linear, ds.ith, ds.nth)) return;
+                         NULL, limit, situ_beta, situ_beta_linear, ds.ith, ds.nth, NULL, NULL)) return;
             if (iqk_moe_fused_up_gate(ne01, ne11, ne00, ne11, dst->op_params[0],
                          type, src0_1->data, src0_2->data, nb01,
                          vec_dot_type, (const char *)wdata, row_size,
                          NULL, NULL,
                          (float *)dst->data, nb1, nb2,
-                         NULL, limit, situ_beta, situ_beta_linear, ds.ith, ds.nth)) return;
+                         NULL, limit, situ_beta, situ_beta_linear, ds.ith, ds.nth, NULL, NULL)) return;
             // kernel refuses this type entirely (identical on every node);
             // the stock call below keeps its abort contract
         }
