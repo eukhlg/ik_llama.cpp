@@ -30,14 +30,12 @@ typedef volatile long long    hb_atomic_size_t;
 #define hb_fetch_sub_size(p, v)  ((size_t)_InterlockedExchangeAdd64((p), -(long long)(v)))
 #define hb_store_size_rlx(p, v)  _InterlockedExchange64((p), (long long)(v))
 #define hb_exchange_size_acq_rel(p, v) ((size_t)_InterlockedExchange64((p), (long long)(v)))
-#define hb_store_size_rel(p, v) _InterlockedExchange64((p), (long long)(v))
 #define hb_init_size(p, v)       (*(p) = (long long)(v))
 #else
 typedef volatile long         hb_atomic_size_t;
 #define hb_fetch_sub_size(p, v)  ((size_t)_InterlockedExchangeAdd((p), -(long)(v)))
 #define hb_store_size_rlx(p, v)  _InterlockedExchange((p), (long)(v))
 #define hb_exchange_size_acq_rel(p, v) ((size_t)_InterlockedExchange((p), (long)(v)))
-#define hb_store_size_rel(p, v) _InterlockedExchange((p), (long)(v))
 #define hb_init_size(p, v)       (*(p) = (long)(v))
 #endif
 
@@ -91,7 +89,6 @@ typedef _Atomic bool        hb_atomic_bool_t;
 #define hb_fetch_sub_size(p, v)  atomic_fetch_sub_explicit((p), (size_t)(v), memory_order_acq_rel)
 #define hb_store_size_rlx(p, v)    atomic_store_explicit((p), (size_t)(v), memory_order_relaxed)
 #define hb_exchange_size_acq_rel(p, v) atomic_exchange_explicit((p), (size_t)(v), memory_order_acq_rel)
-#define hb_store_size_rel(p, v) atomic_store_explicit((p), (size_t)(v), memory_order_release)
 
 #define hb_init_bool(p, v)         atomic_init((p), (bool)(v))
 #define hb_load_bool_acq(p)        atomic_load_explicit((p), memory_order_acquire)
@@ -154,20 +151,6 @@ typedef struct {
     HB_ALIGN(CACHE_LINE_SIZE) hb_atomic_bool_t sense;
 } barrier_group_node_t;
 
-typedef struct {
-    size_t num_nodes;
-    barrier_group_node_t ** groups;
-    size_t * counts; // reusable setup scratch; never accessed by workers
-    int (*node_for_thread)(int ith, int nth);
-    void * (*alloc)(size_t size, int node);
-    void (*free)(void * ptr, size_t size);
-    bool cached;
-} barrier_numa_groups_t;
-
-// One process-lifetime cache, exclusively leased until its graph has finished. Concurrent graphs
-// never wait for it: they allocate private groups and free them when their own graph finishes.
-static barrier_numa_groups_t g_numa_groups;
-static HB_ALIGN(CACHE_LINE_SIZE) hb_atomic_size_t g_numa_groups_in_use = 0;
 static hb_atomic_size_t g_numa_setup_warned = 0;
 
 typedef struct {
@@ -177,8 +160,8 @@ typedef struct {
     uint64_t instance_id;
     int spin_iters;
     barrier_group_node_t * groups;
-    // Keep NUMA metadata out of the fixed-size barrier storage.
-    barrier_numa_groups_t * numa;
+    // Optional worker-to-group map, built once per graph for groups constrained to NUMA nodes.
+    size_t * thread_groups;
     HB_ALIGN(CACHE_LINE_SIZE) hb_atomic_size_t root_count;
     HB_ALIGN(CACHE_LINE_SIZE) hb_atomic_bool_t root_sense;
 } hierarchical_barrier_t;
@@ -198,107 +181,70 @@ static size_t choose_barrier_group_size(size_t num_threads, int batch_size) {
     return target > 0 ? target : 1;
 }
 
-static void barrier_numa_groups_free_buffers(barrier_numa_groups_t * storage) {
-    if (storage->groups) {
-        for (size_t node = 0; node < storage->num_nodes; ++node) {
-            if (storage->groups[node]) {
-                storage->free(storage->groups[node], sizeof(*storage->groups[node]));
-            }
-        }
-    }
-    free(storage->groups);
-    free(storage->counts);
-    storage->groups = NULL;
-    storage->counts = NULL;
-    storage->num_nodes = 0;
-    storage->node_for_thread = NULL;
-    storage->alloc = NULL;
-    storage->free = NULL;
-}
-
-static void barrier_numa_groups_release(barrier_numa_groups_t * storage) {
-    if (storage->cached) {
-        // The caller has joined all workers. Publish the resettable storage to the next graph.
-        hb_store_size_rel(&g_numa_groups_in_use, 0);
-    } else {
-        barrier_numa_groups_free_buffers(storage);
-        free(storage);
-    }
-}
-
-// Reuse node-local pages without mmap/mbind/madvise/munmap on each graph. Only initialization
-// and destruction access the cache lease; workers touch only their graph's counters.
+// Preserve the original group-size heuristic, but split each node's workers independently.
+// Groups use the same aligned allocator as the standard barrier; this variant does not bind pages.
 static int hierarchical_barrier_init_numa_groups(hierarchical_barrier_t * b, size_t num_threads,
-                                                const struct ggml_barrier_numa * numa) {
-    if (!numa || !numa->num_nodes || !numa->node_for_thread || !numa->alloc || !numa->free ||
+                                                int batch_size, const struct ggml_barrier_numa * numa) {
+    if (!numa || !numa->num_nodes || !numa->node_for_thread ||
         num_threads > INT_MAX || numa->num_nodes > INT_MAX ||
-        numa->num_nodes > SIZE_MAX / sizeof(barrier_group_node_t *) ||
-        numa->num_nodes > SIZE_MAX / sizeof(size_t)) {
+        num_threads > SIZE_MAX / sizeof(size_t) ||
+        num_threads > SIZE_MAX / sizeof(barrier_group_node_t) ||
+        numa->num_nodes > SIZE_MAX / (3 * sizeof(size_t))) {
         return -1;
     }
-
-    barrier_numa_groups_t * storage;
-    if (hb_exchange_size_acq_rel(&g_numa_groups_in_use, 1) == 0) {
-        storage = &g_numa_groups;
-        storage->cached = true;
-    } else {
-        storage = (barrier_numa_groups_t *) calloc(1, sizeof(*storage));
-        if (!storage) {
-            return -1;
-        }
+    size_t * thread_groups = (size_t *) malloc(num_threads * sizeof(*thread_groups));
+    // Node counts (later worker ranks), group offsets, and per-node group sizes.
+    size_t * nodes = (size_t *) calloc(numa->num_nodes, 3 * sizeof(*nodes));
+    barrier_group_node_t * groups = NULL;
+    if (!thread_groups || !nodes) {
+        goto fail;
     }
-
-    // Allocator changes can imply a different placement policy; use the previous free callback
-    // before replacing cached allocations. A worker-count or mapping change only needs a reset.
-    if (storage->num_nodes != numa->num_nodes || storage->alloc != numa->alloc || storage->free != numa->free) {
-        barrier_numa_groups_free_buffers(storage);
-        storage->num_nodes = numa->num_nodes;
-        storage->alloc = numa->alloc;
-        storage->free = numa->free;
-        storage->groups = (barrier_group_node_t **) calloc(numa->num_nodes, sizeof(*storage->groups));
-        storage->counts = (size_t *) calloc(numa->num_nodes, sizeof(*storage->counts));
-        if (!storage->groups || !storage->counts) {
-            goto fail;
-        }
-    }
-    memset(storage->counts, 0, storage->num_nodes * sizeof(*storage->counts));
+    size_t * offsets = nodes + numa->num_nodes;
+    size_t * group_sizes = offsets + numa->num_nodes;
     for (size_t tid = 0; tid < num_threads; ++tid) {
         const int node = numa->node_for_thread((int) tid, (int) num_threads);
         if (node < 0 || (size_t) node >= numa->num_nodes) {
             goto fail;
         }
-        ++storage->counts[node];
+        thread_groups[tid] = (size_t) node;
+        ++nodes[node];
     }
 
-    b->num_groups = 0;
+    size_t num_groups = 0;
     for (size_t node = 0; node < numa->num_nodes; ++node) {
-        const size_t count = storage->counts[node];
-        if (!count) {
-            continue;
-        }
-        if (!storage->groups[node]) {
-            storage->groups[node] = (barrier_group_node_t *) numa->alloc(sizeof(*storage->groups[node]), (int) node);
-            if (!storage->groups[node]) {
-                goto fail;
-            }
-        }
-        // No worker can still access these counters: cached storage is exclusively leased,
-        // and private storage belongs only to this graph. Reuse supports odd/changing team sizes.
-        storage->groups[node]->size = count;
-        hb_init_size(&storage->groups[node]->count, count);
-        hb_init_bool(&storage->groups[node]->sense, false);
-        ++b->num_groups;
+        offsets[node] = num_groups;
+        group_sizes[node] = nodes[node] ? choose_barrier_group_size(nodes[node], batch_size) : 1;
+        num_groups += (nodes[node] + group_sizes[node] - 1) / group_sizes[node];
+        nodes[node] = 0;
     }
-    storage->node_for_thread = numa->node_for_thread;
-    b->numa = storage;
+    if (hb_aligned_alloc_groups((void **) &groups, CACHE_LINE_SIZE, num_groups * sizeof(*groups)) != 0) {
+        goto fail;
+    }
+    for (size_t g = 0; g < num_groups; ++g) {
+        groups[g].size = 0;
+    }
+    for (size_t tid = 0; tid < num_threads; ++tid) {
+        const size_t node = thread_groups[tid];
+        const size_t g = offsets[node] + nodes[node]++ / group_sizes[node];
+        thread_groups[tid] = g;
+        ++groups[g].size;
+    }
+    for (size_t g = 0; g < num_groups; ++g) {
+        hb_init_size(&groups[g].count, groups[g].size);
+        hb_init_bool(&groups[g].sense, false);
+    }
+    free(nodes);
+    b->groups = groups;
+    b->thread_groups = thread_groups;
+    b->num_groups = num_groups;
     return 0;
 
 fail:
-    // Private storage is freed by release; discard partial cached allocations before returning its lease.
-    if (storage->cached) {
-        barrier_numa_groups_free_buffers(storage);
+    if (groups) {
+        hb_aligned_free_groups(groups);
     }
-    barrier_numa_groups_release(storage);
+    free(thread_groups);
+    free(nodes);
     return -1;
 }
 
@@ -316,7 +262,7 @@ static int hierarchical_barrier_init(hierarchical_barrier_t * b, size_t num_thre
     }
 
     if (numa) {
-        if (hierarchical_barrier_init_numa_groups(b, num_threads, numa) != 0) {
+        if (hierarchical_barrier_init_numa_groups(b, num_threads, batch_size, numa) != 0) {
             return -1;
         }
     } else {
@@ -352,10 +298,8 @@ static void hierarchical_barrier_destroy(hierarchical_barrier_t * b) {
     if (!b) {
         return;
     }
-    if (b->numa) {
-        barrier_numa_groups_release(b->numa);
-        b->numa = NULL;
-    }
+    free(b->thread_groups);
+    b->thread_groups = NULL;
     if (b->groups) {
         hb_aligned_free_groups(b->groups);
         b->groups = NULL;
@@ -385,12 +329,8 @@ static inline void hierarchical_barrier_arrive_and_wait(hierarchical_barrier_t *
         last_b = b;
         last_instance_id = b->instance_id;
         local_sense = false;
-        if (b->numa) {
-            const int node = b->numa->node_for_thread((int) tid, (int) b->num_threads);
-            local_group = b->numa->groups[node];
-        } else {
-            local_group = &b->groups[tid / b->group_size];
-        }
+        const size_t g = b->thread_groups ? b->thread_groups[tid] : tid / b->group_size;
+        local_group = &b->groups[g];
     }
 
     local_sense = !local_sense;

@@ -5158,14 +5158,12 @@ inline static void ggml_critical_section_start(void) {
 }
 
 // The shard worker map is also used for affinity and row ownership. Keep the general barrier
-// independent of ggml NUMA state by passing the map and node-bound allocation callbacks here.
+// independent of ggml NUMA state by passing only the worker map here.
 static void ggml_graph_barrier_init(void * ptr, int n_threads, int batch_size) {
     if (ggml_numa_shard_active()) {
         const struct ggml_barrier_numa numa = {
             .num_nodes = (size_t) ggml_numa_node_count(),
             .node_for_thread = ggml_numa_node_for_thread,
-            .alloc = ggml_numa_alloc,
-            .free = ggml_numa_free,
         };
         ggml_barrier_init_numa(ptr, (size_t) n_threads, batch_size, &numa);
     } else {
