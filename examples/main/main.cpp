@@ -227,6 +227,17 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    if (params.ctx_shift && (llama_model_has_recurrent(model) || !llama_supports_ctx_shift(ctx))) {
+        LOG_TEE("%s: warning: context shift is not supported by this model or context, it will be disabled\n", __func__);
+        params.ctx_shift = false;
+    }
+
+    if (params.grp_attn_n != 1 && !llama_supports_ctx_shift(ctx)) {
+        LOG_TEE("%s: warning: self-extend is not supported by this model or context, it will be disabled\n", __func__);
+        params.grp_attn_n = 1;
+        params.grp_attn_w = 512;
+    }
+
     const bool requested_spec_user = params.speculative.has_stage_chain();
 
     if (!common_speculative_finalize_startup(params, model)) {
@@ -464,6 +475,12 @@ int main(int argc, char ** argv) {
         } else {
             LOG_TEE("%s: session file matches %zu / %zu tokens of prompt\n",
                 __func__, n_matching_session_tokens, embd_inp.size());
+        }
+
+        if (llama_model_has_recurrent(model) && n_matching_session_tokens < session_tokens.size()) {
+            LOG_TEE("%s: the session is not a prefix of the prompt and the recurrent state cannot be rewound; evaluating the prompt from the start\n", __func__);
+            session_tokens.clear();
+            n_matching_session_tokens = 0;
         }
 
         // remove any "future" tokens that we might have inherited from the previous session
@@ -1018,10 +1035,7 @@ int main(int argc, char ** argv) {
                     if (common_speculative_needs_checkpoint(model)) {
                         if (!common_speculative_before_draft(
                             spec,
-                            model,
                             ctx,
-                            ctx_sampling,
-                            sparams,
                             0,
                             n_past,
                             sampled_before,
@@ -1067,7 +1081,6 @@ int main(int argc, char ** argv) {
                         if (!common_speculative_commit(
                             spec,
                             ctx,
-                            ctx_sampling,
                             0,
                             sampled_before,
                             ids,

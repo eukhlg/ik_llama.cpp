@@ -303,7 +303,7 @@ static inline bool are_kv_types_supported(ggml_type type_k, ggml_type type_v, [[
         if (type_v != type_k) {
             return false;
         }
-#ifdef __AVX512BF16__
+#if defined(__AVX512BF16__) || defined(__ARM_FEATURE_BF16)
         return true;
 #else
         return false;
@@ -455,29 +455,40 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
             auto work_k = (char *)work_buffer_in + ith*work_size;
             auto work_v = work_k + row_size_k*indexer->ne[0];
             auto work_m = (ggml_fp16_t *)(work_v + row_size_v*indexer->ne[0]);
+            thread_local std::vector<int> last_idx;
+            if (int(last_idx.size()) < nkv) last_idx.resize(nkv);
+            for (int j = 0; j < nkv; ++j) last_idx[j] = -2;
             for (int iq = first; iq < first + neq1_this_thread; ++iq) {
                 auto idx = (const int *)((const char *)indexer->data + iq*indexer->nb[1]);
                 auto M = mask ? (const ggml_fp16_t *)((const char *)mask + iq*size_t(stride_m)) : nullptr;
-                int last_found = -1;
+                int non = 0;
                 for (int j = 0; j < nkv; ++j) {
-                    if (idx[j] >= 0) {
-                        std::memcpy(work_k + row_size_k*j, ((const char *)k + idx[j]*stride_k), row_size_k);
-                        if (k != v) {
-                            std::memcpy(work_v + row_size_v*j, ((const char *)v + idx[j]*stride_v), row_size_v);
+                    if (idx[j] >= 0 && (!M || M[idx[j]] == h_zero)) {
+                        work_m[non] = h_zero;
+                        if (idx[j] != last_idx[non]) {
+                            std::memcpy(work_k + row_size_k*non, ((const char *)k + idx[j]*stride_k), row_size_k);
+                            if (k != v) {
+                                std::memcpy(work_v + row_size_v*non, ((const char *)v + idx[j]*stride_v), row_size_v);
+                            }
+                            last_idx[non] = idx[j];
                         }
-                        work_m[j] = M ? M[idx[j]] : h_zero;
-                        last_found = j;
-                    } else {
-                        std::memset(work_k + row_size_k*j, 0, row_size_k);
-                        if (k != v) {
-                            std::memset(work_v + row_size_v*j, 0, row_size_v);
-                        }
-                        work_m[j] = h_inf;
+                        ++non;
                     }
                 }
-                if (last_found < 0) continue;
-                ++last_found;
-                int this_nkv = 32*((last_found + 31)/32);
+                if (non == 0) continue;
+                int this_nkv = 32*((non + 31)/32);
+                if (this_nkv > non) {
+                    for (int j = non; j < nkv; ++j) {
+                        work_m[j] = h_inf;
+                        if (last_idx[j] != -1) {
+                            last_idx[j] = -1;
+                            std::memset(work_k + row_size_k*j, 0, row_size_k);
+                            if (k != v) {
+                                std::memset(work_v + row_size_v*j, 0, row_size_v);
+                            }
+                        }
+                    }
+                }
                 auto this_q = (const char *)q + iq*stride_q;
                 auto this_qkv = qkv + iq*ne1*nb1/sizeof(float);
                 for (int ik2 = 0; ik2 < nek2; ++ik2) {
@@ -485,7 +496,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                                 Dk, Dv, neq2/nek2, this_nkv, nbq2, row_size_k, row_size_v, 0, Dv,
                                 (const float *)(this_q + ik2*(neq2/nek2)*nbq2),
                                 work_k + ik2*row_size_k/nek2,
-                                k == v ? work_k + ik2*row_size_k/nek2: work_v + ik2*row_size_v/nek2,
+                                k == v ? work_k + ik2*row_size_k/nek2 : work_v + ik2*row_size_v/nek2,
                                 work_m, (const float *)sinks, 1, scale, softcap,
                                 this_qkv + ik2*(neq2/nek2)*nb1/sizeof(float), nullptr, nullptr)) return false;
                 }
@@ -505,7 +516,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                 fprintf(stderr, "    %s\n", ggml_type_name(type));
             }
             fprintf(stderr, "    Warning: ik_llama.cpp does not support Q5_0 or Q5_1 KV cache on the CPU.\n");
-#ifdef __AVX512BF16__
+#if defined(__AVX512BF16__) || defined(__ARM_FEATURE_BF16)
             fprintf(stderr, "    %s, but only if K and V are both %s\n", ggml_type_name(GGML_TYPE_BF16), ggml_type_name(GGML_TYPE_BF16));
 #endif
 #ifndef GGML_IQK_FA_ALL_QUANTS
@@ -519,7 +530,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     auto key_positions = pos_k ? (const int32_t *)pos_k->data : nullptr;
     if (n_swa > 0 && mask) {
         constexpr int kMinBatch = 256;
-        int ntokens = std::max(kMinBatch, neq1);
+        int ntokens = std::max(kMinBatch, neq1 + kMinBatch - 2);
         int nblock  = (ntokens + n_swa + kMinBatch - 1)/kMinBatch;
         int first   = nek1 - nblock*kMinBatch;
         if (first > 0) {
@@ -646,6 +657,16 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                     R += j*Dv;
                     accumulate_qkv(Dv, M, S, Mj[j], Sj[j], Racc, R);
                 }
+                if (sinks) {
+                    float s = ((const float *)sinks)[j];
+                    if (s > M) {
+                        float m = expf(M - s);
+                        for (int i = 0; i < Dv; ++i) Racc[i] *= m;
+                        S = S*m + 1;
+                    } else {
+                        S += expf(s - M);
+                    }
+                }
                 float norm = S > 0 ? 1/S : 1;
                 for (int i = 0; i < Dv; ++i) Racc[i] *= norm;
             }
@@ -715,6 +736,16 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
                         auto Sj = Mj + nq_this_j;
                         R += jj*Dv;
                         accumulate_qkv(Dv, M, S, Mj[jj], Sj[jj], Racc, R);
+                    }
+                    if (sinks) {
+                        float s = ((const float *)sinks)[j];
+                        if (s > M) {
+                            float m = expf(M - s);
+                            for (int i = 0; i < Dv; ++i) Racc[i] *= m;
+                            S = S*m + 1;
+                        } else {
+                            S += expf(s - M);
+                        }
                     }
                     float norm = S > 0 ? 1/S : 1;
                     for (int i = 0; i < Dv; ++i) Racc[i] *= norm;

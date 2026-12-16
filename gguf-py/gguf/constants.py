@@ -98,6 +98,7 @@ class Keys:
         EXPERT_WEIGHTS_NORM               = "{arch}.expert_weights_norm"
         SWIGLU_CLAMP_EXP                  = "{arch}.swiglu_clamp_exp"
         EXPERT_GATING_FUNC                = "{arch}.expert_gating_func"
+        EXPERT_LATENT_LENGTH              = "{arch}.expert_latent_length"
         NEXTN_PREDICT_LAYERS              = "{arch}.nextn_predict_layers"
         POOLING_TYPE                      = "{arch}.pooling_type"
         LOGIT_SCALE                       = "{arch}.logit_scale"
@@ -286,6 +287,7 @@ class MODEL_ARCH(IntEnum):
     RAON1        = auto()
     RAON1_NANO   = auto()
     XING4_0      = auto()
+    KIMI_K3      = auto()
     PHI2         = auto()
     PHI3         = auto()
     PLAMO        = auto()
@@ -339,6 +341,7 @@ class MODEL_ARCH(IntEnum):
     HY_V3        = auto()
     STEP5        = auto()
     INKLING2_LOOP = auto()
+    DORY         = auto()
 
 
 class MODEL_TENSOR(IntEnum):
@@ -527,6 +530,12 @@ class MODEL_TENSOR(IntEnum):
     DFLASH_SELECTOR_NEXT  = auto()
     DFLASH_SELECTOR_HIDDEN = auto()
     ATTN_KV              = auto()
+    ATTN_RES_SCORE       = auto()
+    FFN_RES_SCORE        = auto()
+    OUTPUT_RES_SCORE     = auto()
+    FFN_ROUTED_DOWN      = auto()
+    FFN_ROUTED_UP        = auto()
+    FFN_ROUTED_NORM      = auto()
     ATTN_KV_NORM         = auto()
     ATTN_OUT_A           = auto()
     ATTN_OUT_B           = auto()
@@ -591,9 +600,18 @@ class MODEL_TENSOR(IntEnum):
     FFN_RES_QUERY        = auto()
     LOOP_MSG_QUERY       = auto()
 
+    # Dory (looped nGPT): raw learned per-channel scale parameters and residual rates
+    OUTPUT_SCALE         = auto()
+    ATTN_QK_SCALE        = auto()
+    ATTN_GATE_SCALE      = auto()
+    FFN_GATE_SCALE       = auto()
+    FFN_UP_SCALE         = auto()
+    RESIDUAL_ALPHA       = auto()
+
 
 MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.INKLING2_LOOP:  "inkling2_loop",
+    MODEL_ARCH.DORY:           "dory",
     MODEL_ARCH.STEP5:          "step5",
     MODEL_ARCH.QWEN35: 'qwen35',
     MODEL_ARCH.SENSENOVA_LOOP: 'sensenova_loop',
@@ -626,6 +644,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.RAON1:          "raon1",
     MODEL_ARCH.RAON1_NANO:     "raon1nano",
     MODEL_ARCH.XING4_0:        "xing4_0",
+    MODEL_ARCH.KIMI_K3:        "kimi-k3",
     MODEL_ARCH.PHI2:           "phi2",
     MODEL_ARCH.PHI3:           "phi3",
     MODEL_ARCH.PLAMO:          "plamo",
@@ -736,6 +755,12 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ATTN_RES_QUERY:          "blk.{bid}.attn_res_query",
     MODEL_TENSOR.FFN_RES_QUERY:           "blk.{bid}.ffn_res_query",
     MODEL_TENSOR.LOOP_MSG_QUERY:          "blk.{bid}.loop_msg_query",
+    MODEL_TENSOR.OUTPUT_SCALE:            "output_scale",
+    MODEL_TENSOR.ATTN_QK_SCALE:           "blk.{bid}.attn_qk_scale",
+    MODEL_TENSOR.ATTN_GATE_SCALE:         "blk.{bid}.attn_gate_scale",
+    MODEL_TENSOR.FFN_GATE_SCALE:          "blk.{bid}.ffn_gate_scale",
+    MODEL_TENSOR.FFN_UP_SCALE:            "blk.{bid}.ffn_up_scale",
+    MODEL_TENSOR.RESIDUAL_ALPHA:          "blk.{bid}.residual_alpha",
     MODEL_TENSOR.TOKEN_EMBD:           "token_embd",
     MODEL_TENSOR.TOKEN_EMBD_NORM:      "token_embd_norm",
     MODEL_TENSOR.TOKEN_TYPES:          "token_types",
@@ -749,6 +774,12 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.ROPE_FACTORS_LONG:    "rope_factors_long",
     MODEL_TENSOR.ROPE_FACTORS_SHORT:   "rope_factors_short",
     MODEL_TENSOR.ATTN_NORM:            "blk.{bid}.attn_norm",
+    MODEL_TENSOR.ATTN_RES_SCORE:       "blk.{bid}.attn_res_score",
+    MODEL_TENSOR.FFN_RES_SCORE:        "blk.{bid}.ffn_res_score",
+    MODEL_TENSOR.OUTPUT_RES_SCORE:     "output_res_score",
+    MODEL_TENSOR.FFN_ROUTED_DOWN:      "blk.{bid}.ffn_routed_down",
+    MODEL_TENSOR.FFN_ROUTED_UP:        "blk.{bid}.ffn_routed_up",
+    MODEL_TENSOR.FFN_ROUTED_NORM:      "blk.{bid}.ffn_routed_norm",
     MODEL_TENSOR.ATTN_NORM_2:          "blk.{bid}.attn_norm_2",
     MODEL_TENSOR.ATTN_QKV:             "blk.{bid}.attn_qkv",
     MODEL_TENSOR.ATTN_Q:               "blk.{bid}.attn_q",
@@ -2474,6 +2505,26 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
     # TODO
 }
 
+MODEL_TENSORS[MODEL_ARCH.DORY] = [
+    MODEL_TENSOR.TOKEN_EMBD,
+    MODEL_TENSOR.OUTPUT,
+    MODEL_TENSOR.OUTPUT_SCALE,
+    # even physical modules are attention, odd ones are MLP
+    MODEL_TENSOR.ATTN_Q,
+    MODEL_TENSOR.ATTN_K,
+    MODEL_TENSOR.ATTN_V,
+    MODEL_TENSOR.ATTN_OUT,
+    MODEL_TENSOR.ATTN_GATE,
+    MODEL_TENSOR.ATTN_QK_SCALE,
+    MODEL_TENSOR.ATTN_GATE_SCALE,
+    MODEL_TENSOR.FFN_GATE,
+    MODEL_TENSOR.FFN_UP,
+    MODEL_TENSOR.FFN_DOWN,
+    MODEL_TENSOR.FFN_GATE_SCALE,
+    MODEL_TENSOR.FFN_UP_SCALE,
+    MODEL_TENSOR.RESIDUAL_ALPHA,
+]
+
 MODEL_TENSORS[MODEL_ARCH.INKLING2_LOOP] = [
     MODEL_TENSOR.TOKEN_EMBD,
     MODEL_TENSOR.TOKEN_EMBD_NORM,
@@ -2535,6 +2586,7 @@ MODEL_TENSORS[MODEL_ARCH.RAON1] = [
     MODEL_TENSOR.ATTN_Q_A,
     MODEL_TENSOR.ATTN_Q_B,
     MODEL_TENSOR.ATTN_KV_A_MQA,
+    MODEL_TENSOR.ATTN_KV_B,
     MODEL_TENSOR.ATTN_K_B,
     MODEL_TENSOR.ATTN_V_B,
     MODEL_TENSOR.ATTN_Q_A_NORM,
@@ -2644,6 +2696,53 @@ MODEL_TENSORS[MODEL_ARCH.XING4_0] = [
     MODEL_TENSOR.FFN_GATE_SHEXP,
     MODEL_TENSOR.FFN_DOWN_SHEXP,
     MODEL_TENSOR.FFN_UP_SHEXP,
+]
+MODEL_TENSORS[MODEL_ARCH.KIMI_K3] = [
+    MODEL_TENSOR.TOKEN_EMBD,
+    MODEL_TENSOR.OUTPUT_NORM,
+    MODEL_TENSOR.OUTPUT,
+    MODEL_TENSOR.ATTN_NORM,
+    MODEL_TENSOR.ATTN_Q,
+    MODEL_TENSOR.ATTN_K,
+    MODEL_TENSOR.ATTN_V,
+    MODEL_TENSOR.ATTN_Q_A,
+    MODEL_TENSOR.ATTN_Q_B,
+    MODEL_TENSOR.ATTN_KV_A_MQA,
+    MODEL_TENSOR.ATTN_KV_B,
+    MODEL_TENSOR.ATTN_K_B,
+    MODEL_TENSOR.ATTN_V_B,
+    MODEL_TENSOR.ATTN_Q_A_NORM,
+    MODEL_TENSOR.ATTN_KV_A_NORM,
+    MODEL_TENSOR.ATTN_GATE,
+    MODEL_TENSOR.ATTN_OUT,
+    MODEL_TENSOR.ATTN_RES_SCORE,
+    MODEL_TENSOR.SSM_CONV1D_Q,
+    MODEL_TENSOR.SSM_CONV1D_K,
+    MODEL_TENSOR.SSM_CONV1D_V,
+    MODEL_TENSOR.SSM_A,
+    MODEL_TENSOR.SSM_F_A,
+    MODEL_TENSOR.SSM_F_B,
+    MODEL_TENSOR.SSM_BETA,
+    MODEL_TENSOR.SSM_DT,
+    MODEL_TENSOR.SSM_G,
+    MODEL_TENSOR.SSM_NORM,
+    MODEL_TENSOR.FFN_NORM,
+    MODEL_TENSOR.FFN_GATE,
+    MODEL_TENSOR.FFN_DOWN,
+    MODEL_TENSOR.FFN_UP,
+    MODEL_TENSOR.FFN_RES_SCORE,
+    MODEL_TENSOR.FFN_GATE_INP,
+    MODEL_TENSOR.FFN_EXP_PROBS_B,
+    MODEL_TENSOR.FFN_GATE_EXP,
+    MODEL_TENSOR.FFN_DOWN_EXP,
+    MODEL_TENSOR.FFN_UP_EXP,
+    MODEL_TENSOR.FFN_GATE_SHEXP,
+    MODEL_TENSOR.FFN_DOWN_SHEXP,
+    MODEL_TENSOR.FFN_UP_SHEXP,
+    MODEL_TENSOR.FFN_ROUTED_DOWN,
+    MODEL_TENSOR.FFN_ROUTED_UP,
+    MODEL_TENSOR.FFN_ROUTED_NORM,
+    MODEL_TENSOR.OUTPUT_RES_SCORE,
 ]
 MODEL_TENSORS[MODEL_ARCH.DEEPSEEK41] = MODEL_TENSORS[MODEL_ARCH.DEEPSEEK4]
 
@@ -2762,6 +2861,7 @@ class GGMLQuantizationType(IntEnum):
     I2_S      =  36
     MXFP4     =  39
     NVFP4     =  40
+    Q2_0      =  42
     F8_E4M3   =  43
     Q8_0_X4   =  97
     Q8_1_X4   =  98
@@ -2788,6 +2888,8 @@ class GGMLQuantizationType(IntEnum):
     NVFP4_KS  = 168
     F8_E4M3_KS = 169
     F8_E4M3_B128 = 170
+    IQ4_NT    = 171
+    IQ3_NT    = 172
     IQ4_KS    = 144
     IQ2_KS    = 145
     IQ4_KSS   = 146
@@ -2832,6 +2934,8 @@ class GGMLQuantizationType(IntEnum):
     IQ3_KS_R16= 346
     IQ5_KS_R16= 347
     IQ5_KS_R4 = 352
+    MXFP4_R8  = 353
+    Q2_0_R8   = 354
     Q8_KV_R8  = 398
     Q8_K_R8   = 399
 
@@ -2916,6 +3020,8 @@ class LlamaFileType(IntEnum):
     MOSTLY_NVFP4_KS      = 169
     MOSTLY_F8_E4M3_KS    = 170
     MOSTLY_F8_E4M3_B128  = 171
+    MOSTLY_IQ4_NT        = 172 #except 1d tensors
+    MOSTLY_IQ3_NT        = 173 #except 1d tensors
 
     MOSTLY_Q4_0_R8       = 202 #except 1d tensors
     MOSTLY_Q8_0_R8       = 207 #except 1d tensors
@@ -3026,9 +3132,12 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.F8_E4M3     : (   1,    1),
     GGMLQuantizationType.F8_E4M3_KS  : (   1,    1),
     GGMLQuantizationType.MXFP4       : (  32,   17),
+    GGMLQuantizationType.MXFP4_R8    : (  32,   17),
     GGMLQuantizationType.NVFP4       : (  64,   36),
     GGMLQuantizationType.NVFP4_KS    : (  64,   36),
     GGMLQuantizationType.F8_E4M3_B128: ( 128,  132),
+    GGMLQuantizationType.IQ4_NT      : ( 128,   65),
+    GGMLQuantizationType.IQ3_NT      : ( 128,   49),
     GGMLQuantizationType.Q4_0_4_4    : (  32,   18),
     GGMLQuantizationType.Q4_0_4_8    : (  32,   18),
     GGMLQuantizationType.Q4_0_8_8    : (  32,   18),
@@ -3037,6 +3146,8 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q8_1_X4     : (  32,   36),
     GGMLQuantizationType.Q8_2_X4     : (  32,   36),
     GGMLQuantizationType.Q6_0        : (  32,   26),
+    GGMLQuantizationType.Q2_0        : (  64,   18),
+    GGMLQuantizationType.Q2_0_R8     : (  64,   18),
     GGMLQuantizationType.IQ1_BN      : (  64,   13),
     GGMLQuantizationType.IQ2_BN      : (  64,   16),
     GGMLQuantizationType.Q8_K64      : (  64,   68),
@@ -3116,6 +3227,8 @@ GGML_ROW_META_SIZES: dict[GGMLQuantizationType, int] = {
     GGMLQuantizationType.IQ4_KS      :  4,
     GGMLQuantizationType.NVFP4_KS    :  4,
     GGMLQuantizationType.F8_E4M3_KS  : 16,
+    GGMLQuantizationType.IQ4_NT      :  4,
+    GGMLQuantizationType.IQ3_NT      :  4,
     GGMLQuantizationType.IQ4_KS_R4   :  4,
     GGMLQuantizationType.IQ4_KSS     :  4,
     GGMLQuantizationType.IQ5_KS      :  4,

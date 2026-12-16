@@ -148,6 +148,8 @@ void llm_build_context::init() {
         lctx.inp_kpool_bias      = nullptr;
         lctx.inp_kpool_tail      = nullptr;
         lctx.inp_kpool_ape_slots = nullptr;
+        lctx.inp_kpool_win_cells = nullptr;
+        lctx.inp_kpool_win_pools = nullptr;
         lctx.inp_msa_cells       = nullptr;
         lctx.inp_msa_bias        = nullptr;
         lctx.inp_mtp_carry     = nullptr;
@@ -377,16 +379,10 @@ ggml_cgraph * llm_build_context::build_s_copy() {
 
     for (int il = 0; il < n_layer; ++il) {
         if (kv_self.recurrent) {
+            // pure recurrent layers keep the rolling conv state in k_l; the SSM state is in s_l below
             struct ggml_tensor * conv_states = ggml_reshape_2d(ctx0, kv_self.k_l[il], hparams.n_embd_k_s(), kv_self.size);
-            struct ggml_tensor * ssm_states  = ggml_reshape_2d(ctx0, kv_self.v_l[il], hparams.n_embd_v_s(), kv_self.size);
-
             conv_states = ggml_get_rows(ctx0, conv_states, state_copy);
-            ssm_states  = ggml_get_rows(ctx0,  ssm_states, state_copy);
-
-            // TODO: name the intermediate tensors with cb()
-
             ggml_build_forward_expand(gf, ggml_cpy(ctx0, conv_states, kv_self.k_l[il]));
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0,  ssm_states, kv_self.v_l[il]));
         }
 
         if (kv_self.s_l.size() > (size_t) il && kv_self.s_l[il] != nullptr) {
@@ -817,7 +813,7 @@ ggml_tensor * llm_build_context::build_mhc_pre_projection(
     ggml_tensor * normed = gamma ? ggml_fused_rms_norm(ctx0, flat, gamma, hparams.f_norm_rms_eps) :
                                    ggml_rms_norm(ctx0, flat, norm_rms_eps);
 
-    return ggml_mul_mat(ctx0, fn, normed);
+    return llm_build_mm(model, ctx0, fn, normed);
 }
 
 ggml_tensor * llm_build_context::build_mhc_pre_weight_bias(
@@ -860,7 +856,7 @@ ggml_tensor * llm_build_context::build_per_layer_inputs(
         float eps_scale) {
     const int64_t n_tokens = inputs_embeds->ne[1];
 
-    ggml_tensor * proj = ggml_mul_mat(ctx0, model.per_layer_model_proj, inputs_embeds);
+    ggml_tensor * proj = llm_build_mm(model, ctx0, model.per_layer_model_proj, inputs_embeds);
     cb(proj, "per_layer_proj", -1);
     proj = ggml_reshape_3d(ctx0, proj, n_embd_per_layer, n_layer, n_tokens);
     proj = llm_build_norm(ctx0, proj, hparams, model.per_layer_proj_norm, nullptr,
@@ -1155,11 +1151,34 @@ void llm_build_context::llm_build_kv_store(
     }
 }
 
+static llama_model::nt_exact llm_nt_exact_cols(ggml_context * ctx, const llama_model & model, const ggml_tensor * w) {
+    auto ex = model.nt_exact_cols(w);
+    if (!ex) return {};
+    if (!w->view_src) return *ex;
+    auto view = [ctx](ggml_tensor * t) {
+        auto v = ggml_view_tensor(ctx, t);
+        v->buffer = t->buffer;
+        ggml_set_name(v, t->name);
+        return v;
+    };
+    return { view(ex->cols), view(ex->vals), {}, {} };
+}
+
+ggml_tensor * llm_build_context::llm_build_mm(const llama_model & model, ggml_context * ctx0,
+        ggml_tensor * w, ggml_tensor * cur, ggml_tensor * ids) {
+    ggml_tensor * res = ids ? ggml_mul_mat_id(ctx0, w, cur, ids) : ggml_mul_mat(ctx0, w, cur);
+    if (auto ex = llm_nt_exact_cols(ctx0, model, w); ex.cols) {
+        res = ggml_add_exact_cols(ctx0, res, cur, ex.cols, ex.vals, ids);
+    }
+    return res;
+}
+
 ggml_tensor * llm_build_context::llm_build_lora_mm(
         struct llama_context & lctx,
          struct ggml_context * ctx0,
           struct ggml_tensor * w,
-          struct ggml_tensor * cur) {
+          struct ggml_tensor * cur,
+                ggml_prec prec) {
     struct ggml_tensor * cur_mm = cur;
     if (auto rot = lctx.model.hadamard_rotation(w); rot != nullptr) {
         // several folded weights consume the same input activation; rotate it once per graph.
@@ -1175,6 +1194,12 @@ ggml_tensor * llm_build_context::llm_build_lora_mm(
         }
     }
     struct ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
+    if (prec != GGML_PREC_DEFAULT) {
+        ggml_mul_mat_set_prec(res, prec);
+    }
+    if (auto ex = llm_nt_exact_cols(ctx0, lctx.model, w); ex.cols) {
+        res = ggml_add_exact_cols(ctx0, res, cur_mm, ex.cols, ex.vals, nullptr);
+    }
     for (auto & it : lctx.lora_adapters) {
         struct llama_lora_weight * lora = it.first->get_weight(w);
         if (lora == nullptr) {
@@ -1243,7 +1268,7 @@ ggml_tensor * llm_build_context::build_mla_expanded_pp(const mla_pp_params & p) 
         auto wkv_b = ggml_view_2d(ctx0, p.wkv_b, p.wkv_b->ne[0], n_per_head * n_max_head,
                 p.wkv_b->nb[1], p.wkv_b->nb[1] * n_per_head * n_max_head * iter);
 
-        auto kv_f32 = ggml_mul_mat(ctx0, wkv_b, kv_cache_nope);
+        auto kv_f32 = llm_build_mm(model, ctx0, wkv_b, kv_cache_nope);
         cb(kv_f32, "kv_f32", p.il);
 
         auto v_f32 = ggml_view_3d(ctx0, kv_f32, p.n_embd_head_v, n_kv, n_max_head,
@@ -1302,12 +1327,20 @@ ggml_tensor * llm_build_context::build_mla_output_gate(
         int il,
         const llm_build_cb & cb) {
     auto gate = llm_build_lora_mm(lctx, ctx0, gate_w, input);
-    gate = ggml_reshape_3d(ctx0, gate, 1, n_head, output->ne[1]);
     cb(gate, "attn_gate", il);
 
-    output = ggml_reshape_3d(ctx0, output, head_dim, n_head, output->ne[1]);
-    output = ggml_fused_mul_unary(ctx0, gate, output, GGML_UNARY_OP_SIGMOID);
-    output = ggml_reshape_2d(ctx0, output, head_dim * n_head, output->ne[2]);
+    if (gate->ne[0] == n_head) {
+        // one gate scalar per head
+        gate = ggml_reshape_3d(ctx0, gate, 1, n_head, output->ne[1]);
+        output = ggml_reshape_3d(ctx0, output, head_dim, n_head, output->ne[1]);
+        output = ggml_fused_mul_unary(ctx0, gate, output, GGML_UNARY_OP_SIGMOID);
+        output = ggml_reshape_2d(ctx0, output, head_dim * n_head, output->ne[2]);
+    } else {
+        // one gate scalar per attention output element (Kimi-K3)
+        GGML_ASSERT(gate->ne[0] == head_dim * n_head);
+        gate = ggml_sigmoid(ctx0, gate);
+        output = ggml_mul(ctx0, output, gate);
+    }
     cb(output, "attn_gated", il);
     return output;
 }
@@ -1336,6 +1369,15 @@ ggml_tensor * llm_build_context::llm_build_lora_mm_id(
         }
     }
     struct ggml_tensor * res = ggml_mul_mat_id(ctx0, cache_w ? cache_w : w, cur_mm, cache_ids ? cache_ids : ids);
+    if (auto ex = llm_nt_exact_cols(ctx0, lctx.model, w); ex.cols) {
+        if (cache_w) {
+            GGML_ASSERT(lctx.moe_cache);
+            ex.cols = lctx.moe_cache->get_experts(ex.cols);
+            ex.vals = lctx.moe_cache->get_experts(ex.vals);
+            GGML_ASSERT(ex.cols && ex.vals && "NT exact columns are missing from the expert cache");
+        }
+        res = ggml_add_exact_cols(ctx0, res, cur_mm, ex.cols, ex.vals, cache_ids ? cache_ids : ids);
+    }
     for (auto & it : lctx.lora_adapters) {
         struct llama_lora_weight * lora = it.first->get_weight(w);
         if (lora == nullptr) {
@@ -1482,6 +1524,11 @@ static ggml_tensor * build_situ_activation(
 }
 }
 
+// GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators.
+static inline ggml_prec llm_build_ffn_prec(const llama_model & model) {
+    return model.arch == LLM_ARCH_GLM4 || model.arch == LLM_ARCH_GLM4_MOE ? GGML_PREC_F32 : GGML_PREC_DEFAULT;
+}
+
 ggml_tensor * llm_build_context::llm_build_ffn(
         ggml_context * ctx,
        llama_context & lctx,
@@ -1540,23 +1587,25 @@ ggml_tensor * llm_build_context::llm_build_ffn(
                 cur->op_params[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 0xff;
             }
             if (can_fuse_up_gate(split_u, split_g)) {
-                cur = ggml_fused_up_gate(ctx, split_u, split_g, cur, unary_op);
-                cb(cur, "ffn_up_gate", il_cb);
-                *(float *)(cur->op_params + 1) = lctx.model.swiglu_limit(il, lctx.model.arch == LLM_ARCH_BAILINGMOE3);
-                *(float *)(cur->op_params + 2) = lctx.model.hparams.situ_beta;
-                *(float *)(cur->op_params + 3) = lctx.model.hparams.situ_linear_beta;
+                if (lctx.model.nt_exact_cols(split_u) || lctx.model.nt_exact_cols(split_g)) {
+                    auto up_cur   = llm_build_lora_mm(lctx, ctx, split_u, cur);
+                    auto gate_cur = llm_build_lora_mm(lctx, ctx, split_g, cur);
+                    cur = ggml_fused_mul_unary(ctx, gate_cur, up_cur, unary_op);
+                } else {
+                    cur = ggml_fused_up_gate(ctx, split_u, split_g, cur, unary_op);
+                    cb(cur, "ffn_up_gate", il_cb);
+                    *(float *)(cur->op_params + 1) = lctx.model.swiglu_limit(il, lctx.model.arch == LLM_ARCH_BAILINGMOE3);
+                    *(float *)(cur->op_params + 2) = lctx.model.hparams.situ_beta;
+                    *(float *)(cur->op_params + 3) = lctx.model.hparams.situ_linear_beta;
+                }
             } else {
                 auto up_cur   = llm_build_lora_mm(lctx, ctx, split_u, cur);
                 auto gate_cur = llm_build_lora_mm(lctx, ctx, split_g, cur);
                 cur = ggml_swiglu_oai(ctx, gate_cur, up_cur, 1.702f, 7.0f);
                 cb(cur, "ffn_swiglu_oai", il_cb);
             }
-            cur = llm_build_lora_mm(lctx, ctx, split_d, cur);
+            cur = llm_build_lora_mm(lctx, ctx, split_d, cur, llm_build_ffn_prec(lctx.model));
             cb(cur, "ffn_down", il_cb);
-            if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-                // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-                ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-            }
             if (cur->ne[1] > 32 && lctx.cparams.reduce_type != GGML_TYPE_F32) {
                 cur = ggml_cast(ctx, cur, lctx.cparams.reduce_type);
             }
@@ -1603,9 +1652,9 @@ ggml_tensor * llm_build_context::llm_build_ffn(
         cur = ggml_cast(ctx, cur, GGML_TYPE_F32);
     }
 
-    // the fused up/gate op consumes the activation as-is; Hadamard-folded (Prism) weights need
-    // their activation transform, which is only applied by llm_build_lora_mm -> keep them separate
-    if (lctx.cparams.fused_up_gate &&
+    // the fused up/gate op consumes the activation as-is, so apply the Hadamard transform for
+    // Hadamard-folded (Prism) up/gate weights before it
+    if (lctx.cparams.fused_up_gate && !lctx.model.nt_exact_cols(up) && !lctx.model.nt_exact_cols(gate) &&
         up && gate && can_fuse_up_gate(up, gate) && up->type != GGML_TYPE_PQ2_0 && up->type != GGML_TYPE_PQ2_0_R8 &&
         up->type != GGML_TYPE_PTQ1_0 && up->type != GGML_TYPE_PTQ1_0_R8 &&
         !up_b && !up_s && !gate_b && !gate_s && type_gate == LLM_FFN_PAR &&
@@ -1630,15 +1679,8 @@ ggml_tensor * llm_build_context::llm_build_ffn(
             *(float *)(cur->op_params + 2) = lctx.model.hparams.situ_beta;
             *(float *)(cur->op_params + 3) = lctx.model.hparams.situ_linear_beta;
             if (down) {
-                if (auto hadamard_d = lctx.model.hadamard_rotation(down); hadamard_d != nullptr) {
-                    cur = llm_build_hadamard_rotate(ctx, cur, *hadamard_d, false, true);
-                }
-                cur = llm_build_lora_mm(lctx, ctx, down, cur);
+                cur = llm_build_lora_mm(lctx, ctx, down, cur, llm_build_ffn_prec(lctx.model));
                 cb(cur, "ffn_down", il);
-                if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-                    // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-                    ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-                }
             }
             if (down_b) {
                 cur = ggml_add(ctx, cur, down_b);
@@ -1790,11 +1832,7 @@ ggml_tensor * llm_build_context::llm_build_ffn(
     }
 
     if (down) {
-        cur = llm_build_lora_mm(lctx, ctx, down, cur);
-        if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-            // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-            ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-        }
+        cur = llm_build_lora_mm(lctx, ctx, down, cur, llm_build_ffn_prec(lctx.model));
     }
 
     if (down_b) {
@@ -1976,7 +2014,8 @@ llm_expert_gating_func_type   gating_op,
     }
 
     auto cache_lookup = llama_moe_cache_graph_detail::lookup(ctx, lctx, cb, il, n_tokens,
-            n_expert_used, selected_experts, up_gate_exps, up_exps, gate_exps, down_exps);
+            n_expert_used, selected_experts, up_gate_exps, up_exps, gate_exps, down_exps,
+            /*allow_direct=*/ !(up_gate_exps_b || up_exps_b || gate_exps_b || down_exps_b));
     ggml_tensor * cache_ids = cache_lookup.cache_ids;
     ggml_tensor * cached_up_gate = cache_lookup.cached_up_gate;
     ggml_tensor * cached_up = cache_lookup.cached_up;
@@ -2017,6 +2056,33 @@ llm_expert_gating_func_type   gating_op,
         *((float *)(op->op_params + 3)) = lctx.model.hparams.situ_linear_beta;
         if (lctx.cparams.force_experts_offload_device) {
             op->op_params[11] = lctx.model.default_layer_device[il] + 1;
+        }
+    };
+    const bool nt_experts = lctx.model.nt_exact_cols(up_exps) || lctx.model.nt_exact_cols(gate_exps) || lctx.model.nt_exact_cols(up_gate_exps);
+    if (nt_experts) {
+        const bool nt_pair = up_gate_exps ? lctx.model.nt_exact_cols(up_gate_exps) != nullptr :
+            up_exps && gate_exps && lctx.model.nt_exact_cols(up_exps) && lctx.model.nt_exact_cols(gate_exps) &&
+            up_exps->type == gate_exps->type && ggml_are_same_shape(up_exps, gate_exps);
+        can_use_fmoe = can_use_fmoe && nt_pair && type_op != LLM_FFN_SWIGLU_OAI && !share_ids_ready && lctx.lora_adapters.empty() &&
+            !up_gate_exps_b && !up_exps_b && !gate_exps_b;
+    }
+    auto nt_attach_exact_cols = [&](ggml_tensor * op, bool cached) {
+        if (!nt_experts) return;
+        auto exact_cols = [&](ggml_tensor * w) {
+            auto ex = llm_nt_exact_cols(ctx, lctx.model, w);
+            if (cached) {
+                ex.cols = lctx.moe_cache->get_experts(ex.cols);
+                ex.vals = lctx.moe_cache->get_experts(ex.vals);
+                GGML_ASSERT(ex.cols && ex.vals && "NT exact columns are missing from the expert cache");
+            }
+            return ex;
+        };
+        if (up_gate_exps) {
+            auto ex = exact_cols(up_gate_exps);
+            ggml_moe_up_gate_set_exact_cols(op, ex.cols, ex.vals, nullptr, nullptr);
+        } else {
+            auto exu = exact_cols(up_exps), exg = exact_cols(gate_exps);
+            ggml_moe_up_gate_set_exact_cols(op, exu.cols, exu.vals, exg.cols, exg.vals);
         }
     };
 
@@ -2234,8 +2300,12 @@ llm_expert_gating_func_type   gating_op,
         // (below, once the mixed path is supported), so the scheduler can copy the CPU inputs early
         // and the CPU experts run while the GPU computes the cached ones.
         const bool overlap = cache_lookup.overlap && graph && !gpu_ops.empty();
-        if (overlap) llm_moe_cache_detail::mark_share_split_start(gpu_ops.front());
-        ggml_tensor * experts = overlap ? ggml_add(ctx, gpu_down, cpu_down) : ggml_add(ctx, cpu_down, gpu_down);
+        // Direct ids: the marked GPU lookup already opens the cached-expert split; marking its first op
+        // would split it off again. The GPU side must come first in any case, since the CPU lookup reads a
+        // host map that the GPU lookup's copy writes.
+        const bool direct = cache_lookup.direct;
+        if (overlap && !direct) llm_moe_cache_detail::mark_share_split_start(gpu_ops.front());
+        ggml_tensor * experts = (overlap || direct) ? ggml_add(ctx, gpu_down, cpu_down) : ggml_add(ctx, cpu_down, gpu_down);
         supported &= placement.force_op(gpu_backend, experts, gpu_ops);
 
         if (down_exps_s && !lctx.cparams.fused_mmad) {
@@ -2269,12 +2339,17 @@ llm_expert_gating_func_type   gating_op,
         supported &= placement.force_op(gpu_backend, result, gpu_ops);
         supported &= placement.supports_all(gpu_backend, cpu_backend);
         if (supported) {
-            if (overlap) {
+            if (overlap && !direct) {
                 // CPU map first = split boundary
                 ggml_build_forward_expand(graph, share_cpu_ids);
                 ggml_build_forward_expand(graph, share_gpu_ids);
-                ggml_build_forward_expand(graph, share_cpu_bias_ids);
-                ggml_build_forward_expand(graph, share_gpu_bias_ids);
+                // The bias-map lookups only feed ggml_add_id of expert biases. Without biases they are dead
+                // work, but each one still costs its own split (map copy + stream sync + graph launch).
+                const bool has_exp_bias = up_gate_exps_b || up_exps_b || gate_exps_b || down_exps_b;
+                if (has_exp_bias) {
+                    ggml_build_forward_expand(graph, share_cpu_bias_ids);
+                    ggml_build_forward_expand(graph, share_gpu_bias_ids);
+                }
             }
             cb(gpu_par, "ffn_moe_gate_par_gpu", il);
             cb(cpu_par, "ffn_moe_gate_par_cpu", il);
@@ -2282,6 +2357,14 @@ llm_expert_gating_func_type   gating_op,
             cb(cpu_down, "ffn_moe_down_cpu", il);
             cb(experts, "ffn_moe_down_merged", il);
             cb(result, "ffn_moe_cpu_share_out", il);
+            if (overlap && llm_moe_cache_detail::overlap_extra()) {
+                // Shared expert inside the overlap window: expand the cached GPU experts first (they open the
+                // marked split), then the independent extra work, so both run on the GPU while the CPU
+                // computes its experts. The merge still waits for the CPU result; the caller's add is unchanged.
+                ggml_build_forward_expand(graph, gpu_down);
+                ggml_build_forward_expand(graph, llm_moe_cache_detail::overlap_extra());
+                llm_moe_cache_detail::overlap_extra() = nullptr;
+            }
             return result;
         }
         if (!cache_ids) cached_up_gate = cached_up = cached_gate = cached_down = nullptr;
@@ -2314,6 +2397,7 @@ llm_expert_gating_func_type   gating_op,
         if (lctx.cparams.force_experts_offload_device) {
             par->op_params[11] = lctx.model.default_layer_device[il]+1;
         }
+        nt_attach_exact_cols(par, cached_up_gate != nullptr);
     } else {
     if (up_gate_exps) {
         GGML_ASSERT(!cache_ids || cached_up_gate);
@@ -2414,6 +2498,7 @@ llm_expert_gating_func_type   gating_op,
             if (lctx.cparams.force_experts_offload_device) {
                 par->op_params[11] = lctx.model.default_layer_device[il]+1;
             }
+            nt_attach_exact_cols(par, cached_up != nullptr);
             up_gate_done = true;
         }
     }
@@ -3058,11 +3143,7 @@ static ggml_tensor * llm_build_kqv(
     ggml_build_forward_expand(graph, cur);
 
     if (wo) {
-        cur = llm_build_context::llm_build_lora_mm(lctx, ctx, wo, cur);
-        if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-            // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-            ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-        }
+        cur = llm_build_context::llm_build_lora_mm(lctx, ctx, wo, cur, llm_build_ffn_prec(lctx.model));
     }
 
     if (wo_b) {
@@ -3502,6 +3583,31 @@ struct ggml_cgraph * llm_build_context::llama_build_graph_dflash_kv_cache(llama_
     return result;
 }
 
+static void llm_check_nt_exact_cols(const llama_model & model, const ggml_cgraph * gf) {
+    if (model.nt_exact_map.empty()) return;
+    std::unordered_set<const ggml_tensor *> corrected;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        if (gf->nodes[i]->op == GGML_OP_ADD_EXACT_COLS) corrected.insert(gf->nodes[i]->src[0]);
+    }
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const ggml_tensor * node = gf->nodes[i];
+        if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) continue;
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * src = node->src[j];
+            if (!src) continue;
+            const ggml_tensor * base = src;
+            while (base->view_src) base = base->view_src;
+            if (base->op != GGML_OP_NONE || !model.nt_exact_cols(base)) continue;
+            const bool ok = model.nt_exact_cols(src) && ((j == 0 && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && corrected.count(node)) ||
+                    (j < 2 && node->op == GGML_OP_MOE_FUSED_UP_GATE && node->src[6]));
+            if (!ok) {
+                GGML_ABORT("%s: %s has NT exact columns, but %s (%s) uses it without them", __func__, ggml_get_name(base),
+                        ggml_get_name(node), ggml_op_name(node->op));
+            }
+        }
+    }
+}
+
 ggml_cgraph * llm_build_context::llama_build_graph(
          llama_context & lctx,
      const llama_batch & batch,
@@ -3615,6 +3721,10 @@ ggml_cgraph * llm_build_context::llama_build_graph(
         case LLM_ARCH_INKLING2_LOOP:
             {
                 result = llm.build_inkling2_loop();
+            } break;
+        case LLM_ARCH_DORY:
+            {
+                result = llm.build_dory();
             } break;
         case LLM_ARCH_BLOOM:
             {
@@ -3895,6 +4005,10 @@ ggml_cgraph * llm_build_context::llama_build_graph(
             {
                 result = llm.build_bailingmoe3();
             } break;
+        case LLM_ARCH_KIMI_K3:
+            {
+                result = llm.build_kimi_k3();
+            } break;
         case LLM_ARCH_GLM5NEXT:
             {
                 result = llm.build_glm5next();
@@ -3971,6 +4085,8 @@ ggml_cgraph * llm_build_context::llama_build_graph(
         (lctx.model.hparams.nextn_predict_layers > 0 || lctx.model.mtp))) {
         result = llm.append_pooling(result);
     }
+
+    llm_check_nt_exact_cols(lctx.model, result);
 
     llm.free();
 
@@ -4288,11 +4404,7 @@ ggml_tensor * llm_build_context::build_std_attention(ggml_cgraph * gf, ggml_tens
                     }
                 }
 
-                cur = llm_build_lora_mm(lctx, ctx0, split_wo, cur);
-                if (lctx.model.arch == LLM_ARCH_GLM4 || lctx.model.arch == LLM_ARCH_GLM4_MOE) {
-                    // GLM4 and GLM4_MOE seem to have numerical issues with half-precision accumulators
-                    ggml_mul_mat_set_prec(cur, GGML_PREC_F32);
-                }
+                cur = llm_build_lora_mm(lctx, ctx0, split_wo, cur, llm_build_ffn_prec(lctx.model));
                 cb(cur, "kqv_wo", il_cb);
                 if (!output_bias_added && bo) {
                     cur = ggml_add(ctx0, cur, bo->splits[id]);

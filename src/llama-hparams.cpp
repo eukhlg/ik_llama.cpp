@@ -10,7 +10,7 @@
 #include <limits>
 #include <map>
 
-#define LLAMA_MAX_EXPERTS 512  // Qwen3 Next
+#define LLAMA_MAX_EXPERTS 1024
 
 static const std::map<llama_rope_scaling_type, const char *> LLAMA_ROPE_SCALING_TYPES = {
     { LLAMA_ROPE_SCALING_TYPE_NONE,   "none"   },
@@ -382,6 +382,86 @@ void llm_load_hparams(
                     case 22: model.type = e_model::MODEL_3B; break;
                     default: model.type = e_model::MODEL_UNKNOWN;
                 }
+            } break;
+        case LLM_ARCH_DORY:
+            {
+                // Dory is a looped nGPT stack: physical modules alternate attention (even) and
+                // MLP (odd); the recurrent group shares weights across passes but owns a KV slot
+                // per visit. It has no LayerNorm/RMSNorm, so the eps hparams carry the nGPT fold
+                // constants init_std and alpha_init instead.
+                ml.get_key("dory.init_std",   hparams.f_norm_eps);
+                ml.get_key("dory.alpha_init", hparams.f_norm_rms_eps);
+                if (!(hparams.f_norm_eps > 0.0f)) {
+                    throw std::runtime_error("dory: init_std must be > 0");
+                }
+
+                uint32_t n_input = 0, n_recurrent = 0, n_output = 0;
+                ml.get_key("dory.input_layer_count",     n_input);
+                ml.get_key("dory.recurrent_layer_count", n_recurrent);
+                ml.get_key("dory.output_layer_count",    n_output);
+                ml.get_key("dory.num_loops",             hparams.n_loops);
+
+                // sliding modules use freq_base_2; full-attention modules use freq_base
+                ml.get_key("dory.rope.freq_base_2", hparams.rope_freq_base_train_swa, false);
+                hparams.rope_freq_scale_train_swa = hparams.rope_freq_scale_train;
+                ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa);
+                if (hparams.n_swa == 0) {
+                    throw std::runtime_error("dory: sliding_window must be > 0");
+                }
+
+                const uint32_t n_phys = hparams.n_layer; // block_count counts physical modules
+                if (hparams.n_loops < 1 || n_input == 0 || n_recurrent == 0 ||
+                        n_input + n_recurrent + n_output != n_phys || n_phys % 2 != 0) {
+                    throw std::runtime_error("dory: invalid input/recurrent/output module counts");
+                }
+                hparams.loop_start = n_input;
+                hparams.loop_end   = n_input + n_recurrent;
+
+                // layer_pattern: one char per attention module ('S' sliding, '*' full, '-' MLP),
+                // mapped to even physical indices.
+                std::string pattern;
+                ml.get_key("dory.layer_pattern", pattern, false);
+                const uint32_t n_attn = n_phys / 2;
+                if (!pattern.empty()) {
+                    std::vector<char> entries;
+                    for (char c : pattern) {
+                        if (c != '-') {
+                            entries.push_back(c);
+                        }
+                    }
+                    if (entries.size() != n_attn) {
+                        throw std::runtime_error("dory: layer_pattern length mismatch");
+                    }
+                    for (uint32_t ia = 0; ia < n_attn; ++ia) {
+                        if (entries[ia] != 'S' && entries[ia] != '*') {
+                            throw std::runtime_error("dory: layer_pattern entries must be 'S' or '*'");
+                        }
+                        hparams.swa_layers[2*ia] = entries[ia] == 'S' ? 1 : 0;
+                    }
+                } else {
+                    // default: full attention on every fourth attention module
+                    for (uint32_t ia = 0; ia < n_attn; ++ia) {
+                        hparams.swa_layers[2*ia] = ia % 4 == 3 ? 0 : 1;
+                    }
+                }
+                bool any_swa = false;
+                for (uint32_t i = 0; i < n_phys; ++i) {
+                    any_swa |= hparams.swa_layers[i] != 0;
+                }
+                if (!any_swa) {
+                    throw std::runtime_error("dory: no sliding-window module");
+                }
+
+                // expand loop passes into KV cache slots; weights remain shared
+                const uint64_t slots = (uint64_t) n_phys + (uint64_t) (hparams.n_loops - 1) * n_recurrent;
+                if (slots > LLAMA_MAX_LAYERS) {
+                    throw std::runtime_error("dory: cache slots exceed LLAMA_MAX_LAYERS");
+                }
+                hparams.n_layer_phys = n_phys;
+                hparams.n_layer_all  = (uint32_t) slots;
+                hparams.skip_loop_final_norm = true; // Dory applies its own L2Norm between passes
+
+                model.type = n_phys == 72 ? e_model::MODEL_4B : e_model::MODEL_UNKNOWN;
             } break;
         case LLM_ARCH_INKLING2_LOOP:
             {
@@ -1678,6 +1758,10 @@ void llm_load_hparams(
 
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 
+                for (uint32_t i = 0; i < hparams.n_layer; ++i) {
+                    hparams.recurrent_layer_arr[i] = true;
+                }
+
                 switch (hparams.n_layer) {
                     case 24:
                         switch (hparams.n_embd) {
@@ -2278,6 +2362,27 @@ void llm_load_hparams(
 
                 for (uint32_t il = 0; il < hparams.n_layer; ++il) {
                     hparams.recurrent_layer_arr[il] = hparams.n_head_kv_arr[il] == 0;
+                }
+
+                // bailingmoe3_loop: same tensors/layout, metadata prefix differs.
+                if (ml.get_arch_name() == "bailingmoe3_loop") {
+                    ml.get_key(LLM_KV_LOOP_DOT_START, hparams.loop_start);
+                    ml.get_key(LLM_KV_LOOP_DOT_END,   hparams.loop_end);
+                    ml.get_key(LLM_KV_LOOP_COUNT,     hparams.n_loops);
+                    ml.get_key(LLM_KV_LOOP_GATE_RANK, hparams.loop_gate_rank);
+
+                    const uint64_t core = hparams.loop_end > hparams.loop_start
+                        ? hparams.loop_end - hparams.loop_start : 0;
+                    const uint64_t slots = hparams.n_layer + (hparams.n_loops > 1 ? hparams.n_loops - 1 : 0) * core;
+                    if (hparams.n_loops < 2 || core == 0 || hparams.loop_end > hparams.n_layer ||
+                            hparams.loop_gate_rank == 0 || slots > LLAMA_MAX_LAYERS) {
+                        throw std::runtime_error(format(
+                                "bailingmoe3_loop: invalid loop core [%u, %u) with %u passes and gate rank %u for %u layers",
+                                hparams.loop_start, hparams.loop_end, hparams.n_loops,
+                                hparams.loop_gate_rank, hparams.n_layer));
+                    }
+                    hparams.n_layer_phys = hparams.n_layer;
+                    hparams.n_layer_all  = (uint32_t) slots;
                 }
 
                 model.type = e_model::MODEL_UNKNOWN;
@@ -3125,6 +3230,61 @@ void llm_load_hparams(
                     }
                     validate_dflash_hparams(hparams, model.arch);
                 }
+            } break;
+        case LLM_ARCH_KIMI_K3:
+            {
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+                ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,          hparams.n_embd_head_k_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_VALUE_LENGTH_MLA,        hparams.n_embd_head_v_mla_impl);
+                ml.get_key(LLM_KV_ATTENTION_Q_LORA_RANK,             hparams.n_lora_q, false);
+                ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK,            hparams.n_lora_kv);
+                ml.get_key(LLM_KV_SSM_CONV_KERNEL,                   hparams.ssm_d_conv);
+                ml.get_key(LLM_KV_KDA_HEAD_DIM,                      hparams.ssm_d_state);
+                ml.get_key(LLM_KV_KDA_GATE_LOWER_BOUND,              hparams.kda_gate_lower_bound, false);
+                if (hparams.kda_gate_lower_bound == 0.0f) {
+                    hparams.kda_gate_lower_bound = -INFINITY;
+                }
+
+                uint32_t n_kda_head = 0;
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    hparams.recurrent_layer_arr[il] = hparams.n_head_kv_arr[il] == 0;
+                    if (hparams.recurrent_layer_arr[il]) {
+                        n_kda_head = hparams.n_head_arr[il];
+                    }
+                }
+
+                ml.get_key(LLM_KV_SSM_INNER_SIZE,     hparams.ssm_d_inner, false);
+                ml.get_key(LLM_KV_SSM_TIME_STEP_RANK, hparams.ssm_dt_rank, false);
+
+                if (hparams.ssm_dt_rank == 0) {
+                    hparams.ssm_dt_rank = n_kda_head;
+                }
+                hparams.ssm_n_group = n_kda_head;
+                if (hparams.ssm_d_inner == 0) {
+                    hparams.ssm_d_inner = hparams.ssm_d_state * hparams.ssm_dt_rank;
+                }
+                GGML_ASSERT(hparams.ssm_d_state > 0 && hparams.ssm_d_conv > 0);
+                GGML_ASSERT(hparams.ssm_d_inner % hparams.ssm_dt_rank == 0);
+
+                ml.get_key(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,               hparams.n_ff_exp);
+                ml.get_key(LLM_KV_EXPERT_SHARED_COUNT,               hparams.n_expert_shared);
+                ml.get_key(LLM_KV_LEADING_DENSE_BLOCK_COUNT,         hparams.n_layer_dense_lead, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_SCALE,              hparams.expert_weights_scale, false);
+                ml.get_key(LLM_KV_EXPERT_WEIGHTS_NORM,               hparams.expert_weights_norm, false);
+                ml.get_key(LLM_KV_EXPERT_GATING_FUNC,                hparams.expert_gating_func);
+                ml.get_key(LLM_KV_EXPERT_LATENT_LENGTH,              hparams.moe_latent_size, false);
+
+                ml.get_key(LLM_KV_ATTN_RES_BLOCK_SIZE,               hparams.attn_res_block_size);
+                ml.get_key(LLM_KV_ACTIVATION_SITU_BETA,              hparams.situ_beta);
+                ml.get_key(LLM_KV_ACTIVATION_SITU_LINEAR_BETA,       hparams.situ_linear_beta);
+
+                for (uint32_t il = 0; il < hparams.n_layer; ++il) {
+                    if (!hparams.recurrent_layer_arr[il]) {
+                        hparams.n_head_kv_arr[il] = 1;
+                    }
+                }
+
+                model.type = e_model::MODEL_UNKNOWN;
             } break;
         case LLM_ARCH_GLM5NEXT:
             {

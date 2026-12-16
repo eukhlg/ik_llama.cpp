@@ -386,6 +386,13 @@ struct llama_layer {
     struct ggml_tensor * ffn_gate_tid2eid = nullptr;
 
     struct ggml_tensor * loop_msg_query = nullptr;
+    // two-site cross-pass adapter: attention and FFN gates
+    struct ggml_tensor * loop_attn_ctrl_down   = nullptr;
+    struct ggml_tensor * loop_attn_ctrl_forget = nullptr;
+    struct ggml_tensor * loop_attn_ctrl_gain   = nullptr;
+    struct ggml_tensor * loop_ffn_ctrl_down    = nullptr;
+    struct ggml_tensor * loop_ffn_ctrl_forget  = nullptr;
+    struct ggml_tensor * loop_ffn_ctrl_gain    = nullptr;
     std::array<struct ggml_tensor *, 4> loop_ctrl_down = {};
     std::array<struct ggml_tensor *, 4> loop_ctrl_forget = {};
     std::array<struct ggml_tensor *, 4> loop_ctrl_gain = {};
@@ -429,6 +436,13 @@ struct llama_layer {
     // mamba bias
     struct ggml_tensor * ssm_conv1d_b = nullptr;
     struct ggml_tensor * ssm_dt_b = nullptr;
+
+    struct ggml_tensor * ssm_o_norm      = nullptr;
+    struct ggml_tensor * attn_res_score  = nullptr;
+    struct ggml_tensor * ffn_res_score   = nullptr;
+    struct ggml_tensor * ffn_routed_up   = nullptr;
+    struct ggml_tensor * ffn_routed_down = nullptr;
+    struct ggml_tensor * ffn_routed_norm = nullptr;
 
     // DSA (deepseek sparse attention)
     struct ggml_tensor * indexer_k_norm   = nullptr;
@@ -504,6 +518,13 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_scale = nullptr;
     struct ggml_tensor * out_scale = nullptr; // gemma4 layer output scale
 
+    // Dory (looped nGPT): learned per-channel scales and residual interpolation rates;
+    // attn_qk_scale / attn_gate_scale carry the folded constant nGPT rescale (F32) after load
+    struct ggml_tensor * attn_qk_scale    = nullptr; // sqk' = (sqk * sqk_scale)^2
+    struct ggml_tensor * attn_gate_scale  = nullptr; // s_gate' = (s_gate * s_gate_scale)^2
+    struct ggml_tensor * attn_resid_alpha = nullptr;
+    struct ggml_tensor * ffn_resid_alpha  = nullptr;
+
     llama_split_tensor split_out_scale;
 
     struct llama_layer_nextn nextn;
@@ -576,6 +597,20 @@ struct llama_model {
     llama_hparams hparams = {};
     llama_vocab   vocab;
 
+    struct nt_exact {
+        ggml_tensor * cols = nullptr;
+        ggml_tensor * vals = nullptr;
+        llama_split_tensor split_cols;
+        llama_split_tensor split_vals;
+    };
+    std::unordered_map<const struct ggml_tensor *, nt_exact> nt_exact_map;
+    const nt_exact * nt_exact_cols(const struct ggml_tensor * t) const {
+        if (!t || nt_exact_map.empty()) return nullptr;
+        while (t->view_src && t->view_offs == 0 && ggml_are_same_shape(t, t->view_src)) t = t->view_src;
+        auto it = nt_exact_map.find(t);
+        return it == nt_exact_map.end() ? nullptr : &it->second;
+    }
+
     // Prism ternary Hadamard rotations, keyed by GGUF weight name (empty for other models)
     std::unordered_map<std::string, llama_hadamard_transform> hadamard_map;
     const llama_hadamard_transform * hadamard_rotation(const struct ggml_tensor * t) const;
@@ -606,9 +641,11 @@ struct llama_model {
     struct ggml_tensor * dspark_conf_proj_b = nullptr;
 
     struct ggml_tensor * output_norm;
+    struct ggml_tensor * output_res_score;
     struct ggml_tensor * output_norm_b;
     struct ggml_tensor * output;
     struct ggml_tensor * output_b;
+    struct ggml_tensor * output_s = nullptr; // Dory: raw per-vocab logit scale
     struct ggml_tensor * output_res_query = nullptr;
     struct ggml_tensor * loop_res_query = nullptr;
     struct ggml_tensor * loop_kv_res_query = nullptr;
@@ -737,12 +774,18 @@ struct llama_model {
 
     // Set by llm_apply_khad_pretransform once H is folded into wv_b/kv_b_pp.
     bool khad_pretransformed = false;
+    bool defer_ple_copies = false;
+
+    bool up_gate_repacked = false;
 
     ~llama_model();
 
     size_t max_nodes(int n_tokens) const {
         auto n_tensors = tensors_by_name.size();
         if (split_mode == LLAMA_SPLIT_MODE_GRAPH && !devices.empty()) n_tensors *= devices.size();
+        if (arch == LLM_ARCH_KIMI_K3) {
+            return std::max<size_t>(n_tokens * 160, 64u * n_tensors);
+        }
         if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_GLM5NEXT) {
             return std::max<size_t>(n_tokens * 40, 32u * n_tensors);
         }
@@ -759,7 +802,20 @@ struct llama_model {
     }
 
     bool is_mla_model() const {
-        return arch == LLM_ARCH_DEEPSEEK2 || arch == LLM_ARCH_GLM_DSA || arch == LLM_ARCH_MISTRAL4 || arch == LLM_ARCH_BAILINGMOE3 || arch == LLM_ARCH_GLM5NEXT || arch == LLM_ARCH_RAON1 || arch == LLM_ARCH_RAON1_NANO || arch == LLM_ARCH_XING4_0;
+        switch (arch) {
+            case LLM_ARCH_DEEPSEEK2:
+            case LLM_ARCH_GLM_DSA:
+            case LLM_ARCH_MISTRAL4:
+            case LLM_ARCH_BAILINGMOE3:
+            case LLM_ARCH_GLM5NEXT:
+            case LLM_ARCH_RAON1:
+            case LLM_ARCH_RAON1_NANO:
+            case LLM_ARCH_XING4_0:
+            case LLM_ARCH_KIMI_K3:
+                return true;
+            default:
+                return false;
+        }
     }
 
     float swiglu_limit(uint32_t il, bool shared) const {
@@ -799,6 +855,7 @@ struct llama_model {
             || arch == LLM_ARCH_MAPLE     || arch == LLM_ARCH_FLINT
             || arch == LLM_ARCH_RICURSIVE
             || arch == LLM_ARCH_INKLING2_LOOP
+            || arch == LLM_ARCH_DORY
             || supports_dflash_swa_compress() ;
     }
 

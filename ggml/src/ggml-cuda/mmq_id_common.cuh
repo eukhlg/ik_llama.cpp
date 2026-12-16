@@ -105,6 +105,9 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_IQ4_KS:
         case GGML_TYPE_IQ4_KS_R4:
         case GGML_TYPE_IQ4_KS_R16:
+        case GGML_TYPE_IQ3_KS_R16:
+        case GGML_TYPE_IQ4_NT:
+        case GGML_TYPE_IQ3_NT:
         case GGML_TYPE_IQ5_KS_R16:
         case GGML_TYPE_IQ4_K:
         case GGML_TYPE_IQ4_K_R4:
@@ -433,6 +436,9 @@ static constexpr __host__ __device__ tile_x_sizes mmq_get_dp4a_tile_x_sizes(ggml
         case GGML_TYPE_IQ4_KS  : return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ4_KS_R4: return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ4_KS_R16: return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_IQ3_KS_R16: return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_IQ4_NT  : return MMQ_DP4A_TXS_Q8_0;
+        case GGML_TYPE_IQ3_NT  : return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ5_KS_R16: return MMQ_DP4A_TXS_Q8_0;
         case GGML_TYPE_IQ4_K   : return MMQ_DP4A_TXS_Q8_0_16;
         case GGML_TYPE_IQ4_K_R4: return MMQ_DP4A_TXS_Q8_0_16;
@@ -519,6 +525,9 @@ static constexpr __host__ __device__ int mmq_get_mma_tile_x_k(ggml_type type) {
         case GGML_TYPE_IQ4_KS  : return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_IQ4_KS_R4: return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_IQ4_KS_R16: return MMQ_MMA_TILE_X_K_Q8_0;
+        case GGML_TYPE_IQ3_KS_R16: return MMQ_MMA_TILE_X_K_Q8_0;
+        case GGML_TYPE_IQ4_NT  : return MMQ_MMA_TILE_X_K_Q8_0;
+        case GGML_TYPE_IQ3_NT  : return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_IQ5_KS_R16: return MMQ_MMA_TILE_X_K_Q8_0;
         case GGML_TYPE_IQ4_K   : return MMQ_MMA_TILE_X_K_Q3_K;
         case GGML_TYPE_IQ4_K_R4: return MMQ_MMA_TILE_X_K_Q3_K;
@@ -3152,20 +3161,19 @@ template <int mmq_y, bool need_check> static __device__ __forceinline__ void loa
 
         const block_iq2_s * bxi = (const block_iq2_s *)(x + i*stride) + kbx0;
 
-        const int       qs_packed = get_int_b2(bxi->qs, kqsx);
-        const uint8_t * qs        = (const uint8_t *) &qs_packed;
+        const uint32_t qs_packed = get_int_b2(bxi->qs, kqsx);
 
         const int qh = bxi->qh[kqsx];
 
-        const int       signs_packed_32 = get_int_b2(bxi->qs, QK_K/32 + kqsx);
-        const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
+        const uint32_t signs_packed_32 = get_int_b2(bxi->qs, QK_K/32 + kqsx);
 
 #pragma unroll
         for (int l = 0; l < QR2_S; ++l) {
-            const int * grid_pos = (const int *)(iq2s_grid + (qs[l] | ((qh << (8-2*l)) & 0x300)));
+            const int * grid_pos = (const int *)(iq2s_grid + (((qs_packed >> (8*l)) & 0xFF) | ((qh << (8-2*l)) & 0x300)));
 
-            const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
+            const uint32_t signs_l = signs_packed_32 >> (8*l);
+            const int signs0 = __vcmpne4(((signs_l & 0x03) << 7) | ((signs_l & 0x0C) << 21), 0x00000000);
+            const int signs1 = __vcmpne4(((signs_l & 0x30) << 3) | ((signs_l & 0xC0) << 17), 0x00000000);
 
             const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
             const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
@@ -3218,20 +3226,19 @@ template <int mmq_y, bool need_check> static __device__ __forceinline__ void loa
         const half2 r1 = __float2half2_rn(ls1*rl);
         const half2 r2 = __float2half2_rn(ls2*rl);
 
-        const int       qs_packed = get_int_b2(bxi->qs, kqsx);
-        const uint8_t * qs        = (const uint8_t *) &qs_packed;
+        const uint32_t qs_packed = get_int_b2(bxi->qs, kqsx);
 
         const int qh = bxi->qh[kqsx];
 
-        const int       signs_packed_32 = get_int_b2(bxi->qs, QK_K/32 + kqsx);
-        const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
+        const uint32_t signs_packed_32 = get_int_b2(bxi->qs, QK_K/32 + kqsx);
 
 #pragma unroll
         for (int l = 0; l < QR2_S; ++l) {
-            const int * grid_pos = (const int *)(iq2s_grid + (qs[l] | ((qh << (8-2*l)) & 0x300)));
+            const int * grid_pos = (const int *)(iq2s_grid + (((qs_packed >> (8*l)) & 0xFF) | ((qh << (8-2*l)) & 0x300)));
 
-            const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
+            const uint32_t signs_l = signs_packed_32 >> (8*l);
+            const int signs0 = __vcmpne4(((signs_l & 0x03) << 7) | ((signs_l & 0x0C) << 21), 0x00000000);
+            const int signs1 = __vcmpne4(((signs_l & 0x30) << 3) | ((signs_l & 0xC0) << 17), 0x00000000);
 
             const int grid_l = __vsub4(grid_pos[0] ^ signs0, signs0);
             const int grid_h = __vsub4(grid_pos[1] ^ signs1, signs1);
@@ -3398,22 +3405,24 @@ template <int mmq_y, bool need_check> static __device__ __forceinline__ void loa
 
         const block_iq3_s * bxi = (const block_iq3_s *)(x + i*stride) + kbx0;
 
-        const int2      qs_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
-        const uint8_t * qs        = (const uint8_t *) &qs_packed;
+        const uint32_t qs_packed_0 = get_int_b2(bxi->qs, 2*kqsx+0);
+        const uint32_t qs_packed_1 = get_int_b2(bxi->qs, 2*kqsx+1);
 
         const int qh = bxi->qh[kqsx];
 
-        const int       signs_packed_32 = get_int_b2(bxi->signs, kqsx);
-        const uint8_t * signs_packed_8  = (const uint8_t *) &signs_packed_32;
+        const uint32_t signs_packed_32 = get_int_b2(bxi->signs, kqsx);
 
 #pragma unroll
         for (int l = 0; l < QR3_S; ++l) {
+            const uint32_t qs_l  = l < 2 ? qs_packed_0 : qs_packed_1;
+            const int      shift = 16*(l & 1);
             const int2 grid_pos = make_int2(
-                iq3s_grid[qs[2*l+0] | ((qh << (8 - 2*l)) & 0x100)],
-                iq3s_grid[qs[2*l+1] | ((qh << (7 - 2*l)) & 0x100)]);
+                iq3s_grid[((qs_l >> (shift + 0)) & 0xFF) | ((qh << (8 - 2*l)) & 0x100)],
+                iq3s_grid[((qs_l >> (shift + 8)) & 0xFF) | ((qh << (7 - 2*l)) & 0x100)]);
 
-            const int signs0 = __vcmpne4(((signs_packed_8[l] & 0x03) << 7) | ((signs_packed_8[l] & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((signs_packed_8[l] & 0x30) << 3) | ((signs_packed_8[l] & 0xC0) << 17), 0x00000000);
+            const uint32_t signs_l = signs_packed_32 >> (8*l);
+            const int signs0 = __vcmpne4(((signs_l & 0x03) << 7) | ((signs_l & 0x0C) << 21), 0x00000000);
+            const int signs1 = __vcmpne4(((signs_l & 0x30) << 3) | ((signs_l & 0xC0) << 17), 0x00000000);
 
             const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
             const int grid_h = __vsub4(grid_pos.y ^ signs1, signs1);
@@ -3465,14 +3474,13 @@ template <int mmq_y, bool need_check> static __device__ __forceinline__ void loa
 
         const block_iq1_s * bxi = (const block_iq1_s *)(x + i*stride) + kbx0;
 
-        const int       qs_packed = get_int_b2(bxi->qs, kqsx);
-        const uint8_t * qs        = (const uint8_t *) &qs_packed;
+        const uint32_t qs_packed = get_int_b2(bxi->qs, kqsx);
 
         const int qh = bxi->qh[kqsx];
 
     #pragma unroll
         for (int l = 0; l < QR1_S/2; ++l) {
-            const int grid = iq1s_grid_gpu[qs[l] | (((qh >> (3*l)) & 0x07) << 8)];
+            const int grid = iq1s_grid_gpu[((qs_packed >> (8*l)) & 0xFF) | (((qh >> (3*l)) & 0x07) << 8)];
 
             const int grid0 = (grid >> 0) & 0x0F0F0F0F;
             const int grid1 = (grid >> 4) & 0x0F0F0F0F;
@@ -4773,6 +4781,9 @@ extern DECL_MMQ_CASE(GGML_TYPE_IQ2_KT);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ3_KT);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ4_KT);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ4_KS_R16);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ3_KS_R16);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ4_NT);
+extern DECL_MMQ_CASE(GGML_TYPE_IQ3_NT);
 extern DECL_MMQ_CASE(GGML_TYPE_IQ5_KS_R16);
 extern DECL_MMQ_CASE(GGML_TYPE_TQ2_T);
 extern DECL_MMQ_CASE(GGML_TYPE_TQK6);
