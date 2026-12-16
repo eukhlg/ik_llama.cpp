@@ -10961,8 +10961,15 @@ static std::vector<llama_byte_range> llama_byte_ranges_complement(const std::vec
 
 // rows of one ownership unit when `t` (a non-view weight) is sharded, else 0. `views` are all views of t.
 static int64_t llama_numa_shard_unit(const ggml_tensor * t, const std::vector<const ggml_tensor *> * views) {
+    // Integer index tables are not matmul weights.
+    if (t->type == GGML_TYPE_I8 || t->type == GGML_TYPE_I16 ||
+        t->type == GGML_TYPE_I32 || t->type == GGML_TYPE_I64) return 0;
     if (!ggml_is_contiguous(t) || t->ne[3] != 1) return 0;
     if (strstr(t->name, "token_embd") || strncmp(t->name, "output.", 7) == 0) return 0;
+    if (strstr(t->name, ".nt_")) return 0;   // NT exact-column companions: read whole by the matmul correction
+    // DeepSeek-V4 reshapes this weight to one matrix per output group; a 2D row split does not match the groups.
+    const size_t name_len = strlen(t->name), suffix_len = strlen(".attn_output_a.weight");
+    if (name_len >= suffix_len && strcmp(t->name + name_len - suffix_len, ".attn_output_a.weight") == 0) return 0;
     const bool experts = strstr(t->name, "_exps") != nullptr && t->ne[2] > 1;
     if (!experts) {
         // Dense gate/up (roadmap 4.11): GGML_OP_FUSED_UP_GATE has an owned path, and the unfused fallback is two
