@@ -52,6 +52,17 @@ static bool ggml_numa_owner_eligible(const struct ggml_tensor * w) {
            ggml_numa_tensor_data(w, 0) != ggml_numa_tensor_data(w, 1);
 }
 
+// Shard requires exactly two nodes. Invert ggml_numa_node_for_thread's floor(2*ith/nth)
+// once per worker instead of scanning the whole team on every matrix multiply.
+static int ggml_numa_owner_team(int ith, int nth, int * ith_n, int * nth_n, int nth_node[2]) {
+    nth_node[1] = nth / 2;
+    nth_node[0] = nth - nth_node[1];
+    const int node = ith >= nth_node[0];
+    *ith_n = node ? ith - nth_node[0] : ith;
+    *nth_n = nth_node[node];
+    return node;
+}
+
 // Dense matmul: rows are split at B first, then among the threads of each node, so each node reads only its own
 // rows. Applies to every batch size and batch count (a 2D weight is broadcast over the batches). Returns false
 // when the split does not apply; else the thread's owned row range, its index and the thread count in its node.
@@ -59,17 +70,11 @@ bool ggml_numa_owner_range(const struct ggml_tensor * w, int ith, int nth,
                                   int64_t * row0, int64_t * row1, int * ith_n, int * nth_n) {
     if (nth < 2 || !ggml_numa_shard_active()) return false;
     if (!ggml_numa_owner_eligible(w) || w->ne[1] % 32 != 0) return false;
-    const int node = ggml_numa_node_for_thread(ith, nth);
-    int t0 = -1, t1 = 0;
-    for (int t = 0; t < nth; ++t) {
-        if (ggml_numa_node_for_thread(t, nth) == node) { if (t0 < 0) t0 = t; t1 = t + 1; }
-    }
-    if (t0 < 0 || t1 - t0 == nth) return false;   // the whole team is on one node
+    int nth_node[2];
+    const int node = ggml_numa_owner_team(ith, nth, ith_n, nth_n, nth_node);
     const int64_t B = ggml_numa_owner_boundary(w->ne[1]);
     *row0  = node == 0 ? 0 : B;
     *row1  = node == 0 ? B : w->ne[1];
-    *ith_n = ith - t0;
-    *nth_n = t1 - t0;
     return true;
 }
 
@@ -81,17 +86,7 @@ bool ggml_numa_owner_experts(const struct ggml_tensor * w, int64_t rows, int ith
                                     int * node, int * ith_n, int * nth_n, int nth_node[2]) {
     if (nth < 2 || !ggml_numa_shard_active()) return false;
     if (rows < 64 || rows % 32 != 0 || ggml_numa_tensor_data(w, 0) == ggml_numa_tensor_data(w, 1)) return false;
-    nth_node[0] = nth_node[1] = 0;
-    int t0 = -1;
-    const int my = ggml_numa_node_for_thread(ith, nth);
-    for (int t = 0; t < nth; ++t) {
-        const int k = ggml_numa_node_for_thread(t, nth);
-        if (k < 0 || k > 1) return false;
-        nth_node[k]++;
-        if (k == my && t0 < 0) t0 = t;
-    }
-    if (!nth_node[0] || !nth_node[1]) return false;
-    *node = my; *ith_n = ith - t0; *nth_n = nth_node[my];
+    *node = ggml_numa_owner_team(ith, nth, ith_n, nth_n, nth_node);
     return true;
 }
 
