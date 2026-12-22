@@ -607,11 +607,11 @@ struct ggml_numa_barrier_node {
 
 static struct {
     struct ggml_numa_barrier_node * node[GGML_NUMA_MAX_NODES]; // node[k] lives in node-k memory
-    atomic_int global_arrive;
-    char pad[GGML_NUMA_BARRIER_LINE];
-    atomic_int global_release;
     int node_nth[GGML_NUMA_MAX_NODES];
     int n_leaders;
+    // All workers read the topology above. Keep both leader writes off those lines.
+    _Alignas(GGML_NUMA_BARRIER_LINE) atomic_int global_arrive;
+    _Alignas(GGML_NUMA_BARRIER_LINE) atomic_int global_release;
 } g_numa_barrier;
 
 static atomic_flag g_numa_barrier_in_use = ATOMIC_FLAG_INIT;
