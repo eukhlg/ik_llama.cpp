@@ -280,6 +280,42 @@ static void test_teams(ggml_backend_t rank[2]) {
     ggml_free(ctx);
 }
 
+// A graph with an id is prepared once. The prepared form must follow the data pointers and the number of threads,
+// and must not be used for another graph.
+static void test_prepared_graphs(ggml_backend_t rank[2]) {
+    printf("prepared graphs\n");
+    ggml_context * ctx = ggml_init({(size_t) 4 << 20, nullptr, false});
+    ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 64), * b = ggml_dup_tensor(ctx, a);
+    for (int i = 0; i < 64*64; ++i) { ((float *) a->data)[i] = 1; ((float *) b->data)[i] = 10; }
+    auto graph_of = [&](ggml_tensor * out, uint64_t uid) {
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, ggml_fake_cpy(ctx, out, out)); // a node that is filtered out
+        graph->uid = uid;
+        return graph;
+    };
+    ggml_tensor * sum = ggml_add(ctx, a, a), * product = ggml_mul(ctx, b, ggml_add(ctx, b, b));
+    ggml_cgraph * first = graph_of(sum, 1ull << 60), * second = graph_of(product, (1ull << 60) + 1);
+    auto check = [&](ggml_cgraph * graph, ggml_tensor * out, float expected) {
+        memset(out->data, 0, ggml_nbytes(out));
+        assert(ggml_backend_graph_compute(rank[1], graph) == GGML_STATUS_SUCCESS);
+        for (int i = 0; i < 64*64; ++i) assert(((float *) out->data)[i] == expected);
+    };
+    for (int n_threads : {2, 2, 5, 1, 2}) {
+        ggml_backend_numa_rank_set_n_threads(rank[1], n_threads);
+        check(first, sum, 2);
+        check(second, product, 200);
+    }
+    std::swap(a->data, b->data); // like a buffer that has moved
+    check(first, sum, 20);
+    check(second, product, 2);
+    for (uint64_t i = 0; i < 3000; ++i) { // more graphs than are kept
+        first->uid = (1ull << 61) + i;
+        assert(ggml_backend_graph_compute(rank[1], first) == GGML_STATUS_SUCCESS);
+    }
+    check(second, product, 2);
+    ggml_free(ctx);
+}
+
 static std::set<std::string> thread_ids() {
     std::set<std::string> ids;
     for (const auto & entry : std::filesystem::directory_iterator("/proc/self/task")) ids.insert(entry.path().filename());
@@ -544,6 +580,7 @@ int main() {
     ggml_backend_t rank[2] = { ggml_backend_numa_rank_init(0), ggml_backend_numa_rank_init(1) };
     assert(rank[0] && rank[1] && ggml_backend_numa_rank(rank[1]) == 1);
     test_teams(rank);
+    test_prepared_graphs(rank);
     test_team_size(rank);
     test_worker_cpus(rank);
     test_reduce(rank);

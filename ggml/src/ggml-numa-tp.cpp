@@ -26,6 +26,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef GGML_USE_OPENMP
@@ -754,6 +755,16 @@ bool ggml_numa_tp_gather(const ggml_tensor * parent, void * dst) {
 // ---------------------------------------------------------------------------------------------- rank backend
 
 namespace {
+// What a segment computes, kept while its graph is reused. The scheduler gives every graph it splits new ids, so an
+// entry can only be used for the nodes it was made from. Data pointers are read from the nodes, not kept here.
+struct segment_plan {
+    std::vector<ggml_tensor *> nodes;
+    int    n_nodes = 0;    // of the segment, before filtering
+    int    n_threads = 0;  // asked for
+    int    n_tasks = 0;    // needed at most
+    size_t work_size = 0;
+};
+
 struct rank_backend_context {
     int rank = 0;
     int n_threads = 1;
@@ -761,6 +772,7 @@ struct rank_backend_context {
     ggml_abort_callback abort_callback = nullptr;
     void * abort_callback_data = nullptr;
     std::shared_ptr<rank_teams> teams;
+    std::unordered_map<uint64_t, segment_plan> plans; // by graph id
     ggml_numa_tp_stats stats; // rank 0 only
 };
 }
@@ -798,48 +810,75 @@ const ggml_tensor * ggml_numa_tp_find_unsupported(const ggml_cgraph * graph) {
 }
 
 // The scheduler starts a new segment at every reduction, so it can only be the first node. The executor has
-// done it already when the segment runs.
-static ggml_status compute_on_team(rank_backend_context * ctx, rank_team * team, ggml_cgraph * graph) {
-    const bool timed = ggml_numa_tp_stats_enabled();
-    const int64_t t_start = timed ? ggml_time_us() : 0;
+// done it already when the segment runs. False if there is one in the middle.
+static bool plan_segment(const ggml_cgraph * graph, int n_threads, segment_plan & plan) {
+    plan.nodes.clear();
+    plan.nodes.reserve(graph->n_nodes);
     // Neither reductions nor FAKE_CPY, which names a result that is already in place, reach the CPU kernels.
-    std::vector<ggml_tensor *> nodes;
-    nodes.reserve(graph->n_nodes);
-    bool filtered = false;
     for (int i = 0; i < graph->n_nodes; ++i) {
         ggml_tensor * node = graph->nodes[i];
         if (node->op == GGML_OP_FAKE_CPY || node->op == GGML_OP_REDUCE) {
-            if (i > 0 && ggml_numa_tp_is_reduce(node)) return GGML_STATUS_FAILED; // see ggml_numa_tp_validate
-            filtered = true;
+            if (i > 0 && ggml_numa_tp_is_reduce(node)) return false; // see ggml_numa_tp_validate
             continue;
         }
-        nodes.push_back(node);
+        plan.nodes.push_back(node);
     }
-    if (nodes.empty()) return GGML_STATUS_SUCCESS;
+    plan.n_nodes   = graph->n_nodes;
+    plan.n_threads = n_threads;
+    if (plan.nodes.empty()) return true;
     ggml_cgraph local = *graph;
-    if (filtered) {
-        local.nodes   = nodes.data();
-        local.n_nodes = (int) nodes.size();
+    local.nodes   = plan.nodes.data();
+    local.n_nodes = (int) plan.nodes.size();
+    const ggml_cplan cplan = ggml_graph_plan(&local, n_threads);
+    plan.n_tasks   = cplan.n_threads;
+    plan.work_size = cplan.work_size;
+    return true;
+}
+
+static ggml_status compute_on_team(rank_backend_context * ctx, rank_team * team, ggml_cgraph * graph) {
+    const bool timed = ggml_numa_tp_stats_enabled();
+    const int64_t t_start = timed ? ggml_time_us() : 0;
+
+    segment_plan once; // graphs without an id
+    segment_plan * plan = &once;
+    if (graph->uid) {
+        auto it = ctx->plans.find(graph->uid);
+        if (it == ctx->plans.end()) {
+            if (ctx->plans.size() >= 1024) ctx->plans.clear(); // nearly all belong to graphs that are gone
+            it = ctx->plans.emplace(graph->uid, segment_plan()).first;
+        }
+        plan = &it->second;
     }
+    if (plan->n_threads != ctx->n_threads || plan->n_nodes != graph->n_nodes) {
+        if (!plan_segment(graph, ctx->n_threads, *plan)) {
+            plan->n_threads = 0;
+            return GGML_STATUS_FAILED;
+        }
+    }
+    if (plan->nodes.empty()) return GGML_STATUS_SUCCESS;
+    ggml_cgraph local = *graph;
+    local.nodes   = plan->nodes.data();
+    local.n_nodes = (int) plan->nodes.size();
 
     team->set_size(ctx->n_threads);
-    ggml_cplan plan = ggml_graph_plan(&local, ctx->n_threads);
+    ggml_cplan cplan = {};
     // Keep the team at its size: OpenMP ends the workers a smaller team does not need, and new ones cost time.
     // They would also inherit the single CPU of the coordinator, so every worker checks its CPU in each graph.
-    if (plan.n_threads > 1) plan.n_threads = team->size;
-    plan.cpu_affinity   = team->cpus;
-    plan.n_cpu_affinity = team->n_cpus;
-    if (plan.work_size) {
-        plan.work_data = (uint8_t *) team->work_data(plan.work_size);
-        if (!plan.work_data) return GGML_STATUS_ALLOC_FAILED;
+    cplan.n_threads      = plan->n_tasks > 1 ? team->size : plan->n_tasks;
+    cplan.cpu_affinity   = team->cpus;
+    cplan.n_cpu_affinity = team->n_cpus;
+    cplan.work_size      = plan->work_size;
+    if (cplan.work_size) {
+        cplan.work_data = (uint8_t *) team->work_data(cplan.work_size);
+        if (!cplan.work_data) return GGML_STATUS_ALLOC_FAILED;
     }
-    plan.abort_callback      = ctx->abort_callback;
-    plan.abort_callback_data = ctx->abort_callback_data;
+    cplan.abort_callback      = ctx->abort_callback;
+    cplan.abort_callback_data = ctx->abort_callback_data;
     if (timed) {
         team->t_plan_us += ggml_time_us() - t_start;
-        team->n_regions += plan.n_threads > 1;
+        team->n_regions += cplan.n_threads > 1;
     }
-    return ggml_graph_compute(&local, &plan);
+    return ggml_graph_compute(&local, &cplan);
 }
 
 static void sum_range(ggml_tensor * node, int64_t i0, int64_t i1) {
