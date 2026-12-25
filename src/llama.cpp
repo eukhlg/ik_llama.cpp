@@ -6415,8 +6415,7 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
                 params.ncmoe > 0             ? "--n-cpu-moe" :
                 params.fit                   ? "--fit" :
                 params.merge_qkv             ? "-mqkv" :
-                params.merge_up_gate_exps    ? "-muge" :
-                params.mtp                   ? "MTP" : nullptr;
+                params.merge_up_gate_exps    ? "-muge" : nullptr;
             if (reason) {
                 LLAMA_LOG_ERROR("%s: --numa tp does not support %s\n", __func__, reason);
                 return -1;

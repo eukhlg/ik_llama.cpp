@@ -190,6 +190,28 @@ int main(int argc, char ** argv) {
     llama_kv_cache_clear(x);
     step(x, "after a cancelled evaluation", 0, 40, 0, 0, false);
 
+    // speculative decoding: a draft of 4 is accepted in part, the recurrent state goes back to the accepted token
+    if (llama_model_has_recurrent(model)) {
+        for (int mode : {LLAMA_SPEC_CKPT_PER_STEP, LLAMA_SPEC_CKPT_GPU_FALLBACK, LLAMA_SPEC_CKPT_CPU}) {
+            for (int accepted = 0; accepted < 5; ++accepted) {
+                ctx.reset(llama_init_from_model(model, cparams));
+                if (!ctx) return 1;
+                x = ctx.get();
+                step(x, "draft: prompt", 0, 40, 0, 0, false);
+                llama_ckpt_data ckpt = {};
+                check(llama_spec_ckpt_init(x, ckpt, mode, 6) == mode && llama_spec_ckpt_save(x, ckpt, 0), "save a checkpoint");
+                step(x, "draft: verification", 1600, 5, 40);
+                if (accepted < 4) { // a full acceptance keeps the state
+                    const auto res = llama_spec_ckpt_restore_ex(x, ckpt, 0, 40, accepted);
+                    check(res != LLAMA_SPEC_CKPT_RESTORE_FAILED, "restore a checkpoint");
+                    if (res == LLAMA_SPEC_CKPT_RESTORE_BASE_REPLAY_REQUIRED) step(x, "draft: replay", 1600, accepted + 1, 40, 0, false);
+                }
+                llama_spec_ckpt_discard(x, ckpt);
+                step(x, ("draft: accepted " + std::to_string(accepted) + ", mode " + std::to_string(mode)).c_str(), 1700, 2, 41 + accepted);
+            }
+        }
+    }
+
     ctx.reset();
     llama_free_model(model);
     fclose(g_file);
