@@ -456,6 +456,9 @@ llama_model::~llama_model() {
 }
 
 static size_t llama_get_device_count(const llama_model & model, int initial_count = 1) {
+    if (model.numa_tp) {
+        return 2; // the CPU ranks
+    }
     size_t count = initial_count;
 #if defined(GGML_USE_CUDA)
     count = ggml_backend_cuda_get_device_count();
@@ -539,7 +542,9 @@ ggml_backend_buffer_type_t llama_model::default_buffer_type_offload(int device) 
 }
 
 static bool llama_get_device_memory_info(const llama_model & model, int device, size_t & free, size_t & total) {
-    GGML_UNUSED(model);
+    if (model.numa_tp) {
+        return false; // host memory
+    }
 #if defined(GGML_USE_RPC)
     int dev_count = (int)llama_get_device_count(model);
     int rpc_count = (int)model.rpc_servers.size();
@@ -5427,7 +5432,7 @@ static bool llm_load_tensors(
         if (all_zero) {
             // default split, by free memory
             for (int i = 0; i < device_count; ++i) {
-                splits[i] = device_mem[i];
+                splits[i] = model.numa_tp ? 1.0f : device_mem[i];
             }
         } else {
             std::copy(tensor_split, tensor_split + device_count, splits.begin());
@@ -5498,7 +5503,7 @@ static bool llm_load_tensors(
         LLAMA_LOG_INFO("Memory required for model tensors + cache: %.f MiB\n", required_mem/(1024.*1024.));
         LLAMA_LOG_INFO("Memory available on all devices - compute: %.f MiB\n", available_mem/(1024.*1024.));
         // Do not adjust the splits if the use has provided their own
-        if (required_mem > available_mem && !tensor_split) {
+        if (required_mem > available_mem && !tensor_split && !model.numa_tp) {
             float sum = 0;
             for (int id = 0; id < device_count; ++id) {
                 device_mem[id] = device_mem[id] > max_compute ? device_mem[id] - max_compute : 0;

@@ -716,6 +716,7 @@ struct llama_model {
     }
 
     llama_split_mode split_mode;
+    bool numa_tp = false; // --numa tp: the split devices are two CPU ranks (fixed when the model is loaded)
     int main_gpu;
     int max_gpu = 0; // max. number of GPUs to use per layer for aplit mode "graph"
     int n_gpu_layers;
