@@ -167,7 +167,7 @@ void ggml_numa_shard_init_placement(const cpu_set_t * allowed, uint32_t n_nodes,
         }
     }
 
-    if (!ggml_numa_shard_active()) return;
+    if (!ggml_numa_shard_active() && !ggml_numa_tp_enabled()) return;
     const int n = ggml_numa_node_count();
     for (int node = 0; node < n; ++node) {
         init_node_placement(node, &allowed[ggml_numa_node_id(node)]);
@@ -185,6 +185,14 @@ int ggml_numa_shard_cpu(int node, int ith, int nth) {
         return -1;
     }
     return p->ids[ith - first];
+}
+
+int ggml_numa_rank_cpus(int rank, int * cpus, int max_cpus) {
+    if (rank < 0 || rank >= GGML_NUMA_MAX_NODES) return 0;
+    const struct ggml_numa_placement * p = &g_placement[rank];
+    const int n = MIN(p->count, max_cpus);
+    for (int i = 0; i < n; ++i) cpus[i] = p->ids[i];
+    return n;
 }
 #endif
 

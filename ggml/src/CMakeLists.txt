@@ -1396,7 +1396,7 @@ add_library(ggml
             )
 
 if (GGML_NUMA_SHARD)
-    target_sources(ggml PRIVATE ../include/ggml-numa.h ggml-numa-impl.h ggml-numa.c)
+    target_sources(ggml PRIVATE ../include/ggml-numa.h ggml-numa-impl.h ggml-numa.c ggml-numa-tp.h ggml-numa-tp.cpp)
     # Public: ggml_tensor and internal llama structures must use the same layout in all consumers.
     list(APPEND GGML_CDEF_PUBLIC GGML_NUMA_SHARD)
 endif()

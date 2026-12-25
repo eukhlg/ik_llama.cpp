@@ -37,6 +37,11 @@ void ggml_numa_shard_init_placement(const cpu_set_t * allowed, uint32_t n_nodes,
 int ggml_numa_shard_cpu(int node, int ith, int nth);
 #endif
 
+// --numa tp on exactly two usable nodes. A rank is the shard node with the same index.
+bool ggml_numa_tp_enabled(void);
+// CPUs of a rank in the order its workers use them. Returns their number, 0 when the topology is unknown.
+int ggml_numa_rank_cpus(int rank, int * cpus, int max_cpus);
+
 // Directly placed weights share the original storage across nodes.
 struct ggml_numa_copies {
     void *  data[GGML_NUMA_MAX_NODES];

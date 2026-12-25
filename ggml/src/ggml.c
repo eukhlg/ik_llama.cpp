@@ -5301,6 +5301,13 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
 
         return;
     }
+    if (numa_flag == GGML_NUMA_STRATEGY_TP) {
+#if !defined(GGML_NUMA_SHARD)
+        GGML_ABORT("--numa tp needs a build with -DGGML_NUMA_SHARD=ON");
+#elif !defined(GGML_USE_OPENMP) || !defined(__gnu_linux__)
+        GGML_ABORT("--numa tp needs Linux and OpenMP");
+#endif
+    }
     if (numa_flag == GGML_NUMA_STRATEGY_SHARD) {
 #if !defined(GGML_NUMA_SHARD)
         GGML_ABORT("--numa shard needs a build with -DGGML_NUMA_SHARD=ON");
@@ -5329,7 +5336,7 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
 #if defined(GGML_USE_OPENMP) && _OPENMP >= 201511
     // A bound OpenMP primary thread may see only its own place.
     g_state.numa.omp_bound = omp_get_proc_bind() != omp_proc_bind_false && omp_get_num_places() > 1;
-    if (numa_flag == GGML_NUMA_STRATEGY_SHARD && g_state.numa.omp_bound) {
+    if ((numa_flag == GGML_NUMA_STRATEGY_SHARD || numa_flag == GGML_NUMA_STRATEGY_TP) && g_state.numa.omp_bound) {
         ggml_numa_shard_omp_cpuset(&g_state.numa.cpuset);
     }
 #endif
@@ -5391,7 +5398,7 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
         }
     }
 
-    if (numa_flag == GGML_NUMA_STRATEGY_SHARD) {
+    if (numa_flag == GGML_NUMA_STRATEGY_SHARD || numa_flag == GGML_NUMA_STRATEGY_TP) {
         ggml_numa_shard_init_placement(g_state.numa.allowed, g_state.numa.n_nodes,
                                        g_state.numa.shard_nodes, &g_state.numa.n_shard_nodes);
     }
@@ -5418,7 +5425,8 @@ bool ggml_is_numa(void) {
 
 #ifdef GGML_NUMA_SHARD
 int ggml_numa_node_count(void) {
-    const uint32_t n = g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD ? g_state.numa.n_shard_nodes
+    const bool ranks = g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD || g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_TP;
+    const uint32_t n = ranks ? g_state.numa.n_shard_nodes
                                                                               : g_state.numa.n_nodes;
     return n > 0 ? (int) n : 1;
 }
@@ -5427,8 +5435,12 @@ bool ggml_numa_shard_active(void) {
     return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD && g_state.numa.n_shard_nodes >= 2;
 }
 
+bool ggml_numa_tp_enabled(void) {
+    return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_TP && g_state.numa.n_shard_nodes == 2;
+}
+
 int ggml_numa_node_id(int node) {
-    if (g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD && node >= 0 && node < (int) g_state.numa.n_shard_nodes) {
+    if ((g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD || g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_TP) && node >= 0 && node < (int) g_state.numa.n_shard_nodes) {
         return g_state.numa.shard_nodes[node];
     }
     return node;
