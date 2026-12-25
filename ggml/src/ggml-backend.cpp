@@ -1196,6 +1196,8 @@ struct ggml_backend_sched_split {
     int n_inputs;
     // graph view of this split
     struct ggml_cgraph graph;
+    // --numa tp: the inputs are copied before the previous split is computed, so that both run at the same time
+    bool early_inputs;
 };
 
 struct ggml_backend_sched {
@@ -2477,6 +2479,36 @@ static bool ggml_backend_sched_validate_numa_tp(ggml_backend_sched_t sched, bool
     return ggml_numa_tp_validate(ggml_backend_sched_numa_tp_segments(sched).data(), sched->n_splits, allocated);
 }
 
+static bool ggml_backend_sched_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    const char * pa = (const char *) a->data, * pb = (const char *) b->data;
+    return pa && pb && pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
+}
+
+// The ranks meet before the inputs of a split are copied. When the split before it belongs to the other rank, that rank
+// would have to finish it first, and the two would run one after the other. This is only needed if one of the inputs
+// comes from there. The order of the copies does not change, so memory that a copy takes over is free as before; the
+// split in between works in the memory of its own rank.
+static void ggml_backend_sched_find_early_inputs(ggml_backend_sched_t sched) {
+    auto rank_of = [](const struct ggml_backend_sched_split & split) { return split.backend_id == 1 ? 1 : 0; };
+    for (int i = 0; i < sched->n_splits; ++i) sched->splits[i].early_inputs = false;
+    if (!ggml_backend_sched_is_numa_tp(sched)) return;
+    for (int i = 1; i < sched->n_splits; ++i) {
+        auto & split = sched->splits[i];
+        const auto & before = sched->splits[i - 1];
+        if (split.n_inputs == 0 || before.early_inputs || rank_of(split) == rank_of(before)) continue;
+        if (split.graph.n_nodes > 0 && ggml_numa_tp_is_reduce(split.graph.nodes[0])) continue;
+        bool independent = true;
+        for (int j = 0; j < split.n_inputs && independent; ++j) {
+            const struct ggml_tensor * input = split.inputs[j];
+            for (int k = 0; k < before.graph.n_nodes && independent; ++k) {
+                const struct ggml_tensor * node = before.graph.nodes[k];
+                independent = node != input && node != input->view_src && !ggml_backend_sched_overlap(node, input);
+            }
+        }
+        split.early_inputs = independent;
+    }
+}
+
 // Both ranks walk the same list of splits and compute their own ones, so everything between two
 // synchronization points runs at the same time. They meet where data crosses ranks: at split inputs and at
 // reductions. Splits of the CPU backend (embeddings, inputs) run on rank 0.
@@ -2519,26 +2551,35 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
             ggml_tensor * first = split->graph.n_nodes > 0 ? split->graph.nodes[0] : nullptr;
             const int  owner  = split->backend_id == 1 ? 1 : 0;
             const bool reduce = first && ggml_numa_tp_is_reduce(first);
-            if (split->n_inputs > 0 || reduce) {
-                // the sources must be complete, and must stay alive until they are copied and summed
-                if (!sync(times.arrive)) return;
-                if (rank == owner && split->n_inputs > 0 && status.load(std::memory_order_relaxed) == GGML_STATUS_SUCCESS) {
+            auto copy_inputs = [&](ggml_backend_sched_split * to) {
+                if (status.load(std::memory_order_relaxed) == GGML_STATUS_SUCCESS) {
                     const int64_t t = now();
-                    ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
+                    ggml_backend_sched_copy_inputs(sched, to, sched->needs_sync, ids, unique_ids, last_ids_tensor);
                     times.copy += now() - t;
                 }
+            };
+            const bool inputs = split->n_inputs > 0 && !split->early_inputs;
+            if (inputs || reduce) {
+                // the sources must be complete, and must stay alive until they are copied and summed
+                if (!sync(times.arrive)) return;
+                if (rank == owner && inputs) copy_inputs(split);
                 if (reduce && status.load(std::memory_order_relaxed) == GGML_STATUS_SUCCESS) {
                     const int64_t t = now();
                     ggml_numa_tp_reduce(rank, first);
                     times.reduce += now() - t;
                 }
                 if (!sync(times.leave)) return;
-                if (timed && rank == 0) {
-                    stats.reduces += reduce;
-                    if (reduce) stats.reduce_bytes += ggml_nbytes(first);
-                    stats.copies  += split->n_inputs;
-                    for (int j = 0; j < split->n_inputs; ++j) stats.copy_bytes += ggml_nbytes(split->inputs[j]);
-                }
+            }
+            if (i + 1 < sched->n_splits && sched->splits[i + 1].early_inputs) {
+                if (!inputs && !reduce && !sync(times.arrive)) return;
+                if (rank != owner) copy_inputs(&sched->splits[i + 1]);
+                if (!sync(times.leave)) return;
+            }
+            if (timed && rank == 0) {
+                stats.reduces += reduce;
+                if (reduce) stats.reduce_bytes += ggml_nbytes(first);
+                stats.copies  += split->n_inputs;
+                for (int j = 0; j < split->n_inputs; ++j) stats.copy_bytes += ggml_nbytes(split->inputs[j]);
             }
             if (rank != owner || status.load(std::memory_order_relaxed) != GGML_STATUS_SUCCESS) continue;
             int head = split->graph.n_nodes;
@@ -3253,6 +3294,7 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     if (!ggml_backend_sched_validate_numa_tp(sched, true)) {
         return false;
     }
+    ggml_backend_sched_find_early_inputs(sched);
 #endif
 
     sched->is_alloc = true;
