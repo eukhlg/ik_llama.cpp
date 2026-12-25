@@ -717,6 +717,9 @@ static ggml_status compute_on_team(rank_backend_context * ctx, rank_team * team,
 
     team->set_size(ctx->n_threads);
     ggml_cplan plan = ggml_graph_plan(&local, ctx->n_threads);
+    // Keep the team at its size: OpenMP ends the workers a smaller team does not need, and the ones it starts
+    // later inherit the single CPU of the coordinator.
+    if (plan.n_threads > 1) plan.n_threads = team->size;
     if (plan.work_size) {
         plan.work_data = (uint8_t *) team->work_data(plan.work_size);
         if (!plan.work_data) return GGML_STATUS_ALLOC_FAILED;

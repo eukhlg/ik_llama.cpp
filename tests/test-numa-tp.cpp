@@ -12,7 +12,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -223,6 +225,33 @@ static void test_teams(ggml_backend_t rank[2]) {
     ggml_free(ctx);
 }
 
+static std::set<std::string> thread_ids() {
+    std::set<std::string> ids;
+    for (const auto & entry : std::filesystem::directory_iterator("/proc/self/task")) ids.insert(entry.path().filename());
+    return ids;
+}
+
+// a graph with less work than threads must not end pinned workers: new ones would all start on one CPU
+static void test_team_size(ggml_backend_t rank[2]) {
+    printf("team size\n");
+    for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_n_threads(rank[r], 6);
+    auto run = [&](int rows) {
+        ggml_context * ctx = ggml_init({(size_t) 1 << 20, nullptr, false});
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, rows);
+        memset(a->data, 0, ggml_nbytes(a));
+        ggml_tensor * out = ggml_soft_max(ctx, a); // uses at most one thread per row
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, out);
+        for (int r = 0; r < 2; ++r) assert(ggml_backend_graph_compute(rank[r], graph) == GGML_STATUS_SUCCESS);
+        for (int i = 0; i < 64*rows; ++i) assert(((float *) out->data)[i] == 1.f/64);
+        ggml_free(ctx);
+    };
+    run(64);
+    const auto before = thread_ids();
+    for (int rows : {3, 64, 1, 2, 64}) run(rows);
+    assert(thread_ids() == before);
+}
+
 static void test_reduce(ggml_backend_t rank[2]) {
     printf("sum of the partial results\n");
     for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_n_threads(rank[r], 2);
@@ -268,6 +297,7 @@ int main() {
     ggml_backend_t rank[2] = { ggml_backend_numa_rank_init(0), ggml_backend_numa_rank_init(1) };
     assert(rank[0] && rank[1] && ggml_backend_numa_rank(rank[1]) == 1);
     test_teams(rank);
+    test_team_size(rank);
     test_reduce(rank);
     ggml_backend_free(rank[0]);
     ggml_backend_free(rank[1]);
