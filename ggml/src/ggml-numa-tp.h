@@ -102,7 +102,8 @@ GGML_API void ggml_numa_tp_mark_routing(ggml_tensor * experts, ggml_tensor * coe
 // tensors per rank.
 GGML_API int ggml_numa_tp_check_routing(const ggml_numa_tp_segment * segments, int n_segments, struct ggml_numa_tp_stats & stats);
 
-// What a graph is for. The caller names the next graph, the executor does not know.
+// What a graph is for. The caller names the next graph, the executor does not know. Time outside of the graphs is
+// counted by llama_decode_stats.
 enum ggml_numa_tp_phase {
     GGML_NUMA_TP_PREFILL,
     GGML_NUMA_TP_DECODE,     // one token
@@ -133,17 +134,13 @@ struct ggml_numa_tp_phase_stats {
     int64_t graphs = 0, tokens = 0, segments = 0, reduces = 0, copies = 0;
     int64_t reduce_bytes = 0, copy_bytes = 0;
     int64_t t_total_us = 0;
-    int64_t builds = 0, t_build_us = 0; // graphs that were not reused: building, splitting, allocating, checking
-    int64_t width[9] = {0};             // graphs with 1, 2, ... 8 tokens, [0]: more
 };
 
 struct ggml_numa_tp_stats {
     ggml_numa_tp_phase_stats phase[GGML_NUMA_TP_N_PHASES];
     ggml_numa_tp_phase next = GGML_NUMA_TP_OTHER;
-    bool   replay = false;      // the next evaluation of the target repeats accepted tokens
     int    n_threads[GGML_NUMA_TP_RANKS] = {0, 0}; // observed team sizes
     double region_us[GGML_NUMA_TP_RANKS] = {0, 0}; // an empty parallel region
-    int64_t saves = 0, t_save_us = 0, restores = 0, t_restore_us = 0; // checkpoints of the recurrent state
     int64_t routing_checked = 0, routing_different = 0, routing_missing = 0; // tensors, GGML_NUMA_TP_CHECK=1
     int     routing_expected = -1; // tensors per rank in the next graph, -1: unknown
 };

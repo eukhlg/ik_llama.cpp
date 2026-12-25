@@ -223,16 +223,6 @@ static void print_phase(const char * name, const ggml_numa_tp_phase_stats & p, c
     fprintf(stderr, "NUMA TP: %s: %lld graphs, %.2f tokens each, %.3f ms each; per graph %.1f segments, %.1f sums (%.1f KiB), %.1f copies (%.1f KiB)\n",
             name, (long long) p.graphs, (double) p.tokens/p.graphs, p.t_total_us/g, (double) p.segments/p.graphs, (double) p.reduces/p.graphs,
             p.reduce_bytes/1024.0/p.graphs, (double) p.copies/p.graphs, p.copy_bytes/1024.0/p.graphs);
-    if (p.tokens != p.graphs) {
-        fprintf(stderr, "NUMA TP:   graphs by number of tokens:");
-        for (int i = 1; i < 9; ++i) if (p.width[i]) fprintf(stderr, " %d: %lld", i, (long long) p.width[i]);
-        if (p.width[0]) fprintf(stderr, " more: %lld", (long long) p.width[0]);
-        fprintf(stderr, "\n");
-    }
-    if (p.builds) {
-        fprintf(stderr, "NUMA TP:   not in the time above: %lld graphs built, %.3f ms each, %.3f ms per evaluated graph\n",
-                (long long) p.builds, p.t_build_us/1000.0/p.builds, p.t_build_us/g);
-    }
     for (int r = 0; r < N_RANKS; ++r) {
         const auto & t = p.rank[r];
         const int64_t known = t.start + t.layers + t.head + t.plan + t.reduce + t.copy + t.arrive + t.leave + t.tail;
@@ -256,10 +246,6 @@ void ggml_numa_tp_stats_print(ggml_backend_t rank0) {
     for (int r = 0; r < N_RANKS; ++r) {
         fprintf(stderr, "NUMA TP: rank %d: node %d, %d threads, empty parallel region %.1f us\n", r, ggml_numa_node_id(r), s.n_threads[r], s.region_us[r]);
     }
-    if (s.saves || s.restores) {
-        fprintf(stderr, "NUMA TP: recurrent state: %lld checkpoints saved, %.3f ms each; %lld restored, %.3f ms each\n",
-                (long long) s.saves, s.saves ? s.t_save_us/1000.0/s.saves : 0.0, (long long) s.restores, s.restores ? s.t_restore_us/1000.0/s.restores : 0.0);
-    }
     if (s.routing_checked || s.routing_missing) {
         fprintf(stderr, "NUMA TP: routing: %lld tensors compared, %lld differ, %lld missing\n",
                 (long long) s.routing_checked, (long long) s.routing_different, (long long) s.routing_missing);
@@ -271,7 +257,6 @@ void ggml_numa_tp_stats_begin(ggml_backend_t rank0, ggml_numa_tp_phase phase, in
     auto & s = ggml_numa_tp_stats_get(rank0);
     s.next = phase;
     s.phase[phase].tokens += n_tokens;
-    s.phase[phase].width[n_tokens >= 1 && n_tokens <= 8 ? n_tokens : 0]++;
 }
 
 bool ggml_numa_tp_is_head(const ggml_tensor * node) {

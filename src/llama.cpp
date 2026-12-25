@@ -8623,6 +8623,18 @@ static size_t llama_output_reserve(llama_context & lctx, size_t n_outputs) {
     return llama_output_reserve(lctx, n_outputs, n_outputs, n_outputs);
 }
 
+static llama_decode_phase llama_phase_of(const llama_context & lctx, int n_tokens, bool replay) {
+    switch (lctx.cparams.mtp_op_type) {
+        case MTP_OP_WARMUP:          return LLAMA_PHASE_MTP_WARMUP;
+        case MTP_OP_UPDATE_ACCEPTED: return LLAMA_PHASE_MTP_UPDATE;
+        case MTP_OP_DRAFT_GEN:       return LLAMA_PHASE_MTP_DRAFT;
+        default: break;
+    }
+    if (replay) return LLAMA_PHASE_REPLAY;
+    if (n_tokens == 1) return LLAMA_PHASE_DECODE;
+    return (int) lctx.n_outputs == n_tokens && n_tokens <= 16 ? LLAMA_PHASE_VERIFY : LLAMA_PHASE_PREFILL;
+}
+
 #ifdef GGML_NUMA_SHARD
 // the counters of a --numa tp context, NULL without GGML_NUMA_TP_STATS=1
 static ggml_numa_tp_stats * llama_numa_tp_stats(const llama_context & lctx) {
@@ -8651,18 +8663,6 @@ static int llama_numa_tp_routing_tensors(const llama_model & model, llama_mtp_op
     return n;
 }
 
-static ggml_numa_tp_phase llama_numa_tp_phase(const llama_context & lctx, int n_tokens, bool replay) {
-    switch (lctx.cparams.mtp_op_type) {
-        case MTP_OP_WARMUP:          return GGML_NUMA_TP_MTP_WARMUP;
-        case MTP_OP_UPDATE_ACCEPTED: return GGML_NUMA_TP_MTP_UPDATE;
-        case MTP_OP_DRAFT_GEN:       return GGML_NUMA_TP_MTP_DRAFT;
-        default: break;
-    }
-    if (replay) return GGML_NUMA_TP_REPLAY;
-    if (n_tokens == 1) return GGML_NUMA_TP_DECODE;
-    // the server also asks for every output of a prompt when MTP is on, so look at the length too
-    return (int) lctx.n_outputs == n_tokens && n_tokens <= 16 ? GGML_NUMA_TP_VERIFY : GGML_NUMA_TP_PREFILL;
-}
 #endif
 
 // --numa tp: every rank gets half of the threads
@@ -9338,16 +9338,19 @@ static int llama_decode_internal(
         const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch);
         ckpt.conv_offset = capture_conv ? (int) cur_token : -1;
         const uint64_t state_hash      = model_state_hash(lctx);
+        auto * stats = lctx.decode_stats.get();
+        const auto phase = llama_phase_of(lctx, n_tokens, stats && stats->replay);
+        if (stats) {
+            if (cur_token + n_tokens >= n_tokens_all) stats->replay = false;
+            stats->begin(phase, n_tokens, lctx.n_outputs);
+        }
 #ifdef GGML_NUMA_SHARD
-        if (auto * stats = llama_numa_tp_stats(lctx)) {
-            const auto phase = llama_numa_tp_phase(lctx, n_tokens, stats->replay);
-            stats->routing_expected = llama_numa_tp_routing_tensors(model, cparams.mtp_op_type);
-            if (cur_token + n_tokens >= n_tokens_all && phase == GGML_NUMA_TP_REPLAY) stats->replay = false;
+        if (auto * tp_stats = llama_numa_tp_stats(lctx)) {
+            tp_stats->routing_expected = llama_numa_tp_routing_tensors(model, cparams.mtp_op_type);
             for (auto backend : lctx.backends) {
-                if (ggml_backend_numa_rank(backend) == 0) ggml_numa_tp_stats_begin(backend, phase, n_tokens);
+                if (ggml_backend_numa_rank(backend) == 0) ggml_numa_tp_stats_begin(backend, (ggml_numa_tp_phase) phase, n_tokens);
             }
         }
-        const int64_t t_build_us = ggml_time_us();
 #endif
         if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash)) {
             lctx.reset_scheduler();
@@ -9363,6 +9366,7 @@ static int llama_decode_internal(
 
             gf = llm_build_context::llama_build_graph(lctx, u_batch, false);
             ckpt.conv_offset = -1;
+            if (stats) stats->lap(llama_decode_stats::BUILD);
             if (gf == nullptr) {
                 return GGML_STATUS_FAILED;
             }
@@ -9407,12 +9411,10 @@ static int llama_decode_internal(
                     prev.reset();
                 }
             }
-#ifdef GGML_NUMA_SHARD
-            if (auto * stats = llama_numa_tp_stats(lctx)) {
-                stats->phase[stats->next].builds++;
-                stats->phase[stats->next].t_build_us += ggml_time_us() - t_build_us;
+            if (stats) {
+                stats->lap(llama_decode_stats::ALLOC);
+                stats->built();
             }
-#endif
         } else {
             //printf("Reusing graph with type = %d, n_kv = %d, n_tokens = %d\n", cparams.mtp_op_type, (int)prev->n_kv, (int)prev->n_tokens);
             gf = prev->graph;
@@ -9505,6 +9507,7 @@ static int llama_decode_internal(
         tim1 = ggml_time_us();
 #endif
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);
+        if (stats) stats->lap(llama_decode_stats::INPUTS);
         try {
             const ggml_status status = llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
             // a cancelled evaluation is not reported, like without --numa tp
@@ -9623,6 +9626,7 @@ static int llama_decode_internal(
         }
 
         // extract logits
+        if (stats) stats->lap(llama_decode_stats::COMPUTE);
         {
             const bool dflash_skip_logits = (llm_arch_is_dflash_family(lctx.model.arch)
                 && !lctx.dflash.draft_tokens.empty()
@@ -9685,6 +9689,8 @@ static int llama_decode_internal(
             printf("get_result(...): %d us\n", int(tim2-tim1));
 #endif
         }
+
+        if (stats) stats->lap(llama_decode_stats::LOGITS);
 
         // extract embeddings
         //if (embd && (cparams.mtp_op_type == MTP_OP_NONE || cparams.mtp_op_type == MTP_OP_DRAFT_GEN)) {
@@ -9759,6 +9765,7 @@ static int llama_decode_internal(
             }
         }
 
+        if (stats) stats->lap(llama_decode_stats::HIDDEN);
         n_outputs_prev += lctx.n_outputs;
         n_outputs_prev_embd += (has_mtp && embd) ? embd->ne[1] : lctx.n_outputs;
         cur_token += n_tokens;
@@ -11934,6 +11941,7 @@ struct llama_context * llama_init_from_model(
 }
 
 void llama_free(struct llama_context * ctx) {
+    if (ctx && ctx->decode_stats) ctx->decode_stats->print();
 #ifdef GGML_NUMA_SHARD
     if (ctx) llama_numa_tp_stats_print(*ctx);
 #endif
@@ -12973,15 +12981,13 @@ static bool llama_spec_ckpt_save_impl(struct llama_context * ctx, llama_ckpt_dat
 }
 
 bool llama_spec_ckpt_save(struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id) {
-    [[maybe_unused]] const int64_t t_start_us = ggml_time_us();
+    const int64_t t_start_us = ggml_time_us();
     const bool saved = llama_spec_ckpt_save_impl(ctx, ckpt_type, seq_id);
-#ifdef GGML_NUMA_SHARD
-    if (auto * stats = llama_numa_tp_stats(*ctx)) {
+    if (auto * stats = ctx->decode_stats.get()) {
         stats->replay = false; // a new draft
         stats->saves++;
-        stats->t_save_us += ggml_time_us() - t_start_us;
+        stats->save_us += ggml_time_us() - t_start_us;
     }
-#endif
     return saved;
 }
 
@@ -13185,15 +13191,13 @@ static enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_impl(
 enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
         struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id,
         llama_pos n_past, int accepted_step) {
-    [[maybe_unused]] const int64_t t_start_us = ggml_time_us();
+    const int64_t t_start_us = ggml_time_us();
     const auto result = llama_spec_ckpt_restore_impl(ctx, ckpt_type, seq_id, n_past, accepted_step);
-#ifdef GGML_NUMA_SHARD
-    if (auto * stats = llama_numa_tp_stats(*ctx)) {
+    if (auto * stats = ctx->decode_stats.get()) {
         stats->replay = result == LLAMA_SPEC_CKPT_RESTORE_BASE_REPLAY_REQUIRED;
         stats->restores++;
-        stats->t_restore_us += ggml_time_us() - t_start_us;
+        stats->restore_us += ggml_time_us() - t_start_us;
     }
-#endif
     return result;
 }
 
@@ -15780,7 +15784,9 @@ int32_t llama_encode(
 int32_t llama_decode(
         struct llama_context * ctx,
           struct llama_batch   batch) {
+    if (ctx->decode_stats) ctx->decode_stats->enter();
     const int ret = llama_decode_internal(*ctx, batch);
+    if (ctx->decode_stats) ctx->decode_stats->leave();
     if (ret < 0) {
         LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
     }
