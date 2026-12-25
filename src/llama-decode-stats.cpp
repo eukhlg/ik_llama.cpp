@@ -94,7 +94,7 @@ llama_op_family llama_family_of(const ggml_tensor * node) {
             if (has(w, {"attn_output", "ssm_out"}))                  return LLAMA_FAMILY_ATTN_OUT;
             if (has(w, {"attn_q", "attn_k", "attn_v", "attn_gate"})) return LLAMA_FAMILY_ATTN_IN;
             if (has(w, {"ssm_"}))                                    return LLAMA_FAMILY_RECURRENT;
-            if (has(w, {"output.", "token_embd"}) || has(name, {"result_output"})) return LLAMA_FAMILY_OUTPUT;
+            if (has(w, {"output", "token_embd"}) || has(name, {"result_output"})) return LLAMA_FAMILY_OUTPUT;
             break;
         }
         default: break;
@@ -138,6 +138,8 @@ static int family_of(const ggml_node_time & e) {
         case ggml_numa_tp_profile::SUM:  return LLAMA_FAMILY_SUM;
         case ggml_numa_tp_profile::COPY: return LLAMA_FAMILY_COPY;
         case ggml_numa_tp_profile::SYNC: return LLAMA_FAMILY_SYNC;
+        case ggml_numa_tp_profile::WAKE: return LLAMA_FAMILY_WAKE;
+        case ggml_numa_tp_profile::FINISH: return LLAMA_FAMILY_FINISH;
         default: break;
     }
 #endif
@@ -220,7 +222,7 @@ llama_decode_stats::recording::~recording() {
 static const char * phase_names[LLAMA_PHASE_COUNT] = { "prefill", "decode", "verification", "replay", "MTP_warmup", "MTP_update", "MTP_draft" };
 static const char * family_names[LLAMA_FAMILY_COUNT] = {
     "embeddings", "mtp_in", "attn_in", "attn_out", "attention", "delta_net", "recurrent", "moe_routing", "experts_up", "experts_down",
-    "experts_sum", "ffn_up", "ffn_down", "norm", "output", "elementwise", "tp_reduce", "tp_copy", "tp_sync", "dispatch" };
+    "experts_sum", "ffn_up", "ffn_down", "norm", "output", "elementwise", "tp_reduce", "tp_copy", "tp_sync", "tp_wake", "tp_finish", "dispatch" };
 
 void llama_decode_stats::print_profile(const char * name, const counters & c) const {
     if (!c.graph_ns) return;

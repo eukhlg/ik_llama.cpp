@@ -52,7 +52,9 @@ enum llama_op_family {
     LLAMA_FAMILY_SUM,          // --numa tp: all-reduce
     LLAMA_FAMILY_COPY,         // --numa tp: inputs of a segment
     LLAMA_FAMILY_SYNC,         // --numa tp: the last rank has arrived, until it continues
-    LLAMA_FAMILY_DISPATCH,     // everything between the nodes: scheduler, parallel regions, plans, waking the teams
+    LLAMA_FAMILY_WAKE,         // --numa tp: until the last rank runs
+    LLAMA_FAMILY_FINISH,       // --numa tp: the last rank is done, until the caller continues
+    LLAMA_FAMILY_DISPATCH,     // everything else between the nodes: scheduler, parallel regions, plans
     LLAMA_FAMILY_COUNT,
 };
 llama_op_family llama_family_of(const ggml_tensor * node);
