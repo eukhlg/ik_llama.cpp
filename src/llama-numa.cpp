@@ -991,7 +991,7 @@ bool llama_numa_tp_check_memory(const std::map<ggml_backend_buffer_type_t, ggml_
     bool   ok = true;
     for (const auto & [buft, ctx] : ctx_map) {
         if (!ggml_get_first_tensor(ctx)) continue;
-        for (const ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
             largest_row = std::max(largest_row, ggml_row_size(t->type, t->ne[0]));
         }
         if (buft == ggml_backend_numa_split_buffer_type()) {
@@ -1002,7 +1002,7 @@ bool llama_numa_tp_check_memory(const std::map<ggml_backend_buffer_type_t, ggml_
         }
         const int r = ggml_backend_buft_numa_rank(buft);
         size_t size = 0;
-        for (const ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
             if (t->view_src) continue;
             ok = llama_add_size(size, ggml_nbytes(t), 64) && ok;
             if (r < 0) continue;
