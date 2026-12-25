@@ -7315,7 +7315,7 @@ static void split_recurrent_tensors(const llama_hparams & hparams, llama_layer &
         GGML_ASSERT(eff_head_v_dim % tt.blck_size == 0);
     }
     if (tt.row_meta_size > 0) {
-        GGML_ABORT("Quantization types with per row meta data are not supported for the ssm_out tensor when using split mode graph");
+        throw std::runtime_error("Quantization types with per row meta data are not supported for the ssm_out tensor when using split mode graph");
     }
 
     auto split = create_split(num_k_heads, k_head_granularity, cur_splits, mem_used);
@@ -7327,7 +7327,7 @@ static void split_recurrent_tensors(const llama_hparams & hparams, llama_layer &
     }
     LLAMA_LOG_DEBUG("\n");
     if (n_on < 2) {
-        GGML_ABORT("The configuration results in a single GPU participating in the delta-net tensor split. This is not supported");
+        throw std::runtime_error("The configuration results in a single GPU participating in the delta-net tensor split. This is not supported");
     }
 
     size_t orig_size = 0, split_size = 0;

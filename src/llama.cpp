@@ -562,6 +562,7 @@ static bool llama_numa_tp_supports_arch(llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_QWEN3:
         case LLM_ARCH_QWEN3MOE:
+        case LLM_ARCH_QWEN35MOE:
             return true;
         default:
             return false;

@@ -401,13 +401,15 @@ ggml_cgraph * llm_build_context::build_s_copy() {
         }
 
         if (kv_self.s_l.size() > (size_t) il && kv_self.s_l[il] != nullptr) {
-            // a layer holding a per-layer-embedding conv window does not have rows of n_embd_v_s()
-            struct ggml_tensor * qnext_states_all = ggml_reshape_2d(ctx0, kv_self.s_l[il], kv_self.s_l[il]->ne[0], kv_self.s_l[il]->ne[1]);
-            GGML_ASSERT((uint32_t) qnext_states_all->ne[1] == qnext_state_slots);
-            struct ggml_tensor * qnext_state_copy = ggml_view_1d(ctx0, state_copy, qnext_state_slots, 0);
-            struct ggml_tensor * qnext_states = ggml_get_rows(ctx0, qnext_states_all, qnext_state_copy);
+            for (ggml_tensor * s_l : llm_cache_parts(model, kv_self.s_l[il])) {
+                // a layer holding a per-layer-embedding conv window does not have rows of n_embd_v_s()
+                struct ggml_tensor * qnext_states_all = ggml_reshape_2d(ctx0, s_l, s_l->ne[0], s_l->ne[1]);
+                GGML_ASSERT((uint32_t) qnext_states_all->ne[1] == qnext_state_slots);
+                struct ggml_tensor * qnext_state_copy = ggml_view_1d(ctx0, state_copy, qnext_state_slots, 0);
+                struct ggml_tensor * qnext_states = ggml_get_rows(ctx0, qnext_states_all, qnext_state_copy);
 
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, qnext_states, kv_self.s_l[il]));
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, qnext_states, s_l));
+            }
         }
     }
 
