@@ -2745,7 +2745,7 @@ bool create_tensors_helper::create_qwen35moe_tensors(const LLM_TN & tn) {
         }
         int flags = llama_model_loader::TENSOR_NOT_REQUIRED;
         if (!model.mtp) flags |= llama_model_loader::TENSOR_SKIP;
-        auto output_mtp = create_tensor(ctx_output, "output_extra.weight", {n_embd, n_vocab}, flags);
+        auto output_mtp = create_tensor(ctx_out, "output_extra.weight", {n_embd, n_vocab}, flags);
         if (model.mtp) {
             model.output_mtp = output_mtp;
             if (!model.output_mtp) {
@@ -8186,6 +8186,9 @@ bool create_tensors_helper::create_tensors() {
                     if (auto it = split_tensors.find(model.output_norm); it != split_tensors.end() && !ggml_backend_buft_is_host(model.buft_output.buft_matrix)) {
                         auto ctx_split = ctx_map[model.buft_output.buft_matrix];
                         prepare_split_tensors(-1, ctx_split, model.output_norm, model.split_output_norm, split, mem_used);
+                    }
+                    if (model.output_mtp && model.output_mtp != model.output && split_tensors.count(model.output_mtp)) {
+                        prepare_split_tensors(1, ctx_split, model.output_mtp, model.split_output_mtp, split, mem_used);
                     }
                 }
             }

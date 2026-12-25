@@ -700,6 +700,8 @@ struct llama_model {
 
     llama_split_tensor split_output;
     llama_split_tensor split_output_norm;
+    llama_split_tensor split_output_mtp;                       // --numa tp
+    std::vector<std::unique_ptr<ggml_tensor>> output_mtp_parts; // of output_mtp_ptr
 
     std::vector<llama_layer> layers;
 

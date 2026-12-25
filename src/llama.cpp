@@ -3583,65 +3583,40 @@ static void llm_load_print_meta(llama_model_loader & ml, llama_model & model) {
 
 }
 
-static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type) {
-    if (new_type == GGML_TYPE_COUNT || !model.output) return;
-    if (model.output_mtp && model.output_mtp != model.output) {
-        LLAMA_LOG_WARN("%s: MTP output tensor is already present => not requantizing\n", __func__);
-        return;
-    }
-    if (model.output->type == new_type) {
-        LLAMA_LOG_WARN("%s: output tensor is already of type %s => not requantizing\n", __func__, ggml_type_name(new_type));
-    }
-    auto [other_type, n_interleaved] = interleaved_properties(new_type);
-    if (model.output->ne[1] % n_interleaved != 0) {
-        LLAMA_LOG_WARN("%s: number of rows %ld is not a multiple of %d row interleaving for %s\n", __func__,
-                model.output->ne[1], n_interleaved, ggml_type_name(new_type));
-        LLAMA_LOG_WARN("%s: using %s instead of %s\n", __func__, ggml_type_name(other_type), ggml_type_name(new_type));
-        new_type = other_type;
-        n_interleaved = 1;
-    }
-    auto nbytes_orig = ggml_nbytes(model.output);
-    auto row_size    = ggml_row_size(new_type, model.output->ne[0]);
-    auto nbytes_new  = row_size*ggml_nrows(model.output);
-    if (nbytes_new >= nbytes_orig) {
-        LLAMA_LOG_WARN("%s: if requantized to %s the output tensor size would be %zu, which is >= the current size %zu => not requantizing\n", __func__, ggml_type_name(new_type), nbytes_new, nbytes_orig);
-        return;
-    }
+// A copy of `tensor` in another type, in its own buffer. NULL if the buffer cannot be allocated.
+static std::unique_ptr<ggml_tensor> llm_requantize_tensor(llama_model & model, const ggml_tensor * tensor, ggml_type new_type,
+        int n_interleaved, const char * name) {
+    const auto nbytes_orig = ggml_nbytes(tensor);
+    const auto row_size    = ggml_row_size(new_type, tensor->ne[0]);
+    const auto nbytes_new  = row_size*ggml_nrows(tensor);
+    const bool is_host = ggml_backend_buffer_is_host(tensor->buffer);
 
-    LLAMA_LOG_INFO("====== Creating extra output tensor of type %s for MTP usage. Additional memory required is %.2f MiB\n",
-            ggml_type_name(new_type), nbytes_new/1024./1024.);
-
-    bool is_host = ggml_backend_buffer_is_host(model.output->buffer);
-
-    auto tensor_data = model.output->data;
+    auto tensor_data = tensor->data;
     std::vector<char> tensor_data_buf;
     if (!is_host) {
         tensor_data_buf.resize(nbytes_orig);
-        ggml_backend_tensor_get(model.output, tensor_data_buf.data(), 0, nbytes_orig);
+        ggml_backend_tensor_get(tensor, tensor_data_buf.data(), 0, nbytes_orig);
         tensor_data = tensor_data_buf.data();
     }
 
     auto tt_new  = ggml_internal_get_type_traits(new_type);
-    auto new_output = std::make_unique<ggml_tensor>(*model.output);
+    auto new_output = std::make_unique<ggml_tensor>(*tensor);
     new_output->type = new_type;
     new_output->nb[0] = tt_new.type_size;
     new_output->nb[1] = row_size;
     new_output->nb[2] = new_output->nb[1] * new_output->ne[1];
     new_output->nb[3] = new_output->nb[2] * new_output->ne[2];
     GGML_ASSERT(ggml_nbytes(new_output.get()) == nbytes_new);
-    new_output->extra = nullptr;
-    // --numa tp: the output layer is split, the copy for MTP is whole and belongs to the rank of the MTP layer
-    auto buft = model.output->extra ? model.buft_output.buft : ggml_backend_buffer_get_type(model.output->buffer);
-    new_output->buffer = ggml_backend_buft_alloc_buffer(buft, nbytes_new);
+    new_output->buffer = ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(tensor->buffer), nbytes_new);
     if (new_output->buffer == nullptr) {
         LLAMA_LOG_WARN("%s: failed to allocate %zu bytes for the extra output tensor => not requantizing\n", __func__, nbytes_new);
-        return;
+        return nullptr;
     }
     model.bufs.push_back(new_output->buffer);
     new_output->data   = ggml_backend_buffer_get_base(new_output->buffer);
     new_output->op     = GGML_OP_NONE;
     for (int j = 0; j < GGML_MAX_SRC; ++j) new_output->src[j] = nullptr;
-    ggml_set_name(new_output.get(), "output_extra.weight");
+    ggml_set_name(new_output.get(), name);
     ggml_backend_buffer_set_usage(new_output->buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
     std::vector<char> new_data_buf;
@@ -3653,7 +3628,7 @@ static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type
 
     int nthread = std::max<int>(1, std::thread::hardware_concurrency()/2);
 
-    auto compute = [t = model.output, tensor_data, new_data, nthread, new_type, n_interleaved] (int ith) {
+    auto compute = [t = tensor, tensor_data, new_data, nthread, new_type, n_interleaved] (int ith) {
         std::vector<float> work(t->ne[0]*n_interleaved);
         auto tt_orig = ggml_internal_get_type_traits(t->type);
         auto tt_new  = ggml_internal_get_type_traits(new_type);
@@ -3670,10 +3645,77 @@ static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type
     if (!is_host) {
         ggml_backend_tensor_set(new_output.get(), new_data, 0, nbytes_new);
     }
+    return new_output;
+}
 
-    model.output_mtp_ptr = std::move(new_output);
-    model.output_mtp     = model.output_mtp_ptr.get();
+static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type) {
+    if (new_type == GGML_TYPE_COUNT || !model.output) return;
+    if (model.output_mtp && model.output_mtp != model.output) {
+        LLAMA_LOG_WARN("%s: MTP output tensor is already present => not requantizing\n", __func__);
+        return;
+    }
+    if (model.output->type == new_type) {
+        LLAMA_LOG_WARN("%s: output tensor is already of type %s => not requantizing\n", __func__, ggml_type_name(new_type));
+    }
+    // --numa tp: the ranks hold the rows, each one converts its own
+    const auto * split = (const ggml_split_tensor_t *) model.output->extra;
+    std::vector<const ggml_tensor *> parts;
+    if (split) {
+        for (int id = 0; id < split->n_device; ++id) if (split->splits[id]) parts.push_back(split->splits[id]);
+    } else {
+        parts.push_back(model.output);
+    }
+    auto [other_type, n_interleaved] = interleaved_properties(new_type);
+    for (auto t : parts) {
+        if (t->ne[1] % n_interleaved == 0) continue;
+        LLAMA_LOG_WARN("%s: number of rows %ld is not a multiple of %d row interleaving for %s\n", __func__,
+                t->ne[1], n_interleaved, ggml_type_name(new_type));
+        LLAMA_LOG_WARN("%s: using %s instead of %s\n", __func__, ggml_type_name(other_type), ggml_type_name(new_type));
+        new_type = other_type;
+        n_interleaved = 1;
+        break;
+    }
+    auto nbytes_orig = ggml_nbytes(model.output);
+    auto row_size    = ggml_row_size(new_type, model.output->ne[0]);
+    auto nbytes_new  = row_size*ggml_nrows(model.output);
+    if (nbytes_new >= nbytes_orig) {
+        LLAMA_LOG_WARN("%s: if requantized to %s the output tensor size would be %zu, which is >= the current size %zu => not requantizing\n", __func__, ggml_type_name(new_type), nbytes_new, nbytes_orig);
+        return;
+    }
 
+    LLAMA_LOG_INFO("====== Creating extra output tensor of type %s for MTP usage. Additional memory required is %.2f MiB\n",
+            ggml_type_name(new_type), nbytes_new/1024./1024.);
+
+    if (!split) {
+        auto new_output = llm_requantize_tensor(model, model.output, new_type, n_interleaved, "output_extra.weight");
+        if (!new_output) return;
+        model.output_mtp_ptr = std::move(new_output);
+        model.output_mtp     = model.output_mtp_ptr.get();
+        return;
+    }
+
+    std::vector<std::unique_ptr<ggml_tensor>> new_parts(split->n_device);
+    for (int id = 0; id < split->n_device; ++id) {
+        if (!split->splits[id]) continue;
+        new_parts[id] = llm_requantize_tensor(model, split->splits[id], new_type, n_interleaved, format("output_extra.weight.%d", id).c_str());
+        if (!new_parts[id]) return;
+    }
+    // the parent has no storage, like the parent of the output layer
+    auto parent = std::make_unique<ggml_tensor>(*model.output);
+    parent->type  = new_type;
+    parent->nb[0] = ggml_internal_get_type_traits(new_type).type_size;
+    parent->nb[1] = row_size;
+    parent->nb[2] = parent->nb[1] * parent->ne[1];
+    parent->nb[3] = parent->nb[2] * parent->ne[2];
+    ggml_set_name(parent.get(), "output_extra.weight");
+    auto & s = model.split_output_mtp;
+    for (auto & t : new_parts) s.tensor_splits.push_back(t.get());
+    s.ggml = *split;
+    s.ggml.splits = s.tensor_splits.data();
+    parent->extra = &s.ggml;
+    model.output_mtp_parts = std::move(new_parts);
+    model.output_mtp_ptr   = std::move(parent);
+    model.output_mtp       = model.output_mtp_ptr.get();
 }
 
 // Compute the combined wkv_b tensor of one layer from the current wk_b/wv_b

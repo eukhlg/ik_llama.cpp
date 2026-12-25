@@ -987,7 +987,7 @@ bool llama_numa_tp_check_memory(const std::map<ggml_backend_buffer_type_t, ggml_
     size_t host = 0;                          // stays, on any node
     size_t largest_read = 0, sum_read = 0;    // tensors that are read through a buffer of their full size
     size_t largest_row  = 0;
-    int    output_rank  = output && output->extra ? GGML_NUMA_TP_RANKS - 1 : -1; // of the requantized copy
+    int    output_rank  = -1;
     bool   ok = true;
     for (const auto & [buft, ctx] : ctx_map) {
         if (!ggml_get_first_tensor(ctx)) continue;
@@ -1019,9 +1019,15 @@ bool llama_numa_tp_check_memory(const std::map<ggml_backend_buffer_type_t, ggml_
     // every loading thread keeps a buffer as large as the largest tensor it has read
     ok = llama_add_size(loading, largest_read > sum_read/n_load_threads ? sum_read : largest_read*n_load_threads) && ok;
     if (output && extra_output_type != GGML_TYPE_COUNT) {
-        const size_t size = ggml_row_size(extra_output_type, output->ne[0])*ggml_nrows(output);
-        if (output_rank >= 0) ok = llama_add_size(rank[output_rank], size, huge) && ok;
-        else                  ok = llama_add_size(host, size, huge) && ok;
+        const size_t row  = ggml_row_size(extra_output_type, output->ne[0]);
+        const size_t size = row*ggml_nrows(output);
+        if (auto split = (const ggml_split_tensor_t *) output->extra) {
+            for (int r = 0; r < GGML_NUMA_TP_RANKS; ++r) {
+                if (split->splits[r]) ok = llama_add_size(rank[r], row*ggml_nrows(split->splits[r]), huge) && ok;
+            }
+        } else {
+            ok = llama_add_size(output_rank >= 0 ? rank[output_rank] : host, size, huge) && ok;
+        }
         ok = llama_add_size(requantizing, ggml_nbytes(output)) && llama_add_size(requantizing, size) && ok;
     }
     if (repack) { // up to 16 rows in every thread
