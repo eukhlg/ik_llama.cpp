@@ -295,8 +295,10 @@ struct ggml_tensor * llm_build_context::build_qwen35moe_mtp(
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
 
+    // a split layer selects the rows on every rank, before the partial results are summed
+    const bool split_layer = mtp_layer.wq->extra != nullptr;
     cur = build_std_attention(gf, mtp_layer.attn_norm, cur,
-            inp_pos, nullptr, nullptr,
+            inp_pos, split_layer && emit_logits ? inp_out_ids : nullptr, nullptr,
             KQ_mask, nullptr, nullptr,
             kq_scale, 0.0f, 0, il, true, false, true, false, true, nullptr);
 
@@ -304,7 +306,7 @@ struct ggml_tensor * llm_build_context::build_qwen35moe_mtp(
         return cur;
     }
 
-    if (inp_out_ids) {
+    if (inp_out_ids && !split_layer) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }
 

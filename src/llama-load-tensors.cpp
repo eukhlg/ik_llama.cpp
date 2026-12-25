@@ -238,7 +238,7 @@ struct create_tensors_helper : public create_tensors_helper_interface {
     inline ggml_context * ctx_for_layer_split(int i) const {
         const bool is_mtp_layer = model.hparams.nextn_predict_layers > 0 &&
                                   static_cast<uint32_t>(i) >= model.hparams.n_layer - model.hparams.nextn_predict_layers;
-        const bool mtp_can_use_graph_split = model.arch == LLM_ARCH_GLM4_MOE || model.arch == LLM_ARCH_QWEN35;
+        const bool mtp_can_use_graph_split = model.arch == LLM_ARCH_GLM4_MOE || model.arch == LLM_ARCH_QWEN35 || model.numa_tp;
         return is_mtp_layer && !mtp_can_use_graph_split ? ctx_map.at(model.buft_layer[i].buft) : ctx_map.at(model.buft_layer[i].buft_matrix);
     }
 
@@ -2776,7 +2776,7 @@ bool create_tensors_helper::create_qwen35moe_tensors(const LLM_TN & tn) {
         const bool is_mtp_layer = hparams.nextn_predict_layers > 0 &&
                                   static_cast<uint32_t>(i) >= n_layer - hparams.nextn_predict_layers;
 
-        auto ctx_split = is_mtp_layer ? ctx_for_layer(i) : ctx_for_layer_split(i);
+        auto ctx_split = ctx_for_layer_split(i);
 
         auto & layer = model.layers[i];
 
@@ -2825,19 +2825,20 @@ bool create_tensors_helper::create_qwen35moe_tensors(const LLM_TN & tn) {
         layer.ffn_down_shexp     = create_tensor(ctx_split, tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", i), { n_ff_shexp, n_embd }, flags);
 
         if (is_mtp_layer) {
-            layer.nextn.eh_proj          = create_tensor(ctx_split,
+            auto ctx_layer = ctx_for_layer(i); // small, not split
+            layer.nextn.eh_proj          = create_tensor(ctx_layer,
                     tn(LLM_TENSOR_NEXTN_EH_PROJ, "weight", i),
                     { 2 * n_embd, n_embd },
                     flags | llama_model_loader::TENSOR_NOT_REQUIRED);
-            layer.nextn.enorm            = create_tensor(ctx_split,
+            layer.nextn.enorm            = create_tensor(ctx_layer,
                     tn(LLM_TENSOR_NEXTN_ENORM, "weight", i),
                     { n_embd },
                     flags);
-            layer.nextn.hnorm            = create_tensor(ctx_split,
+            layer.nextn.hnorm            = create_tensor(ctx_layer,
                     tn(LLM_TENSOR_NEXTN_HNORM, "weight", i),
                     { n_embd },
                     flags);
-            layer.nextn.shared_head_norm = create_tensor(ctx_split,
+            layer.nextn.shared_head_norm = create_tensor(ctx_layer,
                     tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i),
                     { n_embd },
                     flags | llama_model_loader::TENSOR_NOT_REQUIRED);
@@ -7731,7 +7732,7 @@ bool create_tensors_helper::create_tensors() {
         };
         for (int il = 0; il < n_layer; ++il) {
             // For now only run MTP into the per-layer
-            if (model.mtp && hparams.nextn_predict_layers > 0 &&
+            if (model.mtp && hparams.nextn_predict_layers > 0 && !model.numa_tp &&
                 model.arch != LLM_ARCH_QWEN35 &&
                 model.arch != LLM_ARCH_GLM4_MOE &&
                 static_cast<uint32_t>(il) >= static_cast<uint32_t>(n_layer) - hparams.nextn_predict_layers) {

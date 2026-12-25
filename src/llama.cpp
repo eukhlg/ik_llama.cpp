@@ -1356,7 +1356,7 @@ static inline bool llama_kv_qnext_seq_id_in_range(const llama_kv_cache & cache, 
 }
 
 static bool llama_mtp_tail_uses_layer_cache(const llama_model & model) {
-    return model.hparams.nextn_predict_layers > 0 &&
+    return model.hparams.nextn_predict_layers > 0 && !model.numa_tp && // --numa tp splits the MTP layer
         (model.arch == LLM_ARCH_GLM_DSA ||
          model.arch == LLM_ARCH_GLM5NEXT ||
          model.arch == LLM_ARCH_NEMOCHONK ||
