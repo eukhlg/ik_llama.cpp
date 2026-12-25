@@ -47,6 +47,8 @@ bool ggml_numa_is_rank_cpus(const int32_t * cpus);
 // Pin the calling thread. Costs a system call only if this thread is not pinned to the CPU yet. False (with one
 // message per process) if the system refused; the call is not repeated then.
 bool ggml_numa_pin_worker(int cpu);
+// Free and reclaimable memory of a node in bytes (host-wide sysfs view), 0 if unreadable.
+size_t ggml_numa_node_available(int node);
 
 // Directly placed weights share the original storage across nodes.
 struct ggml_numa_copies {

@@ -10,6 +10,7 @@
 #ifdef GGML_NUMA_SHARD
 
 #include "llama-context.h"
+#include <map>
 
 // Internal NUMA placement helpers. Public llama API remains in llama.h.
 struct llama_hparams;
@@ -34,6 +35,10 @@ llama_ckpt_numa_plan llama_per_step_numa_bind(llama_kv_cache::gpu_checkpoint & c
 void llama_per_step_numa_report(const llama_ckpt_numa_plan & plan);
 bool llama_numa_place_weights(const llama_model & model);
 void llama_numa_preplace_kv(struct llama_kv_cache & cache, const llama_hparams & hparams, ggml_backend_buffer_t buf);
+// --numa tp: check the weights of both ranks, and what loading, --mtp-requantize-output-tensor and -rtr need for a
+// while, before anything is allocated. KV cache and compute buffers are checked when they are allocated.
+bool llama_numa_tp_check_memory(const std::map<ggml_backend_buffer_type_t, ggml_context *> & ctx_map,
+        const ggml_tensor * output, ggml_type extra_output_type, bool repack);
 bool llama_numa_copy_kv_cache(struct llama_kv_cache & cache, const llama_hparams & hparams);
 
 #endif // GGML_NUMA_SHARD

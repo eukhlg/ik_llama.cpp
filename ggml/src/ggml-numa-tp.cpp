@@ -320,9 +320,19 @@ static void prefault(int rank, void * data, size_t size) {
     for (auto & w : workers) if (w.joinable()) w.join();
 }
 
+// Faulting in more than a node has does not fail, it wakes the OOM killer: the memory is bound to the node.
+static bool rank_has_memory(int rank, size_t size) {
+    const size_t avail = ggml_numa_node_available(rank); // 0: unknown
+    if (size <= SIZE_MAX/2 && (avail == 0 || size + size/16 <= avail)) return true;
+    fprintf(stderr, "NUMA TP: rank %d (node %d) needs %.2f MiB, %.2f MiB available\n",
+            rank, ggml_numa_node_id(rank), size/1048576., avail/1048576.);
+    return false;
+}
+
 GGML_CALL static ggml_backend_buffer_t rank_buft_alloc(ggml_backend_buffer_type_t buft, size_t size) {
     const int rank = ggml_backend_buft_numa_rank(buft);
     size = std::max<size_t>(size, 1);
+    if (!rank_has_memory(rank, size)) return nullptr;
     void * data = ggml_numa_alloc(size, rank);
     if (!data) {
         fprintf(stderr, "%s: failed to allocate %zu bytes for NUMA rank %d (node %d)\n", __func__, size, rank, ggml_numa_node_id(rank));
@@ -478,6 +488,9 @@ bool ggml_backend_numa_split_plan(const ggml_context * ctx, size_t size[N_RANKS]
 ggml_backend_buffer_t ggml_backend_numa_split_alloc_ctx_tensors(ggml_context * ctx) {
     size_t size[N_RANKS];
     if (!ggml_backend_numa_split_plan(ctx, size)) return nullptr;
+    for (int r = 0; r < N_RANKS; ++r) {
+        if (!rank_has_memory(r, size[r])) return nullptr; // before the first rank has faulted its pages in
+    }
 
     std::unique_ptr<split_buffer_context> bctx(new split_buffer_context);
     size_t total = 0;

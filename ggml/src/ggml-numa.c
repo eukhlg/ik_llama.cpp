@@ -344,6 +344,24 @@ void ggml_numa_no_fallback(const struct ggml_tensor * dst, const char * reason) 
                (long long) src->ne[0], (long long) src->ne[1], (long long) src->ne[2], (long long) src->ne[3]);
 }
 
+size_t ggml_numa_node_available(int node) {
+    char path[96];
+    snprintf(path, sizeof(path), "/sys/devices/system/node/node%d/meminfo", ggml_numa_node_id(node));
+    FILE * f = fopen(path, "r");
+    if (!f) return 0;
+    size_t free_kb = 0, file_kb = 0, shmem_kb = 0;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        int nd; char key[64]; size_t v;
+        if (sscanf(line, "Node %d %63[^:]: %zu", &nd, key, &v) != 3) continue;
+        if (strcmp(key, "MemFree") == 0) free_kb = v;
+        else if (strcmp(key, "FilePages") == 0) file_kb = v;
+        else if (strcmp(key, "Shmem") == 0) shmem_kb = v;
+    }
+    fclose(f);
+    return (free_kb + (file_kb > shmem_kb ? file_kb - shmem_kb : 0)) * 1024;
+}
+
 #if defined(__gnu_linux__)
 #ifndef MPOL_BIND
 #define MPOL_BIND 2

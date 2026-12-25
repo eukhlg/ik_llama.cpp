@@ -5944,6 +5944,12 @@ static bool llm_load_tensors(
 
     model.mappings.reserve(ml.mappings.size());
 
+#ifdef GGML_NUMA_SHARD
+    if (model.numa_tp && !dry_run && !llama_numa_tp_check_memory(ctx_map, model.output, extra_output_type, ml.repack_tensors)) {
+        throw std::runtime_error("not enough memory for the weights of the CPU ranks");
+    }
+#endif
+
     // create the backend buffers
     std::vector<std::pair<ggml_context *, llama_buf_map>> ctx_bufs;
     ctx_bufs.reserve(ctx_map.size());

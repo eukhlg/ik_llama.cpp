@@ -35,6 +35,9 @@ using llama_buf_map = std::unordered_map<uint32_t, ggml_backend_buffer_t>;
 
 struct llama_layer;
 
+// threads that read the tensors (LLAMA_LOAD_THREADS)
+int llama_load_threads();
+
 struct llama_model_loader {
     int n_kv      = 0;
     int n_tensors = 0;

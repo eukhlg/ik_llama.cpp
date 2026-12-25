@@ -210,6 +210,34 @@ static void test_rank_memory() {
     ggml_free(ctx);
 }
 
+// allocations that cannot succeed leave nothing behind
+static void test_out_of_memory() {
+    printf("out of memory\n");
+    for (int r = 0; r < 2; ++r) {
+        auto buft = ggml_backend_numa_rank_buffer_type(r);
+        assert(!ggml_backend_buft_alloc_buffer(buft, SIZE_MAX - 100));
+        assert(!ggml_backend_buft_alloc_buffer(buft, (size_t) 1 << 50));
+    }
+    // weights[i]: a small part on rank 0 and `rows` rows of 4 TiB on rank 1; metadata only
+    for (int64_t rows : {(int64_t) 1 << 8, (int64_t) 1 << 20}) { // 1 PiB; 2^62 bytes, four of them overflow
+        ggml_context * ctx = ggml_init({ggml_tensor_overhead()*16, nullptr, true});
+        ggml_tensor * weights[4], * parts[4][2];
+        ggml_split_tensor_t splits[4];
+        for (int i = 0; i < 4; ++i) {
+            weights[i]  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+            parts[i][0] = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+            parts[i][1] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (int64_t) 1 << 40, rows);
+            splits[i]   = {2, 1, weights[i], parts[i]};
+            weights[i]->extra = &splits[i];
+        }
+        size_t size[2];
+        assert(ggml_backend_numa_split_plan(ctx, size) == (rows == 1 << 8));
+        assert(!ggml_backend_numa_split_alloc_ctx_tensors(ctx));
+        for (int i = 0; i < 4; ++i) assert(!weights[i]->buffer && !parts[i][0]->buffer && !parts[i][0]->data && !parts[i][1]->data);
+        ggml_free(ctx);
+    }
+}
+
 static void test_teams(ggml_backend_t rank[2]) {
     printf("worker teams\n");
     ggml_context * ctx = ggml_init({ggml_tensor_overhead()*64 + ggml_graph_overhead()*2, nullptr, true});
@@ -511,6 +539,7 @@ int main() {
         return 77;
     }
     test_rank_memory();
+    test_out_of_memory();
     ggml_backend_t rank[2] = { ggml_backend_numa_rank_init(0), ggml_backend_numa_rank_init(1) };
     assert(rank[0] && rank[1] && ggml_backend_numa_rank(rank[1]) == 1);
     test_teams(rank);

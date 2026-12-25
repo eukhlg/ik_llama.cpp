@@ -1736,6 +1736,11 @@ void llama_model_loader::load_data_for(struct ggml_tensor * cur) const {
 }
 
 // Returns false if canceled by progress_callback
+int llama_load_threads() {
+    const char * value = getenv("LLAMA_LOAD_THREADS");
+    return value ? std::max(1, atoi(value)) : 8;
+}
+
 bool llama_model_loader::load_all_data(
             struct ggml_context * ctx,
             [[maybe_unused]] llama_model * model,
@@ -1748,7 +1753,7 @@ bool llama_model_loader::load_all_data(
     std::vector<std::future<std::pair<ggml_tensor *, bool>>> validation_result;
 
     // Number of worker threads for cuda and host tensor loading.
-    const int n_workers = getenv("LLAMA_LOAD_THREADS") ? std::max(1, atoi(getenv("LLAMA_LOAD_THREADS"))) : 8;
+    const int n_workers = llama_load_threads();
 
     std::vector<std::vector<no_init<uint8_t>>> read_bufs(n_workers);
 
