@@ -61,13 +61,23 @@ GGML_API void ggml_backend_numa_rank_set_abort_callback(ggml_backend_t backend, 
 void ggml_numa_tp_run(ggml_backend_t rank0, ggml_backend_t rank1, const std::function<void(int)> & fn);
 // Both teams wait for each other (inside ggml_numa_tp_run only).
 void ggml_numa_tp_sync(int rank);
-// Sum the two operands of a GGML_OP_REDUCE node into both of them. Called by both teams.
+// Sum the two operands of a validated GGML_OP_REDUCE node into both of them. Called by both teams.
 void ggml_numa_tp_reduce(int rank, ggml_tensor * node);
 
 // true for a reduction that has to be computed
 bool ggml_numa_tp_is_reduce(const ggml_tensor * node);
 // First node that would read or write a partitioned tensor through its parent, which has no storage. NULL: none.
 GGML_API const ggml_tensor * ggml_numa_tp_find_unsupported(const ggml_cgraph * graph);
+
+// One split of the scheduler and the rank that computes it
+struct ggml_numa_tp_segment {
+    const ggml_cgraph * graph;
+    int rank;
+};
+// Check everything the executor relies on, before it starts: the ranks, types, shapes, memory and lifetime of the
+// partial results of every sum, and the aliases made by FAKE_CPY. Addresses are only checked if `allocated`.
+// Prints the first problem and returns false. Meant for graph allocation, not for every evaluation.
+GGML_API bool ggml_numa_tp_validate(const ggml_numa_tp_segment * segments, int n_segments, bool allocated);
 
 // Counters of the executor (GGML_NUMA_TP_STATS=1)
 struct ggml_numa_tp_stats {

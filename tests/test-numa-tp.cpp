@@ -7,6 +7,7 @@
 #include "ggml-numa.h"
 #include "ggml-numa-tp.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -284,6 +285,63 @@ static void test_reduce(ggml_backend_t rank[2]) {
     }
 }
 
+// graphs that must be refused before the ranks start
+static void test_validate() {
+    printf("validation\n");
+    ggml_context * ctx = ggml_init({ggml_tensor_overhead()*32 + 3*ggml_graph_overhead(), nullptr, true});
+    ggml_backend_buffer_t buf[2];
+    for (int r = 0; r < 2; ++r) buf[r] = ggml_backend_buft_alloc_buffer(ggml_backend_numa_rank_buffer_type(r), 4096);
+    auto place = [&](ggml_tensor * t, int rank, size_t offset) {
+        t->buffer = buf[rank];
+        t->data   = (char *) ggml_backend_buffer_get_base(buf[rank]) + offset;
+        return t;
+    };
+    ggml_tensor * x[2], * part[2];
+    for (int r = 0; r < 2; ++r) {
+        x[r]    = place(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64), r, 0);
+        part[r] = place(ggml_sqr(ctx, x[r]), r, 1024);
+    }
+    ggml_tensor * sum = ggml_reduce(ctx, part, 2, GGML_OP_ADD);
+    sum->buffer = part[1]->buffer;
+    sum->data   = part[1]->data;
+    ggml_tensor * other = place(ggml_sqr(ctx, x[0]), 0, 2048); // unrelated work of rank 0 before the sum
+
+    ggml_cgraph * graph[3];
+    for (auto & g : graph) g = ggml_new_graph(ctx);
+    auto set = [](ggml_cgraph * g, std::vector<ggml_tensor *> nodes) {
+        std::copy(nodes.begin(), nodes.end(), g->nodes);
+        g->n_nodes = (int) nodes.size();
+    };
+    set(graph[0], {part[0], other});
+    set(graph[1], {part[1]});
+    set(graph[2], {sum});
+    const ggml_numa_tp_segment segments[3] = {{graph[0], 0}, {graph[1], 1}, {graph[2], 1}};
+    auto ok = [&](bool allocated = true) { return ggml_numa_tp_validate(segments, 3, allocated); };
+    assert(ok() && ok(false));
+
+    part[0]->type = GGML_TYPE_F16;       assert(!ok() && !ok(false)); part[0]->type = GGML_TYPE_F32;
+    part[0]->ne[0] = 32;                 assert(!ok(false));          part[0]->ne[0] = 64;
+    part[0]->nb[0] = 8;                  assert(!ok(false));          part[0]->nb[0] = 4;
+    sum->src[0] = nullptr;               assert(!ok(false));          sum->src[0] = part[0];
+    sum->op_params[2] = 1;               assert(!ok(false));          sum->op_params[2] = 2;
+    place(part[0], 1, 1024);             assert(!ok());               // memory of the other rank
+    place(part[0], 0, 4096 - 64);        assert(!ok());               // past the end of the buffer
+    place(part[0], 0, 1024);             assert(ok());
+    place(other, 0, 1024 + 128);         assert(!ok());               // written over the partial result
+    place(other, 0, 2048);               assert(ok());
+    set(graph[0], {other});              assert(!ok());               // never computed
+    set(graph[0], {part[0], other});
+    set(graph[2], {other, sum});         assert(!ok(false));          // not the first node
+
+    // dst holds src only because both are operands of the sum
+    ggml_tensor * alias = ggml_fake_cpy(ctx, part[0], part[1]);
+    alias->buffer = part[0]->buffer; alias->data = part[0]->data;
+    set(graph[2], {sum, alias});         assert(ok());
+    alias->src[1] = x[1];                assert(!ok());
+    for (int r = 0; r < 2; ++r) ggml_backend_buffer_free(buf[r]);
+    ggml_free(ctx);
+}
+
 int main() {
     ggml_free(ggml_init({0, nullptr, false}));
     test_cuts();
@@ -299,6 +357,7 @@ int main() {
     test_teams(rank);
     test_team_size(rank);
     test_reduce(rank);
+    test_validate();
     ggml_backend_free(rank[0]);
     ggml_backend_free(rank[1]);
     printf("test-numa-tp: ok\n");

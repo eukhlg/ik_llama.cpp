@@ -2459,6 +2459,16 @@ static bool ggml_backend_sched_is_numa_tp(ggml_backend_sched_t sched) {
            ggml_backend_numa_rank(sched->backends[1]) == 1;
 }
 
+// Reject a graph the ranks cannot compute while nothing runs yet. Reused graphs are not checked again.
+static bool ggml_backend_sched_validate_numa_tp(ggml_backend_sched_t sched, bool allocated) {
+    if (!ggml_backend_sched_is_numa_tp(sched)) return true;
+    std::vector<ggml_numa_tp_segment> segments(sched->n_splits);
+    for (int i = 0; i < sched->n_splits; ++i) {
+        segments[i] = { &sched->splits[i].graph, sched->splits[i].backend_id };
+    }
+    return ggml_numa_tp_validate(segments.data(), sched->n_splits, allocated);
+}
+
 // Both ranks walk the same list of splits and compute their own ones, so everything between two
 // synchronization points runs at the same time. They meet where data crosses ranks: at split inputs and at
 // reductions. Splits of the CPU backend (embeddings, inputs) run on rank 0.
@@ -2467,12 +2477,6 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
     const bool timed = ggml_numa_tp_stats_enabled();
     auto & stats = ggml_numa_tp_stats_get();
     const int64_t t_start = timed ? ggml_time_us() : 0;
-
-    for (int i = 0; i < sched->n_splits; ++i) {
-        if (const ggml_tensor * node = ggml_numa_tp_find_unsupported(&sched->splits[i].graph)) {
-            GGML_ABORT("--numa tp: %s (%s) uses a partitioned tensor as a whole", node->name, ggml_op_name(node->op));
-        }
-    }
 
     ggml_numa_tp_run(sched->backends[0], sched->backends[1], [&](int rank) {
         std::vector<int32_t> ids;
@@ -2487,9 +2491,9 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
 
         for (int i = 0; i < sched->n_splits; ++i) {
             ggml_backend_sched_split * split = &sched->splits[i];
-            ggml_tensor * first = split->graph.nodes[0];
+            ggml_tensor * first = split->graph.n_nodes > 0 ? split->graph.nodes[0] : nullptr;
             const int  owner  = split->backend_id == 1 ? 1 : 0;
-            const bool reduce = ggml_numa_tp_is_reduce(first);
+            const bool reduce = first && ggml_numa_tp_is_reduce(first);
             if (split->n_inputs > 0 || reduce) {
                 // the sources must be complete, and must stay alive until they are copied and summed
                 sync();
@@ -3082,6 +3086,13 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
 
     ggml_backend_sched_split_graph(sched, measure_graph);
 
+#ifdef GGML_NUMA_SHARD
+    if (!ggml_backend_sched_validate_numa_tp(sched, false)) {
+        ggml_backend_sched_reset(sched);
+        return false;
+    }
+#endif
+
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
         ggml_backend_sched_reset(sched);
         return false;
@@ -3187,6 +3198,11 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
         return false;
     }
     ggml_sched_prepare_graph(sched);
+#ifdef GGML_NUMA_SHARD
+    if (!ggml_backend_sched_validate_numa_tp(sched, true)) {
+        return false;
+    }
+#endif
 
     sched->is_alloc = true;
 

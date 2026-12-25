@@ -674,7 +674,6 @@ GGML_CALL static ggml_backend_buffer_type_t rank_backend_buft(ggml_backend_t bac
 }
 
 // op_params[3] == 1: the node only groups partial results that are summed later
-static bool reduce_is_off(const ggml_tensor * node) { return node->op == GGML_OP_REDUCE && node->op_params[3] == 1; }
 bool ggml_numa_tp_is_reduce(const ggml_tensor * node) { return node->op == GGML_OP_REDUCE && node->op_params[3] != 1; }
 
 const ggml_tensor * ggml_numa_tp_find_unsupported(const ggml_cgraph * graph) {
@@ -702,7 +701,7 @@ static ggml_status compute_on_team(rank_backend_context * ctx, rank_team * team,
     for (int i = 0; i < graph->n_nodes; ++i) {
         ggml_tensor * node = graph->nodes[i];
         if (node->op == GGML_OP_FAKE_CPY || node->op == GGML_OP_REDUCE) {
-            GGML_ASSERT((i == 0 || node->op != GGML_OP_REDUCE || reduce_is_off(node)) && "a reduction must start its segment");
+            if (i > 0 && ggml_numa_tp_is_reduce(node)) return GGML_STATUS_FAILED; // see ggml_numa_tp_validate
             filtered = true;
             continue;
         }
@@ -739,15 +738,102 @@ static void sum_range(ggml_tensor * node, int64_t i0, int64_t i1) {
     }
 }
 
-static void check_reduce(const ggml_tensor * node) {
-    const ggml_tensor * a = node->src[0], * b = node->src[1];
-    GGML_ASSERT(node->op_params[0] == GGML_OP_ADD && node->op_params[1] == N_RANKS && node->op_params[2] == N_RANKS);
-    GGML_ASSERT(a && b && node->op_params[4] == 0 && "both ranks must hold a partial result");
-    GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && "CPU ranks reduce FP32 partial results only");
-    GGML_ASSERT(ggml_are_same_shape(a, b) && ggml_is_contiguous(a) && ggml_is_contiguous(b));
+static const ggml_tensor * root_of(const ggml_tensor * t) {
+    while (t->view_src) t = t->view_src;
+    return t;
+}
+
+static bool overlaps(const ggml_tensor * a, const ggml_tensor * b) {
     const char * pa = (const char *) a->data, * pb = (const char *) b->data;
-    const size_t n = ggml_nbytes(a);
-    GGML_ASSERT((pa + n <= pb || pb + n <= pa) && "partial results overlap");
+    return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
+}
+
+// Why this sum cannot be computed, NULL if it can.
+static const char * reduce_error(const ggml_tensor * node, bool allocated) {
+    const ggml_tensor * part[N_RANKS] = { node->src[0], node->src[1] };
+    if (node->op_params[0] != GGML_OP_ADD) return "only sums are supported";
+    if (node->op_params[1] != N_RANKS || node->op_params[2] != N_RANKS || node->op_params[4] != 0 || !part[0] || !part[1]) {
+        return "both ranks must hold a partial result";
+    }
+    for (auto t : part) {
+        if (t->type != GGML_TYPE_F32) return "a partial result is not FP32";
+        if (!ggml_is_contiguous(t)) return "a partial result is not contiguous";
+        if (!ggml_are_same_shape(t, node)) return "the partial results have different shapes";
+    }
+    if (!allocated || ggml_is_empty(node)) return nullptr; // empty: a batch without outputs
+    for (int r = 0; r < N_RANKS; ++r) {
+        ggml_backend_buffer_t buffer = root_of(part[r])->buffer;
+        if (!buffer || !part[r]->data) return "a partial result has no memory";
+        if (ggml_backend_buft_numa_rank(ggml_backend_buffer_get_type(buffer)) != r) return "a partial result is not in the memory of its rank";
+        const char * base = (const char *) ggml_backend_buffer_get_base(buffer), * data = (const char *) part[r]->data;
+        const size_t size = ggml_backend_buffer_get_size(buffer), n = ggml_nbytes(part[r]);
+        if (data < base || n > size || (size_t) (data - base) > size - n) return "a partial result is outside of its buffer";
+    }
+    if (overlaps(part[0], part[1])) return "the partial results overlap";
+    if (node->data != part[0]->data && node->data != part[1]->data) return "the result does not alias a partial result";
+    return nullptr;
+}
+
+// The last node that writes to the memory of a partial result before the sum has to be the one that computes it.
+static const char * partial_error(const ggml_numa_tp_segment * segments, int i_sum, const ggml_tensor * part) {
+    for (int i = i_sum - 1; i >= 0; --i) {
+        const ggml_cgraph * graph = segments[i].graph;
+        for (int j = graph->n_nodes - 1; j >= 0; --j) {
+            const ggml_tensor * node = graph->nodes[j];
+            switch (node->op) {
+                case GGML_OP_NONE: case GGML_OP_VIEW: case GGML_OP_RESHAPE: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE:
+                case GGML_OP_FAKE_CPY:
+                    continue;
+                case GGML_OP_REDUCE:
+                    if (!ggml_numa_tp_is_reduce(node) || (!overlaps(node->src[0], part) && !overlaps(node->src[1], part))) continue;
+                    break;
+                default:
+                    if (!node->data || !overlaps(node, part)) continue;
+            }
+            const ggml_tensor * root = root_of(part);
+            const bool same = root_of(node) == root || (node->op == GGML_OP_REDUCE && (root_of(node->src[0]) == root || root_of(node->src[1]) == root));
+            return same ? nullptr : "a partial result is overwritten before the sum";
+        }
+    }
+    return "a partial result is never computed";
+}
+
+// FAKE_CPY claims that dst already holds src: they share memory, or a sum has written the same result to both.
+static bool fake_cpy_is_alias(const ggml_numa_tp_segment * segments, int i_segment, const ggml_tensor * node) {
+    const ggml_tensor * dst = node->src[0], * src = node->src[1];
+    if (!dst || !src || node->type != src->type || dst->type != src->type || ggml_nbytes(dst) != ggml_nbytes(src) || node->data != dst->data) return false;
+    if (dst->data == src->data) return true;
+    for (int i = i_segment; i >= 0; --i) {
+        const ggml_tensor * sum = segments[i].graph->n_nodes > 0 ? segments[i].graph->nodes[0] : nullptr;
+        if (!sum || !ggml_numa_tp_is_reduce(sum)) continue;
+        const void * a = sum->src[0]->data, * b = sum->src[1]->data;
+        if ((dst->data == a && src->data == b) || (dst->data == b && src->data == a)) return true;
+    }
+    return false;
+}
+
+bool ggml_numa_tp_validate(const ggml_numa_tp_segment * segments, int n_segments, bool allocated) {
+    auto fail = [](const ggml_tensor * node, const char * why) {
+        fprintf(stderr, "NUMA TP: cannot compute %s (%s): %s\n", node->name, ggml_op_name(node->op), why);
+        return false;
+    };
+    for (int i = 0; i < n_segments; ++i) {
+        const ggml_cgraph * graph = segments[i].graph;
+        if (auto node = ggml_numa_tp_find_unsupported(graph)) return fail(node, "it uses a partitioned tensor as a whole");
+        for (int j = 0; j < graph->n_nodes; ++j) {
+            const ggml_tensor * node = graph->nodes[j];
+            if (ggml_numa_tp_is_reduce(node)) {
+                if (j > 0) return fail(node, "a sum has to be the first node of its split");
+                if (auto why = reduce_error(node, allocated)) return fail(node, why);
+                for (int r = 0; allocated && !ggml_is_empty(node) && r < N_RANKS; ++r) {
+                    if (auto why = partial_error(segments, i, node->src[r])) return fail(node, why);
+                }
+            } else if (node->op == GGML_OP_FAKE_CPY && allocated && !fake_cpy_is_alias(segments, i, node)) {
+                return fail(node, "its destination does not hold the source");
+            }
+        }
+    }
+    return true;
 }
 
 GGML_CALL static ggml_status rank_backend_compute(ggml_backend_t backend, ggml_cgraph * graph) {
@@ -761,8 +847,12 @@ GGML_CALL static ggml_status rank_backend_compute(ggml_backend_t backend, ggml_c
     auto team = ctx->teams->team[ctx->rank].get();
     ggml_status status = GGML_STATUS_SUCCESS;
     team->submit([&] {
-        if (ggml_numa_tp_is_reduce(graph->nodes[0])) {
-            check_reduce(graph->nodes[0]);
+        if (graph->n_nodes > 0 && ggml_numa_tp_is_reduce(graph->nodes[0])) {
+            if (const char * why = reduce_error(graph->nodes[0], true)) {
+                fprintf(stderr, "NUMA TP: cannot compute %s: %s\n", graph->nodes[0]->name, why);
+                status = GGML_STATUS_FAILED;
+                return;
+            }
             sum_range(graph->nodes[0], 0, ggml_nelements(graph->nodes[0]));
         }
         status = compute_on_team(ctx, team, graph);
@@ -851,7 +941,6 @@ void ggml_numa_tp_sync(int rank) {
 void ggml_numa_tp_reduce(int rank, ggml_tensor * node) {
     rank_team * team = rank_team::current();
     GGML_ASSERT(team && team->rank == rank);
-    if (rank == 0) check_reduce(node);
     // Each rank sums one half, in whole cache lines, and writes the sum to both operands.
     const int64_t line = ALIGN / sizeof(float);
     const int64_t n    = ggml_nelements(node);
