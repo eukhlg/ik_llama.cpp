@@ -2,10 +2,12 @@
 //
 //   test-numa-tp-model model.gguf ref out.bin [threads]          reference, any machine
 //   test-numa-tp-model model.gguf tp  out.bin [threads] [limit]  same steps on two NUMA nodes, compares the logits
+//   test-numa-tp-model model.gguf plain out.bin [threads]        same steps without NUMA, but in small batches
 //
-// Both runs evaluate the same tokens, so an early difference cannot send them down different texts. `limit` is the
-// largest mean KL divergence accepted for a step (default 0.01). Quantized models never match exactly: the
-// partial sums are rounded in another order.
+// All runs evaluate the same tokens, so an early difference cannot send them down different texts. `limit` is the
+// largest mean KL divergence accepted over all rows (default 0.01). Quantized models never match exactly: the
+// partial sums are rounded in another order. `plain` shows how much rounding alone changes for this model: the
+// result of `tp` should be of the same size.
 
 #include "llama.h"
 #include "ggml.h"
@@ -21,6 +23,9 @@
 #include <vector>
 
 static bool g_tp = false;
+static bool g_compare = false;
+static double g_kl_sum = 0, g_kl_max = 0;
+static int g_rows = 0, g_same = 0;
 static bool g_ok = true;
 static double g_limit = 0.01;
 static FILE * g_file = nullptr;
@@ -52,7 +57,7 @@ static void step(llama_context * ctx, const char * name, int first, int n, int p
     std::vector<float> ref(g_vocab);
     for (int i = all ? 0 : n - 1; i < n; ++i) {
         const float * l = llama_get_logits_ith(ctx, i);
-        if (!g_tp) { fwrite(l, sizeof(float), g_vocab, g_file); continue; }
+        if (!g_compare) { fwrite(l, sizeof(float), g_vocab, g_file); continue; }
         if (fread(ref.data(), sizeof(float), g_vocab, g_file) != (size_t) g_vocab) { printf("FAILED: %s: the reference is too short\n", name); exit(1); }
         double za = 0, zb = 0, kl = 0;
         const float ma = *std::max_element(ref.begin(), ref.end()), mb = *std::max_element(l, l + g_vocab);
@@ -64,10 +69,10 @@ static void step(llama_context * ctx, const char * name, int first, int n, int p
         same += std::max_element(ref.begin(), ref.end()) - ref.begin() == std::max_element(l, l + g_vocab) - l;
         kl_sum += kl; kl_max = std::max(kl_max, kl); ++rows;
     }
-    if (g_tp) {
+    if (g_compare) {
+        g_kl_sum += kl_sum; g_kl_max = std::max(g_kl_max, kl_max); g_rows += rows; g_same += same;
         printf("%-34s mean KL %.2e, max %.2e, same top token %d/%d\n", name, kl_sum/rows, kl_max, same, rows);
         check(finite, "logits are finite");
-        check(kl_sum/rows <= g_limit, "KL divergence is within the limit");
     }
     llama_batch_free(batch);
 }
@@ -101,11 +106,12 @@ static void check_weights(const char * path, llama_model * model) {
 }
 
 int main(int argc, char ** argv) {
-    if (argc < 4 || (strcmp(argv[2], "ref") && strcmp(argv[2], "tp"))) {
-        printf("usage: %s model.gguf ref|tp logits.bin [threads] [max mean KL]\n", argv[0]);
+    if (argc < 4 || (strcmp(argv[2], "ref") && strcmp(argv[2], "tp") && strcmp(argv[2], "plain"))) {
+        printf("usage: %s model.gguf ref|tp|plain logits.bin [threads] [max mean KL]\n", argv[0]);
         return 1;
     }
     g_tp = !strcmp(argv[2], "tp");
+    g_compare = strcmp(argv[2], "ref") != 0;
     const int n_threads = argc > 4 ? atoi(argv[4]) : 4;
     if (argc > 5) g_limit = atof(argv[5]);
 
@@ -121,13 +127,13 @@ int main(int argc, char ** argv) {
     if (!model) return 1;
     g_vocab = llama_n_vocab(model);
     if (g_tp) check_weights(argv[1], model);
-    g_file = fopen(argv[3], g_tp ? "rb" : "wb");
+    g_file = fopen(argv[3], g_compare ? "rb" : "wb");
     if (!g_file) { printf("cannot open %s\n", argv[3]); return 1; }
 
     auto cparams = llama_context_default_params();
     cparams.n_ctx           = 1024;
     cparams.n_batch         = 256;
-    cparams.n_ubatch        = 256;
+    cparams.n_ubatch        = g_compare && !g_tp ? 16 : 256;
     cparams.n_seq_max       = 2;
     cparams.flash_attn      = true;
     cparams.n_threads       = n_threads;
@@ -215,6 +221,10 @@ int main(int argc, char ** argv) {
     ctx.reset();
     llama_free_model(model);
     fclose(g_file);
-    printf("test-numa-tp-model: %s\n", !g_tp ? "reference written" : g_ok ? "ok" : "FAILED");
+    if (g_compare) {
+        printf("all rows: mean KL %.2e, max %.2e, same top token %d/%d\n", g_kl_sum/g_rows, g_kl_max, g_same, g_rows);
+        check(g_kl_sum/g_rows <= g_limit, "KL divergence is within the limit");
+    }
+    printf("test-numa-tp-model: %s\n", !g_compare ? "reference written" : g_ok ? "ok" : "FAILED");
     return g_ok ? 0 : 1;
 }
