@@ -8510,6 +8510,18 @@ static size_t llama_output_reserve(llama_context & lctx, size_t n_outputs) {
     return llama_output_reserve(lctx, n_outputs, n_outputs, n_outputs);
 }
 
+// --numa tp: every rank gets half of the threads
+static void llama_numa_tp_set_threads([[maybe_unused]] llama_context & lctx, [[maybe_unused]] int n_threads) {
+#ifdef GGML_NUMA_SHARD
+    for (auto backend : lctx.backends) {
+        const int rank = ggml_backend_numa_rank(backend);
+        if (rank < 0) continue;
+        ggml_backend_numa_rank_set_n_threads(backend, std::max(1, rank == 0 ? (n_threads + 1)/2 : n_threads/2));
+        ggml_backend_numa_rank_set_abort_callback(backend, lctx.abort_callback, lctx.abort_callback_data);
+    }
+#endif
+}
+
 static void llama_graph_compute(
         llama_context & lctx,
           ggml_cgraph * gf,
@@ -8526,6 +8538,7 @@ static void llama_graph_compute(
         ggml_backend_cpu_set_abort_callback(lctx.backend_cpu, lctx.abort_callback, lctx.abort_callback_data);
         ggml_backend_cpu_set_moe_expert_prefetch(lctx.backend_cpu, lctx.cparams.prefetch_experts);
     }
+    llama_numa_tp_set_threads(lctx, n_threads);
 
     const bool periodic_tg_eligible = single_token_decode && !lctx.cparams.warmup && lctx.moe_cache;
     if (lctx.moe_cache) lctx.moe_cache->begin_compute(periodic_tg_eligible);
@@ -8551,6 +8564,7 @@ static void llama_graph_compute_sched(
         ggml_backend_cpu_set_abort_callback(lctx.backend_cpu, lctx.abort_callback, lctx.abort_callback_data);
         ggml_backend_cpu_set_moe_expert_prefetch(lctx.backend_cpu, lctx.cparams.prefetch_experts);
     }
+    llama_numa_tp_set_threads(lctx, n_threads);
 
     if (lctx.moe_cache && sched == lctx.sched) lctx.moe_cache->begin_compute(false);
     ggml_backend_sched_graph_compute_async(sched, gf);
@@ -10952,6 +10966,9 @@ struct llama_context * llama_init_from_model(
     cparams.dflash_query_capacity = params.dflash_query_capacity;
 
     cparams.reduce_type      = params.type_reduce;
+    if (model->numa_tp) {
+        cparams.reduce_type = GGML_TYPE_F32; // the sum is a memory copy on the CPU, keep full precision
+    }
     cparams.graph_attn_precision = params.type_graph_attn;
     cparams.idx_type_k       = params.idx_type_k;
     if (cparams.graph_attn_precision != GGML_TYPE_F16 && cparams.graph_attn_precision != GGML_TYPE_F32) {
@@ -11171,6 +11188,18 @@ struct llama_context * llama_init_from_model(
         [[maybe_unused]] const int main_gpu_id = (model->main_gpu >= 0 && model->main_gpu < (int)model->devices.size())
             ? model->devices[model->main_gpu]
             : model->main_gpu;
+#ifdef GGML_NUMA_SHARD
+        for (int rank = 0; model->numa_tp && rank < 2; ++rank) {
+            ggml_backend_t backend = ggml_backend_numa_rank_init(rank);
+            if (backend == nullptr) {
+                LLAMA_LOG_ERROR("%s: failed to initialize CPU rank %d\n", __func__, rank);
+                llama_free(ctx);
+                return nullptr;
+            }
+            ctx->backends.push_back(backend);
+        }
+#endif
+        if (!model->numa_tp) { // no GPU backend next to the CPU ranks
 #if defined(GGML_USE_METAL)
         if (model->n_gpu_layers > 0) {
             ctx->backend_metal = ggml_backend_metal_init();
@@ -11299,7 +11328,8 @@ struct llama_context * llama_init_from_model(
             }
         }
 #endif
-        if (ctx->cparams.devices.size()) {
+        }
+        if (ctx->cparams.devices.size() && !model->numa_tp) {
             // reorder the backend from devices params
             std::vector<ggml_backend_t> backends = {};
             std::vector<const char*> device_list = {};
