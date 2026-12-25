@@ -447,19 +447,9 @@ GGML_CALL static void split_buffer_set_tensor(ggml_backend_buffer_t, ggml_tensor
     ggml_numa_tp_load(t, [data](void * dst, size_t o, size_t n) { memcpy(dst, (const char *) data + o, n); }, 1u << 20);
 }
 GGML_CALL static void split_buffer_get_tensor(ggml_backend_buffer_t, const ggml_tensor * t, void * data, size_t offset, size_t size) {
-    const size_t total = ggml_nbytes(t);
-    if (offset > total || size > total - offset) {
-        fprintf(stderr, "NUMA TP: read outside of %s\n", t->name);
-    } else if (size == total) {
-        if (ggml_numa_tp_gather(t, data)) return;
-    } else {
-        std::vector<char> all(total);
-        if (ggml_numa_tp_gather(t, all.data())) {
-            memcpy(data, all.data() + offset, size);
-            return;
-        }
+    if (!ggml_numa_tp_gather(t, data, offset, size)) {
+        throw std::runtime_error(std::string("NUMA TP: cannot read ") + t->name);
     }
-    memset(data, 0, size);
 }
 GGML_CALL static void split_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     for (auto b : ((split_buffer_context *) buffer->context)->rank) if (b) ggml_backend_buffer_clear(b, value);
@@ -717,7 +707,12 @@ size_t ggml_numa_tp_load(const ggml_tensor * parent, const ggml_numa_tp_read & r
     return staging.size();
 }
 
-bool ggml_numa_tp_gather(const ggml_tensor * parent, void * dst) {
+bool ggml_numa_tp_gather(const ggml_tensor * parent, void * dst, size_t offset, size_t size) {
+    const size_t total = ggml_nbytes(parent);
+    if (offset > total || size > total - offset) {
+        fprintf(stderr, "NUMA TP: read outside of %s\n", parent->name);
+        return false;
+    }
     std::vector<cut> cuts;
     try {
         cuts = make_cuts(parent); // compares the types and shapes of the ranks with the parent
@@ -726,26 +721,31 @@ bool ggml_numa_tp_gather(const ggml_tensor * parent, void * dst) {
         return false;
     }
     if (cuts.empty()) return false;
+    // copies the requested part of n bytes that start at `at` in the unsplit tensor
+    auto copy = [&](size_t at, const char * from, size_t n) {
+        const size_t lo = std::max(at, offset), hi = std::min(at + n, offset + size);
+        if (lo < hi) memcpy((char *) dst + (lo - offset), from + (lo - at), hi - lo);
+    };
     auto s = (const ggml_split_tensor_t *) parent->extra;
     const size_t row = parent->nb[1];
     if (s->split_dim < 0) {
-        memcpy(dst, s->splits[cuts.front().rank]->data, ggml_nbytes(parent));
+        copy(0, (const char *) s->splits[cuts.front().rank]->data, total);
         return true;
     }
     const size_t meta = ggml_internal_get_type_traits(parent->type).row_meta_size;
+    const int64_t row0 = offset/row, row1 = std::min<int64_t>(ggml_nrows(parent), (offset + size + row - 1)/row);
     for (auto & c : cuts) {
         const ggml_tensor * t = s->splits[c.rank];
+        const char * data = (const char *) t->data;
         if (s->split_dim == 2) {
-            memcpy((char *) dst + c.src*parent->nb[2], (const char *) t->data + c.dst*parent->nb[2], c.n*parent->nb[2]);
+            copy(c.src*parent->nb[2], data + c.dst*parent->nb[2], c.n*parent->nb[2]);
         } else if (s->split_dim == 1) {
-            for (int64_t i2 = 0; i2 < parent->ne[2]; ++i2) {
-                memcpy((char *) dst + i2*parent->nb[2] + c.src*row, (const char *) t->data + i2*t->nb[2] + c.dst*row, c.n*row);
-            }
+            for (int64_t i2 = 0; i2 < parent->ne[2]; ++i2) copy(i2*parent->nb[2] + c.src*row, data + i2*t->nb[2] + c.dst*row, c.n*row);
         } else {
-            for (int64_t ir = 0; ir < ggml_nrows(parent); ++ir) {
-                const char * in = (const char *) t->data + ir*t->nb[1];
-                if (meta) memcpy((char *) dst + ir*row, in, meta);
-                memcpy((char *) dst + ir*row + meta + cut_bytes(parent, c.src), in + meta + cut_bytes(parent, c.dst), cut_bytes(parent, c.n));
+            for (int64_t ir = row0; ir < row1; ++ir) {
+                const char * in = data + ir*t->nb[1];
+                if (meta) copy(ir*row, in, meta);
+                copy(ir*row + meta + cut_bytes(parent, c.src), in + meta + cut_bytes(parent, c.dst), cut_bytes(parent, c.n));
             }
         }
     }

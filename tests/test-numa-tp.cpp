@@ -67,7 +67,18 @@ struct cut_case {
     }
     bool round_trip() {
         std::vector<char> joined(source.size(), 0x55);
-        return ggml_numa_tp_gather(parent, joined.data()) && joined == source;
+        if (!ggml_numa_tp_gather(parent, joined.data(), 0, joined.size()) || joined != source) return false;
+        // any part of it, and nothing around it
+        const size_t n = source.size();
+        for (size_t offset : {(size_t) 0, (size_t) 1, n/3, n/2 + 5, n - 1, n}) {
+            for (size_t size : {(size_t) 0, (size_t) 1, (size_t) 61, n/3, n - offset}) {
+                size = std::min(size, n - offset);
+                std::vector<char> part(size + 2, 0x55);
+                if (!ggml_numa_tp_gather(parent, part.data() + 1, offset, size)) return false;
+                if (part[0] != 0x55 || part[size + 1] != 0x55 || memcmp(part.data() + 1, source.data() + offset, size)) return false;
+            }
+        }
+        return !ggml_numa_tp_gather(parent, joined.data(), 1, n) && !ggml_numa_tp_gather(parent, joined.data(), n + 1, 0);
     }
     bool rejected() {
         try { load(); } catch (const std::runtime_error & e) { printf("  rejected: %s\n", e.what()); return true; }
@@ -159,7 +170,7 @@ static void test_repacked_readback() {
         for (int changed : {1, 3}) { // one rank, both ranks: the number of rows decides if a rank can be repacked
             for (int r = 0; r < 2; ++r) c.part[r]->type = changed >> r & 1 ? GGML_TYPE_Q8_0_R8 : GGML_TYPE_Q8_0;
             std::vector<char> dst(c.source.size(), 0x33);
-            assert(!ggml_numa_tp_gather(c.parent, dst.data()));
+            assert(!ggml_numa_tp_gather(c.parent, dst.data(), 0, dst.size()));
             assert(std::count(dst.begin(), dst.end(), 0x33) == (long) dst.size());
         }
     }
@@ -203,8 +214,9 @@ static void test_rank_memory() {
     ggml_backend_tensor_get(w, out.data(), 4*sizeof(float), 8*sizeof(float)); // a part of it
     assert(!memcmp(out.data(), in.data() + 4, 8*sizeof(float)));
     part[1]->type = GGML_TYPE_I32; // stands for a repacked rank tensor
-    ggml_backend_tensor_get(w, out.data(), 0, sizeof(float)*640);
-    assert(std::count(out.begin(), out.end(), 0.f) == 640);
+    bool thrown = false;
+    try { ggml_backend_tensor_get(w, out.data(), 0, sizeof(float)*640); } catch (const std::runtime_error &) { thrown = true; }
+    assert(thrown);
     part[1]->type = GGML_TYPE_F32;
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
