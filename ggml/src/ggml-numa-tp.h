@@ -55,4 +55,9 @@ GGML_API int  ggml_backend_numa_rank(ggml_backend_t backend);
 GGML_API void ggml_backend_numa_rank_set_n_threads(ggml_backend_t backend, int n_threads); // of this rank
 GGML_API void ggml_backend_numa_rank_set_abort_callback(ggml_backend_t backend, ggml_abort_callback cb, void * data);
 
+// true for a reduction that has to be computed
+bool ggml_numa_tp_is_reduce(const ggml_tensor * node);
+// First node that would read or write a partitioned tensor through its parent, which has no storage. NULL: none.
+GGML_API const ggml_tensor * ggml_numa_tp_find_unsupported(const ggml_cgraph * graph);
+
 #endif

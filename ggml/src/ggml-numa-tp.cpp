@@ -618,16 +618,77 @@ GGML_CALL static ggml_backend_buffer_type_t rank_backend_buft(ggml_backend_t bac
     return ggml_backend_numa_rank_buffer_type(((rank_backend_context *) backend->context)->rank);
 }
 
+// op_params[3] == 1: the node only groups partial results that are summed later
+static bool reduce_is_off(const ggml_tensor * node) { return node->op == GGML_OP_REDUCE && node->op_params[3] == 1; }
+bool ggml_numa_tp_is_reduce(const ggml_tensor * node) { return node->op == GGML_OP_REDUCE && node->op_params[3] != 1; }
+
+const ggml_tensor * ggml_numa_tp_find_unsupported(const ggml_cgraph * graph) {
+    auto in_parent = [](const ggml_tensor * t) {
+        while (t->view_src) t = t->view_src;
+        return ggml_backend_buffer_is_numa_split(t->buffer);
+    };
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        const ggml_tensor * node = graph->nodes[i];
+        if (node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+            node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) continue;
+        if (in_parent(node)) return node;
+        for (auto src : node->src) if (src && in_parent(src)) return node;
+    }
+    return nullptr;
+}
+
+// The scheduler starts a new segment at every reduction, so it can only be the first node.
 static ggml_status compute_on_team(rank_backend_context * ctx, rank_team * team, ggml_cgraph * graph) {
+    // Neither reductions nor FAKE_CPY, which names a result that is already in place, reach the CPU kernels.
+    std::vector<ggml_tensor *> nodes;
+    nodes.reserve(graph->n_nodes);
+    bool filtered = false;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        ggml_tensor * node = graph->nodes[i];
+        if (node->op == GGML_OP_FAKE_CPY || node->op == GGML_OP_REDUCE) {
+            GGML_ASSERT((i == 0 || node->op != GGML_OP_REDUCE || reduce_is_off(node)) && "a reduction must start its segment");
+            filtered = true;
+            continue;
+        }
+        nodes.push_back(node);
+    }
+    if (nodes.empty()) return GGML_STATUS_SUCCESS;
+    ggml_cgraph local = *graph;
+    if (filtered) {
+        local.nodes   = nodes.data();
+        local.n_nodes = (int) nodes.size();
+    }
+
     team->set_size(ctx->n_threads);
-    ggml_cplan plan = ggml_graph_plan(graph, ctx->n_threads);
+    ggml_cplan plan = ggml_graph_plan(&local, ctx->n_threads);
     if (plan.work_size) {
         plan.work_data = (uint8_t *) team->work_data(plan.work_size);
         if (!plan.work_data) return GGML_STATUS_ALLOC_FAILED;
     }
     plan.abort_callback      = ctx->abort_callback;
     plan.abort_callback_data = ctx->abort_callback_data;
-    return ggml_graph_compute(graph, &plan);
+    return ggml_graph_compute(&local, &plan);
+}
+
+static void sum_range(ggml_tensor * node, int64_t i0, int64_t i1) {
+    float * a = (float *) node->src[0]->data;
+    float * b = (float *) node->src[1]->data;
+    for (int64_t i = i0; i < i1; ++i) {
+        const float sum = a[i] + b[i];
+        a[i] = sum;
+        b[i] = sum;
+    }
+}
+
+static void check_reduce(const ggml_tensor * node) {
+    const ggml_tensor * a = node->src[0], * b = node->src[1];
+    GGML_ASSERT(node->op_params[0] == GGML_OP_ADD && node->op_params[1] == N_RANKS && node->op_params[2] == N_RANKS);
+    GGML_ASSERT(a && b && node->op_params[4] == 0 && "both ranks must hold a partial result");
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && "CPU ranks reduce FP32 partial results only");
+    GGML_ASSERT(ggml_are_same_shape(a, b) && ggml_is_contiguous(a) && ggml_is_contiguous(b));
+    const char * pa = (const char *) a->data, * pb = (const char *) b->data;
+    const size_t n = ggml_nbytes(a);
+    GGML_ASSERT((pa + n <= pb || pb + n <= pa) && "partial results overlap");
 }
 
 GGML_CALL static ggml_status rank_backend_compute(ggml_backend_t backend, ggml_cgraph * graph) {
@@ -640,6 +701,10 @@ GGML_CALL static ggml_status rank_backend_compute(ggml_backend_t backend, ggml_c
     auto team = ctx->teams->team[ctx->rank].get();
     ggml_status status = GGML_STATUS_SUCCESS;
     team->submit([&] {
+        if (ggml_numa_tp_is_reduce(graph->nodes[0])) {
+            check_reduce(graph->nodes[0]);
+            sum_range(graph->nodes[0], 0, ggml_nelements(graph->nodes[0]));
+        }
         status = compute_on_team(ctx, team, graph);
     });
     team->wait();
