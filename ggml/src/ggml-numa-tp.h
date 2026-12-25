@@ -47,8 +47,11 @@ GGML_API bool ggml_backend_numa_split_plan(const ggml_context * ctx, size_t size
 // `max_staging` bytes, but at least one row. Returns the staging bytes used. Throws for layouts that cannot be cut.
 using ggml_numa_tp_read = std::function<void(void * dst, size_t offset, size_t size)>;
 GGML_API size_t ggml_numa_tp_load(const ggml_tensor * parent, const ggml_numa_tp_read & read, size_t max_staging);
-// The inverse: assemble the unsplit tensor from the ranks. dst holds ggml_nbytes(parent) bytes.
-GGML_API void ggml_numa_tp_gather(const ggml_tensor * parent, void * dst);
+// The inverse: assemble the unsplit tensor from the ranks. dst holds ggml_nbytes(parent) bytes. False (with a
+// message, dst untouched) if the ranks do not hold pieces of the parent's type any more: run-time repacking
+// interleaves the rows a rank holds, and there is no way back. Reading such a tensor through its backend buffer
+// gives zeros and the message, because that interface cannot report an error.
+GGML_API bool ggml_numa_tp_gather(const ggml_tensor * parent, void * dst);
 
 // Backend of one rank. All rank backends of a process share one worker team per node.
 GGML_API ggml_backend_t ggml_backend_numa_rank_init(int rank);

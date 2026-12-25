@@ -67,8 +67,7 @@ struct cut_case {
     }
     bool round_trip() {
         std::vector<char> joined(source.size(), 0x55);
-        ggml_numa_tp_gather(parent, joined.data());
-        return joined == source;
+        return ggml_numa_tp_gather(parent, joined.data()) && joined == source;
     }
     bool rejected() {
         try { load(); } catch (const std::runtime_error & e) { printf("  rejected: %s\n", e.what()); return true; }
@@ -150,6 +149,22 @@ static void test_cuts() {
     }
 }
 
+// a rank tensor that was repacked cannot be joined again, but asking for it is harmless
+static void test_repacked_readback() {
+    printf("reading repacked tensors\n");
+    for (int dim : {-1, 0, 1}) {
+        cut_case c(GGML_TYPE_Q8_0, 128, 16, 1, dim, dim == 0 ? 64 : 8, dim == 0 ? 64 : 8);
+        c.load();
+        assert(c.round_trip());
+        for (int changed : {1, 3}) { // one rank, both ranks: the number of rows decides if a rank can be repacked
+            for (int r = 0; r < 2; ++r) c.part[r]->type = changed >> r & 1 ? GGML_TYPE_Q8_0_R8 : GGML_TYPE_Q8_0;
+            std::vector<char> dst(c.source.size(), 0x33);
+            assert(!ggml_numa_tp_gather(c.parent, dst.data()));
+            assert(std::count(dst.begin(), dst.end(), 0x33) == (long) dst.size());
+        }
+    }
+}
+
 static void test_rank_memory() {
     printf("rank memory\n");
     for (int i = 0; i < 20; ++i) {
@@ -185,6 +200,12 @@ static void test_rank_memory() {
     assert(((float *) part[1]->data)[0] == 4*64);
     ggml_backend_tensor_get(w, out.data(), 0, sizeof(float)*640);
     assert(in == out);
+    ggml_backend_tensor_get(w, out.data(), 4*sizeof(float), 8*sizeof(float)); // a part of it
+    assert(!memcmp(out.data(), in.data() + 4, 8*sizeof(float)));
+    part[1]->type = GGML_TYPE_I32; // stands for a repacked rank tensor
+    ggml_backend_tensor_get(w, out.data(), 0, sizeof(float)*640);
+    assert(std::count(out.begin(), out.end(), 0.f) == 640);
+    part[1]->type = GGML_TYPE_F32;
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
 }
@@ -482,6 +503,7 @@ int main() {
     ggml_free(ggml_init({0, nullptr, false}));
     test_cuts();
     test_routing_check();
+    test_repacked_readback();
 
     ggml_numa_init(GGML_NUMA_STRATEGY_TP);
     if (!ggml_numa_tp_active()) {

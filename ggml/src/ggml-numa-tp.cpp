@@ -381,14 +381,19 @@ GGML_CALL static void split_buffer_set_tensor(ggml_backend_buffer_t, ggml_tensor
     ggml_numa_tp_load(t, [data](void * dst, size_t o, size_t n) { memcpy(dst, (const char *) data + o, n); }, 1u << 20);
 }
 GGML_CALL static void split_buffer_get_tensor(ggml_backend_buffer_t, const ggml_tensor * t, void * data, size_t offset, size_t size) {
-    if (offset == 0 && size == ggml_nbytes(t)) {
-        ggml_numa_tp_gather(t, data);
-        return;
+    const size_t total = ggml_nbytes(t);
+    if (offset > total || size > total - offset) {
+        fprintf(stderr, "NUMA TP: read outside of %s\n", t->name);
+    } else if (size == total) {
+        if (ggml_numa_tp_gather(t, data)) return;
+    } else {
+        std::vector<char> all(total);
+        if (ggml_numa_tp_gather(t, all.data())) {
+            memcpy(data, all.data() + offset, size);
+            return;
+        }
     }
-    std::vector<char> all(ggml_nbytes(t));
-    GGML_ASSERT(offset + size <= all.size());
-    ggml_numa_tp_gather(t, all.data());
-    memcpy(data, all.data() + offset, size);
+    memset(data, 0, size);
 }
 GGML_CALL static void split_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     for (auto b : ((split_buffer_context *) buffer->context)->rank) if (b) ggml_backend_buffer_clear(b, value);
@@ -561,7 +566,7 @@ static std::vector<cut> make_cuts(const ggml_tensor * parent) {
     for (int r = 0; r < N_RANKS; ++r) {
         const ggml_tensor * t = s->splits[r];
         if (!t) continue;
-        if (t->type != parent->type) throw fail("the rank tensor has another type");
+        if (t->type != parent->type) throw fail("the rank tensor has another type, for example after run-time repacking");
         for (int d = 0; d < 3; ++d) {
             if (d != dim && t->ne[d] != parent->ne[d]) throw fail("the rank tensor has another shape");
         }
@@ -643,13 +648,20 @@ size_t ggml_numa_tp_load(const ggml_tensor * parent, const ggml_numa_tp_read & r
     return staging.size();
 }
 
-void ggml_numa_tp_gather(const ggml_tensor * parent, void * dst) {
-    const auto cuts = make_cuts(parent);
+bool ggml_numa_tp_gather(const ggml_tensor * parent, void * dst) {
+    std::vector<cut> cuts;
+    try {
+        cuts = make_cuts(parent); // compares the types and shapes of the ranks with the parent
+    } catch (const std::exception & e) {
+        fprintf(stderr, "%s; it cannot be read back\n", e.what());
+        return false;
+    }
+    if (cuts.empty()) return false;
     auto s = (const ggml_split_tensor_t *) parent->extra;
     const size_t row = parent->nb[1];
     if (s->split_dim < 0) {
         memcpy(dst, s->splits[cuts.front().rank]->data, ggml_nbytes(parent));
-        return;
+        return true;
     }
     const size_t meta = ggml_internal_get_type_traits(parent->type).row_meta_size;
     for (auto & c : cuts) {
@@ -668,6 +680,7 @@ void ggml_numa_tp_gather(const ggml_tensor * parent, void * dst) {
             }
         }
     }
+    return true;
 }
 
 // ---------------------------------------------------------------------------------------------- rank backend
