@@ -7,12 +7,15 @@
 #include "ggml-numa.h"
 #include "ggml-numa-tp.h"
 
+#include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -175,7 +178,13 @@ static void test_teams(ggml_backend_t rank[2]) {
     }
     for (int n_threads : {1, 3, 2}) {
         for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_n_threads(rank[r], n_threads);
-        for (int r = 0; r < 2; ++r) assert(ggml_backend_graph_compute(rank[r], graph[r]) == GGML_STATUS_SUCCESS);
+        std::atomic<int> inside{0};
+        ggml_numa_tp_run(rank[0], rank[1], [&](int r) {
+            // both teams have to be inside at the same time to get past this
+            ++inside;
+            while (inside < 2) std::this_thread::yield();
+            for (int i = 0; i < 50; ++i) assert(ggml_backend_graph_compute(rank[r], graph[r]) == GGML_STATUS_SUCCESS);
+        });
         for (int r = 0; r < 2; ++r) {
             for (int i = 0; i < 64*32; ++i) assert(((float *) out[r]->data)[i] == 128.f*(1 + r));
         }
@@ -186,6 +195,38 @@ static void test_teams(ggml_backend_t rank[2]) {
     ggml_backend_numa_rank_set_abort_callback(rank[1], nullptr, nullptr);
     assert(ggml_backend_graph_compute(rank[1], graph[1]) == GGML_STATUS_SUCCESS);
     ggml_free(ctx);
+}
+
+static void test_reduce(ggml_backend_t rank[2]) {
+    printf("sum of the partial results\n");
+    for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_n_threads(rank[r], 2);
+    for (int64_t n : {1, 15, 16, 17, 2048, 33*2048, 512*2048}) {
+        ggml_context * ctx = ggml_init({ggml_tensor_overhead()*4, nullptr, true});
+        ggml_tensor * p[2] = { ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n) };
+        std::vector<float> a(n), b(n), sum(n);
+        for (int64_t i = 0; i < n; ++i) { a[i] = 0.1f*(i % 97); b[i] = -0.3f*(i % 89); sum[i] = a[i] + b[i]; }
+        ggml_backend_buffer_t buf[2];
+        for (int r = 0; r < 2; ++r) {
+            buf[r] = ggml_backend_buft_alloc_buffer(ggml_backend_numa_rank_buffer_type(r), ggml_nbytes(p[r]));
+            p[r]->buffer = buf[r];
+            p[r]->data   = ggml_backend_buffer_get_base(buf[r]);
+        }
+        ggml_tensor * red = ggml_reduce(ctx, p, 2, GGML_OP_ADD);
+        assert(ggml_numa_tp_is_reduce(red));
+        for (int late = 0; late < 3; ++late) { // rank 0 late, rank 1 late, none
+            ggml_numa_tp_run(rank[0], rank[1], [&](int r) {
+                if (r == late) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                memcpy(p[r]->data, r == 0 ? a.data() : b.data(), n*sizeof(float));
+                ggml_numa_tp_sync(r);
+                ggml_numa_tp_reduce(r, red);
+                ggml_numa_tp_sync(r);
+                // each rank sees the complete sum in its own memory
+                assert(!memcmp(p[r]->data, sum.data(), n*sizeof(float)));
+            });
+        }
+        for (int r = 0; r < 2; ++r) ggml_backend_buffer_free(buf[r]);
+        ggml_free(ctx);
+    }
 }
 
 int main() {
@@ -201,6 +242,7 @@ int main() {
     ggml_backend_t rank[2] = { ggml_backend_numa_rank_init(0), ggml_backend_numa_rank_init(1) };
     assert(rank[0] && rank[1] && ggml_backend_numa_rank(rank[1]) == 1);
     test_teams(rank);
+    test_reduce(rank);
     ggml_backend_free(rank[0]);
     ggml_backend_free(rank[1]);
     printf("test-numa-tp: ok\n");

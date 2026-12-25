@@ -3,6 +3,7 @@
 #include "ggml-impl.h"
 #ifdef GGML_NUMA_SHARD
 #include "ggml-numa-impl.h"
+#include "ggml-numa-tp.h"
 #endif
 #include "ggml-rpc.h"
 #include "ggml-moe-prefetch.h"
@@ -14,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <atomic>
 #include <vector>
 #include <set>
 #include <map>
@@ -2450,7 +2452,64 @@ static ggml_status ggml_backend_sched_eval(ggml_backend_sched_t sched, ggml_back
     return GGML_STATUS_SUCCESS;
 }
 
+#ifdef GGML_NUMA_SHARD
+// The scheduler of a --numa tp context: rank 0, rank 1, CPU
+static bool ggml_backend_sched_is_numa_tp(ggml_backend_sched_t sched) {
+    return sched->n_backends == GGML_NUMA_TP_RANKS + 1 && ggml_backend_numa_rank(sched->backends[0]) == 0 &&
+           ggml_backend_numa_rank(sched->backends[1]) == 1;
+}
+
+// Both ranks walk the same list of splits and compute their own ones, so everything between two
+// synchronization points runs at the same time. They meet where data crosses ranks: at split inputs and at
+// reductions. Splits of the CPU backend (embeddings, inputs) run on rank 0.
+static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t sched) {
+    std::atomic<int> status{GGML_STATUS_SUCCESS};
+
+    for (int i = 0; i < sched->n_splits; ++i) {
+        if (const ggml_tensor * node = ggml_numa_tp_find_unsupported(&sched->splits[i].graph)) {
+            GGML_ABORT("--numa tp: %s (%s) uses a partitioned tensor as a whole", node->name, ggml_op_name(node->op));
+        }
+    }
+
+    ggml_numa_tp_run(sched->backends[0], sched->backends[1], [&](int rank) {
+        std::vector<int32_t> ids;
+        std::vector<uint32_t> unique_ids;
+        ggml_tensor * last_ids_tensor = nullptr;
+
+        for (int i = 0; i < sched->n_splits; ++i) {
+            ggml_backend_sched_split * split = &sched->splits[i];
+            ggml_tensor * first = split->graph.nodes[0];
+            const int  owner  = split->backend_id == 1 ? 1 : 0;
+            const bool reduce = ggml_numa_tp_is_reduce(first);
+            if (split->n_inputs > 0 || reduce) {
+                // the sources must be complete, and must stay alive until they are copied and summed
+                ggml_numa_tp_sync(rank);
+                if (rank == owner && split->n_inputs > 0 && status.load(std::memory_order_relaxed) == GGML_STATUS_SUCCESS) {
+                    ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
+                }
+                if (reduce && status.load(std::memory_order_relaxed) == GGML_STATUS_SUCCESS) {
+                    ggml_numa_tp_reduce(rank, first);
+                }
+                ggml_numa_tp_sync(rank);
+            }
+            if (rank != owner || status.load(std::memory_order_relaxed) != GGML_STATUS_SUCCESS) continue;
+            const ggml_status ec = ggml_backend_graph_compute_async(sched->backends[owner], &split->graph);
+            // a failed rank keeps meeting the other one, it just stops computing
+            if (ec != GGML_STATUS_SUCCESS) status.store(ec);
+        }
+    });
+
+    return (ggml_status) status.load();
+}
+#endif
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
+#ifdef GGML_NUMA_SHARD
+    // evaluation callbacks need the nodes in graph order: they take the sequential path below
+    if (!sched->callback_eval && ggml_backend_sched_is_numa_tp(sched)) {
+        return ggml_backend_sched_compute_numa_tp(sched);
+    }
+#endif
 
     for (auto & item : sched->needs_sync) item = true;
 

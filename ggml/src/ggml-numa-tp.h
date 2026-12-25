@@ -55,6 +55,13 @@ GGML_API int  ggml_backend_numa_rank(ggml_backend_t backend);
 GGML_API void ggml_backend_numa_rank_set_n_threads(ggml_backend_t backend, int n_threads); // of this rank
 GGML_API void ggml_backend_numa_rank_set_abort_callback(ggml_backend_t backend, ggml_abort_callback cb, void * data);
 
+// Run fn(rank) on both teams at the same time and wait. Inside fn the rank backends compute on the calling team.
+void ggml_numa_tp_run(ggml_backend_t rank0, ggml_backend_t rank1, const std::function<void(int)> & fn);
+// Both teams wait for each other (inside ggml_numa_tp_run only).
+void ggml_numa_tp_sync(int rank);
+// Sum the two operands of a GGML_OP_REDUCE node into both of them. Called by both teams.
+void ggml_numa_tp_reduce(int rank, ggml_tensor * node);
+
 // true for a reduction that has to be computed
 bool ggml_numa_tp_is_reduce(const ggml_tensor * node);
 // First node that would read or write a partitioned tensor through its parent, which has no storage. NULL: none.

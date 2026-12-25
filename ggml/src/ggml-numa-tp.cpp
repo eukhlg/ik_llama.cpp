@@ -32,11 +32,22 @@
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
 #endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 bool ggml_numa_tp_active() { return ggml_numa_tp_enabled(); }
 
 static constexpr int    N_RANKS = GGML_NUMA_TP_RANKS;
 static constexpr size_t ALIGN   = 64;
+
+static inline void cpu_relax() {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#elif defined(__ARM_NEON)
+    __asm__ __volatile__("isb\n");
+#endif
+}
 
 // ---------------------------------------------------------------------------------------------- worker teams
 
@@ -154,8 +165,15 @@ public:
     static rank_team *& current() { static thread_local rank_team * t = nullptr; return t; }
 };
 
+// Two-sided barrier. A rank publishes its ticket and waits until the other one reached the same ticket.
+struct alignas(ALIGN) ticket {
+    std::atomic<uint64_t> value{0};
+    char pad[ALIGN - sizeof(std::atomic<uint64_t>)];
+};
+
 struct rank_teams {
     std::unique_ptr<rank_team> team[N_RANKS];
+    ticket     arrived[N_RANKS];
     std::mutex run_mutex;   // one graph at a time: contexts share the CPUs
     rank_teams() { for (int r = 0; r < N_RANKS; ++r) team[r].reset(new rank_team(r)); }
 };
@@ -637,7 +655,8 @@ const ggml_tensor * ggml_numa_tp_find_unsupported(const ggml_cgraph * graph) {
     return nullptr;
 }
 
-// The scheduler starts a new segment at every reduction, so it can only be the first node.
+// The scheduler starts a new segment at every reduction, so it can only be the first node. The executor has
+// done it already when the segment runs.
 static ggml_status compute_on_team(rank_backend_context * ctx, rank_team * team, ggml_cgraph * graph) {
     // Neither reductions nor FAKE_CPY, which names a result that is already in place, reach the CPU kernels.
     std::vector<ggml_tensor *> nodes;
@@ -697,6 +716,7 @@ GGML_CALL static ggml_status rank_backend_compute(ggml_backend_t backend, ggml_c
     if (self) {
         return compute_on_team(ctx, self, graph);
     }
+    // Called from outside the executor (evaluation callbacks, single-backend graphs): one rank at a time
     std::lock_guard<std::mutex> lock(ctx->teams->run_mutex);
     auto team = ctx->teams->team[ctx->rank].get();
     ggml_status status = GGML_STATUS_SUCCESS;
@@ -754,6 +774,59 @@ void ggml_backend_numa_rank_set_abort_callback(ggml_backend_t backend, ggml_abor
     auto ctx = (rank_backend_context *) backend->context;
     ctx->abort_callback      = cb;
     ctx->abort_callback_data = data;
+}
+
+// -------------------------------------------------------------------------------------------------- executor
+
+void ggml_numa_tp_run(ggml_backend_t rank0, ggml_backend_t rank1, const std::function<void(int)> & fn) {
+    ggml_backend_t backend[N_RANKS] = { rank0, rank1 };
+    auto teams = ((rank_backend_context *) rank0->context)->teams;
+    GGML_ASSERT(!rank_team::current() && "nested ggml_numa_tp_run");
+    std::lock_guard<std::mutex> lock(teams->run_mutex);
+    for (int r = 0; r < N_RANKS; ++r) teams->arrived[r].value.store(0, std::memory_order_relaxed);
+    for (int r = 0; r < N_RANKS; ++r) {
+        const int n = ((rank_backend_context *) backend[r]->context)->n_threads;
+        teams->team[r]->submit([&, r, n] {
+            rank_team::current()->set_size(n);
+            fn(r);
+        });
+    }
+    for (int r = 0; r < N_RANKS; ++r) teams->team[r]->wait();
+}
+
+void ggml_numa_tp_sync(int rank) {
+    rank_team * self = rank_team::current();
+    GGML_ASSERT(self && self->rank == rank);
+    static thread_local rank_teams * teams = nullptr;
+    if (!teams || teams->team[rank].get() != self) teams = get_teams().get();
+    const uint64_t t = teams->arrived[rank].value.load(std::memory_order_relaxed) + 1;
+    teams->arrived[rank].value.store(t, std::memory_order_release);
+    const auto & other = teams->arrived[1 - rank].value;
+    for (int spin = 0; other.load(std::memory_order_acquire) < t; ++spin) {
+        if (spin < 100000) cpu_relax(); else std::this_thread::yield();
+    }
+}
+
+void ggml_numa_tp_reduce(int rank, ggml_tensor * node) {
+    rank_team * team = rank_team::current();
+    GGML_ASSERT(team && team->rank == rank);
+    if (rank == 0) check_reduce(node);
+    // Each rank sums one half, in whole cache lines, and writes the sum to both operands.
+    const int64_t line = ALIGN / sizeof(float);
+    const int64_t n    = ggml_nelements(node);
+    const int64_t half = n / 2 / line * line;
+    const int64_t i0   = rank == 0 ? 0 : half, i1 = rank == 0 ? half : n;
+    const int nth = std::max<int64_t>(1, std::min<int64_t>(team->size, (i1 - i0) / 4096));
+    if (nth == 1) {
+        sum_range(node, i0, i1);
+        return;
+    }
+    // same team size as the graphs: another size would restart the OpenMP workers
+    team->parallel(team->size, [=](int ith, int nt) {
+        const int64_t lines = (i1 - i0 + line - 1) / line;
+        const int64_t a = i0 + lines * ith / nt * line, b = std::min(i1, i0 + lines * (ith + 1) / nt * line);
+        if (a < b) sum_range(node, a, b);
+    });
 }
 
 #endif
