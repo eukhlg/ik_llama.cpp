@@ -71,6 +71,11 @@ bool ggml_numa_tp_sync(int rank);
 // Sum the two operands of a validated GGML_OP_REDUCE node into both of them. Called by both teams.
 void ggml_numa_tp_reduce(int rank, ggml_tensor * node);
 
+// Copy memory outside of a graph: the team of each rank copies its own list, both at the same time. False if a rank
+// failed; the copies may be incomplete then.
+struct ggml_host_copy_range;
+GGML_API bool ggml_numa_tp_copy(ggml_backend_t rank0, ggml_backend_t rank1, const std::vector<ggml_host_copy_range> (&copies)[GGML_NUMA_TP_RANKS]);
+
 // true for a reduction that has to be computed
 bool ggml_numa_tp_is_reduce(const ggml_tensor * node);
 // First node that would read or write a partitioned tensor through its parent, which has no storage. NULL: none.

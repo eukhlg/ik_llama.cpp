@@ -1255,6 +1255,28 @@ bool ggml_numa_tp_run(ggml_backend_t rank0, ggml_backend_t rank1, const std::fun
     return ok;
 }
 
+bool ggml_numa_tp_copy(ggml_backend_t rank0, ggml_backend_t rank1, const std::vector<ggml_host_copy_range> (&copies)[N_RANKS]) {
+    size_t total[N_RANKS] = {0, 0};
+    for (int r = 0; r < N_RANKS; ++r) for (const auto & c : copies[r]) total[r] += c.bytes;
+    if (total[0] + total[1] < (256u << 10)) { // less work than waking the teams
+        for (const auto & list : copies) for (const auto & c : list) memcpy(c.dst, c.src, c.bytes);
+        return true;
+    }
+    return ggml_numa_tp_run(rank0, rank1, [&](int r) {
+        rank_team * team = rank_team::current();
+        team->parallel(team->size, [&](int ith, int nth) {
+            // the lists are cut by bytes, so one long copy is shared too
+            const size_t begin = total[r]*ith/nth/ALIGN*ALIGN, end = ith == nth - 1 ? total[r] : total[r]*(ith + 1)/nth/ALIGN*ALIGN;
+            size_t at = 0;
+            for (const auto & c : copies[r]) {
+                const size_t lo = std::max(at, begin), hi = std::min(at + c.bytes, end);
+                if (lo < hi) memcpy((char *) c.dst + (lo - at), (const char *) c.src + (lo - at), hi - lo);
+                at += c.bytes;
+            }
+        });
+    });
+}
+
 bool ggml_numa_tp_sync(int rank) {
     rank_team * self = rank_team::current();
     GGML_ASSERT(self && self->rank == rank);

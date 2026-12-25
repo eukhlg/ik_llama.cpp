@@ -341,6 +341,30 @@ static void test_prepared_graphs(ggml_backend_t rank[2]) {
     ggml_free(ctx);
 }
 
+// copies outside of a graph: many ranges, odd sizes, one rank with nothing to do
+static void test_copy(ggml_backend_t rank[2]) {
+    printf("copies on the teams\n");
+    for (int n_threads : {1, 3, 6}) {
+        for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_n_threads(rank[r], n_threads);
+        for (size_t scale : {(size_t) 1, (size_t) 100000}) {
+            for (int first : {0, 1}) {
+                std::vector<char> src(17*scale + 40), dst(src.size(), 0x11), expected = dst;
+                for (size_t i = 0; i < src.size(); ++i) src[i] = (char) (i*31 + i/255);
+                std::vector<ggml_host_copy_range> copies[2];
+                size_t at = 3;
+                for (int i = 0; at + (i % 4 + 1)*scale + 1 < src.size(); ++i) {
+                    const size_t n = (i % 4 + 1)*scale;
+                    copies[first ? 1 : i % 2].push_back({dst.data() + at, src.data() + at, n});
+                    memcpy(expected.data() + at, src.data() + at, n);
+                    at += n + 1;
+                }
+                assert(ggml_numa_tp_copy(rank[0], rank[1], copies));
+                assert(dst == expected);
+            }
+        }
+    }
+}
+
 static std::set<std::string> thread_ids() {
     std::set<std::string> ids;
     for (const auto & entry : std::filesystem::directory_iterator("/proc/self/task")) ids.insert(entry.path().filename());
@@ -668,6 +692,7 @@ int main() {
     ggml_backend_t rank[2] = { ggml_backend_numa_rank_init(0), ggml_backend_numa_rank_init(1) };
     assert(rank[0] && rank[1] && ggml_backend_numa_rank(rank[1]) == 1);
     test_teams(rank);
+    test_copy(rank);
     test_prepared_graphs(rank);
     test_team_size(rank);
     test_pin_worker();

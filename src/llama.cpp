@@ -2886,14 +2886,25 @@ bool llama_kv_cache::per_step_alloc(const llama_model & model, int max_tokens, i
     return true;
 }
 
+// --numa tp: the rank that holds this tensor, -1 for others
+static int llama_numa_rank_of([[maybe_unused]] const ggml_tensor * t) {
+#ifdef GGML_NUMA_SHARD
+    return t->buffer ? ggml_backend_buft_numa_rank(ggml_backend_buffer_get_type(t->buffer)) : -1;
+#else
+    return -1;
+#endif
+}
+
 static void restore_recurrent_cache_tensors(int step, uint32_t slot, ggml_backend_sched_t sched,
         size_t ssm_bytes, size_t conv_bytes,
         ggml_tensor * s_l, ggml_tensor * per_step_ssm, ggml_tensor * per_step_conv,
         std::unordered_set<ggml_backend_t> & backends_to_sync,
         std::vector<ggml_host_copy_range> * host_copies) {
-    if (host_copies && s_l->buffer && per_step_ssm->buffer && per_step_conv->buffer &&
-        ggml_backend_buffer_is_host(s_l->buffer) && ggml_backend_buffer_is_host(per_step_ssm->buffer) &&
-        ggml_backend_buffer_is_host(per_step_conv->buffer)) {
+    // memory of a CPU rank (--numa tp) is not a host buffer type, but it can be copied like one
+    auto is_cpu = [](const ggml_tensor * t) {
+        return t->buffer && (ggml_backend_buffer_is_host(t->buffer) || llama_numa_rank_of(t) >= 0);
+    };
+    if (host_copies && is_cpu(s_l) && is_cpu(per_step_ssm) && is_cpu(per_step_conv)) {
         const size_t slot_off = slot * s_l->nb[1];
         host_copies->push_back({ (char *) s_l->data + slot_off + conv_bytes,
                                  (const char *) per_step_ssm->data + (size_t) step * ssm_bytes, ssm_bytes });
@@ -2930,6 +2941,7 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched, ggml_backend_t
     std::unordered_set<ggml_backend_t> backends_to_sync;
     // host-resident states are collected and copied at once, in parallel, after the loop
     std::vector<ggml_host_copy_range> host_copies;
+    std::vector<ggml_host_copy_range> rank_copies[2]; // --numa tp: by rank
     const uint32_t n_layer = (uint32_t) s_l.size();
 
     for (uint32_t il = 0; il < n_layer; ++il) {
@@ -2993,7 +3005,8 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched, ggml_backend_t
                     (size_t) ckpt.per_step_max_allocated * sizeof(float);
                 restore_recurrent_cache_tensors(step, slot, sched, ssm_bytes, conv_bytes,
                     split_sl->splits[id], (ggml_tensor *) per_step_ssm_tensor,
-                    (ggml_tensor *) per_step_conv_tensor, backends_to_sync, nullptr);
+                    (ggml_tensor *) per_step_conv_tensor, backends_to_sync,
+                    llama_numa_rank_of(split_sl->splits[id]) == id && id < 2 ? &rank_copies[id] : nullptr);
             }
         }
     }
@@ -3002,6 +3015,15 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched, ggml_backend_t
     for (auto backend : backends_to_sync) {
         ggml_backend_synchronize(backend);
     }
+
+#ifdef GGML_NUMA_SHARD
+    if (!rank_copies[0].empty() || !rank_copies[1].empty()) {
+        GGML_ASSERT(ggml_backend_sched_get_n_backends(sched) >= 2);
+        if (!ggml_numa_tp_copy(ggml_backend_sched_get_backend(sched, 0), ggml_backend_sched_get_backend(sched, 1), rank_copies)) {
+            return false;
+        }
+    }
+#endif
 
     size_t host_bytes = 0;
     for (const auto & c : host_copies) host_bytes += c.bytes;
