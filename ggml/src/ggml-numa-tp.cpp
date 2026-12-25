@@ -152,4 +152,141 @@ ggml_backend_buffer_type_t ggml_backend_numa_rank_buffer_type(int rank) {
     return &types[rank];
 }
 
+// ----------------------------------------------------------------------------- partitioned tensors (parents)
+
+struct split_buffer_context {
+    ggml_backend_buffer_t rank[N_RANKS] = {nullptr, nullptr};
+};
+
+GGML_CALL static const char * split_buft_name(ggml_backend_buffer_type_t) { return "NUMA_TP"; }
+GGML_CALL static const char * split_buffer_name(ggml_backend_buffer_t) { return "NUMA_TP"; }
+bool ggml_backend_buffer_is_numa_split(ggml_backend_buffer_t buffer) {
+    return buffer && buffer->iface.get_name == split_buffer_name;
+}
+GGML_CALL static void split_buffer_free(ggml_backend_buffer_t buffer) {
+    auto ctx = (split_buffer_context *) buffer->context;
+    for (auto b : ctx->rank) if (b) ggml_backend_buffer_free(b);
+    delete ctx;
+}
+// parents have no storage: the address only satisfies the allocator and is never read
+GGML_CALL static void * split_buffer_base(ggml_backend_buffer_t) { return (void *) 0x1000; }
+
+GGML_CALL static void split_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    for (auto b : ((split_buffer_context *) buffer->context)->rank) if (b) ggml_backend_buffer_clear(b, value);
+}
+
+static ggml_backend_buffer_i split_buffer_i = {
+    /* .get_name      = */ split_buffer_name,
+    /* .free_buffer   = */ split_buffer_free,
+    /* .get_base      = */ split_buffer_base,
+    /* .init_tensor   = */ nullptr,
+    /* .memset_tensor = */ nullptr,
+    /* .set_tensor    = */ nullptr,
+    /* .get_tensor    = */ nullptr,
+    /* .cpy_tensor    = */ nullptr,
+    /* .clear         = */ split_buffer_clear,
+    /* .reset         = */ nullptr,
+};
+
+GGML_CALL static ggml_backend_buffer_t split_buft_alloc(ggml_backend_buffer_type_t, size_t) {
+    GGML_ABORT("NUMA_TP buffers are allocated per context (ggml_backend_numa_split_alloc_ctx_tensors)");
+}
+GGML_CALL static size_t split_buft_alignment(ggml_backend_buffer_type_t) { return ALIGN; }
+GGML_CALL static bool split_buft_is_host(ggml_backend_buffer_type_t) { return false; }
+
+ggml_backend_buffer_type_t ggml_backend_numa_split_buffer_type() {
+    static ggml_backend_buffer_type type = {
+        /* .iface = */ {
+            /* .get_name       = */ split_buft_name,
+            /* .alloc_buffer   = */ split_buft_alloc,
+            /* .get_alignment  = */ split_buft_alignment,
+            /* .get_max_size   = */ nullptr,
+            /* .get_alloc_size = */ nullptr,
+            /* .is_host        = */ split_buft_is_host,
+        },
+        /* .context = */ nullptr,
+    };
+    return &type;
+}
+
+// calls fn(rank tensor, rank) for the partitions listed by the parents of ctx
+template <typename F> static bool for_each_partition(const ggml_context * ctx, F && fn) {
+    std::vector<const ggml_tensor *> parts;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (!t->extra) continue;
+        auto s = (const ggml_split_tensor_t *) t->extra;
+        if (s->n_device != N_RANKS) {
+            fprintf(stderr, "NUMA TP: %s is split for %d devices\n", t->name, s->n_device);
+            return false;
+        }
+        for (int r = 0; r < N_RANKS; ++r) {
+            if (!s->splits[r]) continue;
+            parts.push_back(s->splits[r]);
+            fn(s->splits[r], r);
+        }
+    }
+    std::sort(parts.begin(), parts.end());
+    if (std::adjacent_find(parts.begin(), parts.end()) != parts.end()) {
+        fprintf(stderr, "NUMA TP: a rank tensor belongs to two parents\n");
+        return false;
+    }
+    bool ok = true;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->extra || t->view_src || std::binary_search(parts.begin(), parts.end(), (const ggml_tensor *) t)) continue;
+        fprintf(stderr, "NUMA TP: tensor %s has no partition for two CPU ranks\n", t->name);
+        ok = false;
+    }
+    return ok;
+}
+
+bool ggml_backend_numa_split_plan(const ggml_context * ctx, size_t size[N_RANKS]) {
+    for (int r = 0; r < N_RANKS; ++r) size[r] = 0;
+    bool overflow = false;
+    const bool ok = for_each_partition(ctx, [&](const ggml_tensor * t, int r) {
+        const size_t n = GGML_PAD(ggml_nbytes(t), ALIGN);
+        overflow |= n < ggml_nbytes(t) || size[r] > SIZE_MAX - n;
+        size[r] += n;
+    });
+    if (overflow) fprintf(stderr, "NUMA TP: rank buffer size overflows\n");
+    return ok && !overflow;
+}
+
+ggml_backend_buffer_t ggml_backend_numa_split_alloc_ctx_tensors(ggml_context * ctx) {
+    size_t size[N_RANKS];
+    if (!ggml_backend_numa_split_plan(ctx, size)) return nullptr;
+
+    std::unique_ptr<split_buffer_context> bctx(new split_buffer_context);
+    size_t total = 0;
+    for (int r = 0; r < N_RANKS; ++r) {
+        if (size[r] == 0) continue;
+        bctx->rank[r] = ggml_backend_buft_alloc_buffer(ggml_backend_numa_rank_buffer_type(r), size[r]);
+        if (!bctx->rank[r]) {
+            for (auto b : bctx->rank) if (b) ggml_backend_buffer_free(b);
+            return nullptr;
+        }
+        ggml_backend_buffer_set_usage(bctx->rank[r], GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        total += size[r];
+    }
+    size_t used[N_RANKS] = {0, 0};
+    for_each_partition(ctx, [&](ggml_tensor * t, int r) {
+        t->buffer = bctx->rank[r];
+        t->data   = (char *) ggml_backend_buffer_get_base(t->buffer) + used[r];
+        used[r]  += GGML_PAD(ggml_nbytes(t), ALIGN);
+    });
+    ggml_backend_buffer_t buffer = ggml_backend_buffer_init(ggml_backend_numa_split_buffer_type(), split_buffer_i, bctx.release(), total);
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->extra) {
+            t->buffer = buffer;
+            t->data   = split_buffer_base(buffer);
+        }
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src && !t->buffer) {
+            t->buffer = t->view_src->buffer;
+            t->data   = (char *) t->view_src->data + t->view_offs;
+        }
+    }
+    return buffer;
+}
+
 #endif

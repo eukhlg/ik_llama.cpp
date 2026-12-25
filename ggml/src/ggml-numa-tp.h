@@ -30,4 +30,12 @@ GGML_API ggml_backend_buffer_type_t ggml_backend_numa_rank_buffer_type(int rank)
 // rank of a rank buffer type, -1 for any other type
 GGML_API int ggml_backend_buft_numa_rank(ggml_backend_buffer_type_t buft);
 
+// Parents of partitioned tensors. A parent has no storage: allocating a context with this type places the
+// rank tensors listed in the parents' extra into one buffer per rank.
+GGML_API ggml_backend_buffer_type_t ggml_backend_numa_split_buffer_type();
+GGML_API bool ggml_backend_buffer_is_numa_split(ggml_backend_buffer_t buffer);
+GGML_API ggml_backend_buffer_t ggml_backend_numa_split_alloc_ctx_tensors(ggml_context * ctx);
+// bytes the ranks need for the partitioned tensors of ctx; false (with a message) if a tensor has no partition
+GGML_API bool ggml_backend_numa_split_plan(const ggml_context * ctx, size_t size[GGML_NUMA_TP_RANKS]);
+
 #endif

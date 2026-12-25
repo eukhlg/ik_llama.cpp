@@ -39,6 +39,7 @@
 #include "ggml.h"
 #ifdef GGML_NUMA_SHARD
 #include "ggml-numa.h"
+#include "ggml-numa-tp.h"
 #endif
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
@@ -480,6 +481,11 @@ static size_t llama_get_device_count(const llama_model & model, int initial_coun
 
 static ggml_backend_buffer_type_t llama_default_buffer_type_offload(const llama_model & model, int gpu) {
     ggml_backend_buffer_type_t buft = nullptr;
+#ifdef GGML_NUMA_SHARD
+    if (model.numa_tp) {
+        return ggml_backend_numa_rank_buffer_type(gpu);
+    }
+#endif
 
 #if defined(GGML_USE_RPC)
     int dev_count = (int)llama_get_device_count(model);
@@ -513,6 +519,11 @@ static ggml_backend_buffer_type_t llama_default_buffer_type_offload(const llama_
 
 static ggml_backend_buffer_type_t llama_default_buffer_type_split(const llama_model & model, int fallback_gpu) {
     ggml_backend_buffer_type_t buft = nullptr;
+#ifdef GGML_NUMA_SHARD
+    if (model.numa_tp) {
+        return ggml_backend_numa_split_buffer_type();
+    }
+#endif
 
 #ifdef GGML_USE_CUDA
     if (ggml_backend_cuda_get_device_count() > 1) {
@@ -531,6 +542,19 @@ static ggml_backend_buffer_type_t llama_default_buffer_type_split(const llama_mo
     }
     return buft;
 
+}
+
+// Partitioned tensors have no storage of their own: their buffer type allocates one buffer per rank instead.
+static ggml_backend_buffer_t llama_alloc_ctx_tensors(ggml_context * ctx, ggml_backend_buffer_type_t buft) {
+#ifdef GGML_NUMA_SHARD
+    if (buft == ggml_backend_numa_split_buffer_type()) {
+        size_t size[GGML_NUMA_TP_RANKS];
+        if (!ggml_backend_numa_split_plan(ctx, size)) return nullptr;
+        LLAMA_LOG_INFO("%s: NUMA rank 0: %.2f MiB, rank 1: %.2f MiB\n", __func__, size[0]/1024.0/1024.0, size[1]/1024.0/1024.0);
+        return ggml_backend_numa_split_alloc_ctx_tensors(ctx);
+    }
+#endif
+    return ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
 }
 
 int llama_model::device_count() const {
@@ -5952,7 +5976,7 @@ static bool llm_load_tensors(
                     buft = pin ? ggml_backend_cuda_host_buffer_type_deferred() : ggml_backend_cpu_buffer_type();
                 }
 #endif
-                ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+                ggml_backend_buffer_t buf = llama_alloc_ctx_tensors(ctx, buft);
                 if (buf == nullptr) {
                     LLAMA_LOG_ERROR("Failed to allocate buffer type %s\n", ggml_backend_buft_name(buft));
                     throw std::runtime_error("unable to allocate backend buffer");
@@ -5971,7 +5995,7 @@ static bool llm_load_tensors(
         }
 
         if (bufs.empty()) {
-            LLAMA_LOG_WARN("No tensors in buffer type %s\n", ggml_backend_buft_name(buft));
+            if (!model.numa_tp) LLAMA_LOG_WARN("No tensors in buffer type %s\n", ggml_backend_buft_name(buft));
             continue;
             //throw std::runtime_error("failed to allocate buffer (1)");
         }
@@ -6074,9 +6098,20 @@ static bool llm_load_tensors(
     }
 #endif
 
+    // --numa tp: list a partitioned weight once, not its rank tensors
+    std::unordered_set<const ggml_tensor *> parts;
+    for (ggml_context * ctx : model.ctxs) {
+        if (!model.numa_tp) break;
+        for (auto * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
+            auto split = (const ggml_split_tensor_t *) cur->extra;
+            for (int i = 0; split && i < split->n_device; ++i) parts.insert(split->splits[i]);
+        }
+    }
+
     // populate tensors_by_name
     for (ggml_context * ctx : model.ctxs) {
         for (auto * cur = ggml_get_first_tensor(ctx); cur != NULL; cur = ggml_get_next_tensor(ctx, cur)) {
+            if (parts.count(cur)) continue;
             model.tensors_by_name.emplace_back(ggml_get_name(cur), cur);
         }
     }

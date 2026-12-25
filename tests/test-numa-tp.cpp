@@ -24,6 +24,23 @@ static void test_rank_memory() {
         }
     }
 
+    // parents have no storage, each rank has one buffer with its partitions
+    ggml_context * ctx = ggml_init({ggml_tensor_overhead()*8, nullptr, true});
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 10);
+    ggml_tensor * part[2] = { ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 4), ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 6) };
+    ggml_split_tensor_t split = {2, 1, w, part};
+    size_t size[2];
+    assert(!ggml_backend_numa_split_plan(ctx, size)); // no partition yet
+    w->extra = &split;
+    assert(ggml_backend_numa_split_plan(ctx, size) && size[0] == 4*256 && size[1] == 6*256);
+    ggml_backend_buffer_t buf = ggml_backend_numa_split_alloc_ctx_tensors(ctx);
+    assert(buf && ggml_backend_buffer_is_numa_split(w->buffer));
+    for (int r = 0; r < 2; ++r) {
+        assert(ggml_backend_buft_numa_rank(ggml_backend_buffer_get_type(part[r]->buffer)) == r);
+        assert(ggml_backend_buffer_get_size(part[r]->buffer) == size[r]);
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
 }
 
 int main() {
