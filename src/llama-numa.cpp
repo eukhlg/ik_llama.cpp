@@ -1070,7 +1070,7 @@ bool llama_numa_tp_check_memory(const std::map<ggml_backend_buffer_type_t, ggml_
     for (int r = 0; r < GGML_NUMA_TP_RANKS; ++r) {
         const size_t avail = ggml_numa_node_available(r);
         known = known && avail > 0;
-        avail_total += avail;
+        known = llama_add_size(avail_total, avail) && known;
         if (avail && (rank[r] > SIZE_MAX - margin || rank[r] + margin > avail)) {
             LLAMA_LOG_ERROR("%s: --numa tp: rank %d (node %d) needs %.2f GiB + 1 GiB margin for its weights, %.2f GiB available\n",
                     __func__, r, ggml_numa_node_id(r), rank[r]/1073741824.0, avail/1073741824.0);
