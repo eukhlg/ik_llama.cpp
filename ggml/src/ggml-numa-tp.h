@@ -16,6 +16,7 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-profile.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -138,7 +139,29 @@ struct ggml_numa_tp_phase_stats {
     int64_t t_total_us = 0;
 };
 
+// Time of the nodes of one graph on both ranks. The ranks work at the same time, so their times must not be added.
+// Between two synchronization points only the rank that arrives last decides how long it takes. `path` has the work of
+// that rank for every section, and with the entries of the kinds below it adds up to the wall time.
+struct ggml_numa_tp_profile {
+    enum kind { NODE, SUM, COPY, SYNC, DISPATCH, WAKE, FINISH };
+    // SYNC: from the arrival of the last rank until it continues. DISPATCH: preparing segments, starting and ending
+    // parallel regions. WAKE, FINISH: until the first coordinator runs, and from the last one to the caller.
+    std::vector<ggml_node_time> path;
+    std::vector<ggml_node_time> rank[GGML_NUMA_TP_RANKS]; // all work of a rank: nodes, sums, copies ...
+    int n[GGML_NUMA_TP_RANKS] = {0, 0};                   // ... of the last graph
+    int64_t wall_ns = 0;
+    int64_t wait_ns[GGML_NUMA_TP_RANKS] = {0, 0};         // at synchronization points
+
+    struct sync_point { int64_t before, after; int n_entries; };
+    std::vector<sync_point> syncs[GGML_NUMA_TP_RANKS];
+    int64_t begin[GGML_NUMA_TP_RANKS] = {0, 0}, end[GGML_NUMA_TP_RANKS] = {0, 0};
+
+    // times of the caller. False if a rank did not finish.
+    GGML_API bool build_path(int64_t t_start, int64_t t_end);
+};
+
 struct ggml_numa_tp_stats {
+    ggml_numa_tp_profile * profile = nullptr; // filled by the next graphs, NULL: off
     ggml_numa_tp_phase_stats phase[GGML_NUMA_TP_N_PHASES];
     ggml_numa_tp_phase next = GGML_NUMA_TP_OTHER;
     int    n_threads[GGML_NUMA_TP_RANKS] = {0, 0}; // observed team sizes
@@ -151,8 +174,12 @@ GGML_API bool ggml_numa_tp_stats_enabled();
 GGML_API ggml_numa_tp_stats & ggml_numa_tp_stats_get(ggml_backend_t rank0);
 // Name the next graph
 GGML_API void ggml_numa_tp_stats_begin(ggml_backend_t rank0, ggml_numa_tp_phase phase, int n_tokens);
-// Print the counters since the last call and reset them
+// Print the counters and reset them
 GGML_API void ggml_numa_tp_stats_print(ggml_backend_t rank0);
+GGML_API void ggml_numa_tp_stats_reset(ggml_backend_t rank0);
+
+// How many splits of the allocated graph get their inputs before the previous split runs. For tests.
+GGML_API int ggml_backend_sched_n_early_inputs(ggml_backend_sched_t sched);
 
 // true for the nodes that compute logits
 bool ggml_numa_tp_is_head(const ggml_tensor * node);

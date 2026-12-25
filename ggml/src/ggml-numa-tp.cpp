@@ -250,7 +250,43 @@ void ggml_numa_tp_stats_print(ggml_backend_t rank0) {
         fprintf(stderr, "NUMA TP: routing: %lld tensors compared, %lld differ, %lld missing\n",
                 (long long) s.routing_checked, (long long) s.routing_different, (long long) s.routing_missing);
     }
+    ggml_numa_tp_stats_reset(rank0);
+}
+
+void ggml_numa_tp_stats_reset(ggml_backend_t rank0) {
+    auto & s = ggml_numa_tp_stats_get(rank0);
+    auto * profile = s.profile;
     s = {};
+    s.profile = profile;
+}
+
+bool ggml_numa_tp_profile::build_path(int64_t t_start, int64_t t_end) {
+    path.clear();
+    wall_ns = t_end - t_start;
+    if (syncs[0].size() != syncs[1].size() || end[0] == 0 || end[1] == 0) return false;
+    const size_t n_sync = syncs[0].size();
+    for (int r = 0; r < N_RANKS; ++r) {
+        wait_ns[r] = 0;
+        for (const auto & s : syncs[r]) wait_ns[r] += s.after - s.before;
+    }
+    auto arrival = [&](int r, size_t i) { return i < n_sync ? syncs[r][i].before : end[r]; };
+    int64_t released = t_start; // when the last rank reached the previous point
+    for (size_t i = 0; i <= n_sync; ++i) {
+        const int     r     = arrival(1, i) > arrival(0, i) ? 1 : 0;
+        const int64_t start = i ? syncs[r][i - 1].after : begin[r];
+        const int     first = i ? syncs[r][i - 1].n_entries : 0;
+        const int     last  = i < n_sync ? syncs[r][i].n_entries : n[r];
+        int64_t rest = arrival(r, i) - start;
+        path.push_back({nullptr, i ? SYNC : WAKE, 0, 0, start - released, 0});
+        for (int j = first; j < last; ++j) {
+            path.push_back(rank[r][j]);
+            rest -= rank[r][j].work_ns + rank[r][j].wait_ns;
+        }
+        path.push_back({nullptr, DISPATCH, 0, 0, rest, 0});
+        released = arrival(r, i);
+    }
+    path.push_back({nullptr, FINISH, 0, 0, t_end - released, 0});
+    return true;
 }
 
 void ggml_numa_tp_stats_begin(ggml_backend_t rank0, ggml_numa_tp_phase phase, int n_tokens) {

@@ -7,6 +7,7 @@
 #define _CRT_SECURE_NO_DEPRECATE // Disables ridiculous "unsafe" warnings on Windows
 #define _USE_MATH_DEFINES // For M_PI on MSVC
 
+#include "ggml-profile.h"
 #include "ggml-impl.h"
 #include "ggml-utils.h"
 #include "ggml-quants.h"
@@ -3303,6 +3304,41 @@ struct ggml_compute_state {
     int ith;
     struct ggml_compute_state_shared * shared;
 };
+
+#ifdef _MSC_VER
+static __declspec(thread) struct ggml_compute_profile * g_compute_profile = NULL;
+#else
+static _Thread_local struct ggml_compute_profile * g_compute_profile = NULL;
+#endif
+
+void ggml_set_compute_profile(struct ggml_compute_profile * profile) {
+    g_compute_profile = profile;
+}
+
+int64_t ggml_time_ns(void) {
+#if defined(__linux__)
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec*1000000000 + ts.tv_nsec;
+#else
+    return ggml_time_us()*1000;
+#endif
+}
+
+// worker 0 of a matrix multiplication: the activations are converted, all workers are here
+static inline void ggml_profile_prepared(int ith) {
+    if (ith == 0 && g_compute_profile) g_compute_profile->t_prepared = ggml_time_ns();
+}
+
+static int64_t ggml_profile_macs(const struct ggml_tensor * node) {
+    switch (node->op) {
+        case GGML_OP_MUL_MAT:
+        case GGML_OP_MUL_MAT_ID:        return node->src[0]->ne[0]*ggml_nelements(node);
+        case GGML_OP_FUSED_UP_GATE:
+        case GGML_OP_MOE_FUSED_UP_GATE: return node->src[0]->ne[0]*ggml_nelements(node)*2;
+        default:                        return 0;
+    }
+}
 
 struct ggml_compute_params {
     // ith = thread index, nth = number of threads
@@ -19735,6 +19771,7 @@ static int ggml_compute_forward_mul_mat(
         }
 
         ggml_barrier(params->shared);
+        ggml_profile_prepared(ith);
 
 #if IK_PRINT_TIMING
         int64_t t2 = ggml_time_us();
@@ -20076,6 +20113,7 @@ static void ggml_compute_forward_mul_mat_id(
     }
 
     ggml_barrier(params->shared);
+    ggml_profile_prepared(ith);
 
 #if GGML_USE_IQK_MULMAT
 #if defined GGML_EXPERT_CHUNKING
@@ -20438,6 +20476,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
     }
 
     ggml_barrier(params->shared);
+    ggml_profile_prepared(ith);
 
     const float limit = *(const float *)(dst->op_params + 1);
     const float situ_beta = *(const float *)(dst->op_params + 2);
@@ -20642,6 +20681,7 @@ static void ggml_compute_forward_mul_mat_up_gate(
     }
 
     ggml_barrier(params->shared);
+    ggml_profile_prepared(ith);
 
     float limit = *(const float *)(dst->op_params + 1);
     const float situ_beta = *(const float *)(dst->op_params + 2);
@@ -32284,6 +32324,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     int64_t t_eval  = 0;
 #endif
 
+    struct ggml_compute_profile * profile = state->ith == 0 ? g_compute_profile : NULL;
+    int64_t t_node = profile ? ggml_time_ns() : 0;
+
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
@@ -32292,7 +32335,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #if IK_PRINT_TIMING
         int64_t tim1 = ggml_time_us();
 #endif
+        const int node_first = node_n;
+        if (profile) profile->t_prepared = 0;
         node_n = ggml_compute_forward(&params, node, cgraph, node_n);
+        const int64_t t_work = profile ? ggml_time_ns() : 0;
 #if IK_PRINT_TIMING
         int64_t tim2 = ggml_time_us();
         t_eval += tim2 - tim1;
@@ -32304,6 +32350,17 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         ggml_barrier(state->shared);
+
+        if (profile) {
+            const int64_t t_done = ggml_time_ns();
+            if (profile->n < profile->capacity) {
+                struct ggml_node_time entry = { node, 0, 0, 0, t_work - t_node, t_done - t_work };
+                if (profile->t_prepared) entry.prep_ns = profile->t_prepared - t_node;
+                for (int i = node_first; i <= node_n; ++i) entry.macs += ggml_profile_macs(cgraph->nodes[i]);
+                profile->entries[profile->n++] = entry;
+            }
+            t_node = t_done;
+        }
 
         // Thread 0 may have finished the next node already: a plain flag would stop the others one node early
         // and leave it alone in the next barrier.

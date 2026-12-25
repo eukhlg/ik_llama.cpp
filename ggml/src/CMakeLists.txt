@@ -1382,6 +1382,7 @@ add_library(ggml
             ggml-quants.h
             ggml-utils.h
             ggml-impl.h
+            ggml-profile.h
             ${GGML_SOURCES_IQK_MM}    ${GGML_HEADERS_IQK_MM}
             ${GGML_SOURCES_CUDA}      ${GGML_HEADERS_CUDA}
             ${GGML_SOURCES_METAL}     ${GGML_HEADERS_METAL}
