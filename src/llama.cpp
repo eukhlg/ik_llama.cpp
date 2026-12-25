@@ -6353,6 +6353,11 @@ static bool llm_load_tensors(
                     if (it.second->type != orig_type) ++n_repacked;
                 }
             }
+            for (auto t : rank_tensors) {
+                const auto orig_type = t->type;
+                iqk_repack_tensor(t);
+                if (t->type != orig_type) ++n_repacked;
+            }
         }
         LLAMA_LOG_INFO("============ Repacked %d tensors (%d skipped file-aliased)\n", n_repacked, n_skipped);
     }
@@ -6411,7 +6416,6 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
                 params.fit                   ? "--fit" :
                 params.merge_qkv             ? "-mqkv" :
                 params.merge_up_gate_exps    ? "-muge" :
-                params.repack_tensors        ? "-rtr" :
                 params.mtp                   ? "MTP" : nullptr;
             if (reason) {
                 LLAMA_LOG_ERROR("%s: --numa tp does not support %s\n", __func__, reason);
