@@ -18,6 +18,8 @@
 #include <thread>
 #include <vector>
 
+using ranges_t = std::vector<std::vector<std::pair<int, int>>>;
+
 namespace {
 // a parent and its two rank tensors in ordinary memory
 struct cut_case {
@@ -28,7 +30,7 @@ struct cut_case {
     std::vector<char> source;
     size_t max_read = 0;
 
-    cut_case(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int dim, int64_t first, int64_t second) {
+    cut_case(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int dim, int64_t first, int64_t second, const ranges_t * ranges = nullptr) {
         ctx = ggml_init({ggml_tensor_overhead()*8 + 3*ggml_row_size(type, n0)*n1*n2 + 4096, nullptr, false});
         parent = ggml_new_tensor_3d(ctx, type, n0, n1, n2);
         for (int r = 0; r < 2; ++r) {
@@ -37,6 +39,7 @@ struct cut_case {
             part[r] = ggml_new_tensor_3d(ctx, type, ne[0], ne[1], ne[2]);
             memset(part[r]->data, 0xaa, ggml_nbytes(part[r]));
         }
+        memcpy(parent->op_params, &ranges, sizeof(ranges));
         split = {2, dim, parent, part};
         parent->extra = &split;
 
@@ -115,6 +118,29 @@ static void test_cuts() {
     assert(cut_case(GGML_TYPE_F32, 16, 8, 1, 1, 3, 4).rejected());       // does not cover the rows
     assert(cut_case(GGML_TYPE_Q8_0_R8, 128, 16, 1, 1, 8, 8).rejected()); // interleaved rows
 
+    printf("experts and fused weights\n");
+    {
+        cut_case up(GGML_TYPE_Q4_0, 64, 32, 5, 1, 16, 16), down(GGML_TYPE_Q4_0, 64, 16, 5, 0, 32, 32);
+        up.load(); down.load();
+        assert(up.round_trip() && down.round_trip());
+        // last expert of rank 1: rows 16..31 of the source expert
+        assert(!memcmp((char *) up.part[1]->data + 4*up.part[1]->nb[2], up.source.data() + 4*up.parent->nb[2] + 16*up.parent->nb[1], 16*up.parent->nb[1]));
+
+        // gate and up fused: each rank gets a range of both
+        const ranges_t fused = {{{0, 8}, {16, 8}}, {{8, 8}, {24, 8}}};
+        cut_case c(GGML_TYPE_Q4_0, 64, 32, 5, 1, 16, 16, &fused);
+        c.load();
+        assert(c.round_trip());
+        const size_t row = c.parent->nb[1];
+        assert(!memcmp((char *) c.part[1]->data + 8*row, c.source.data() + 24*row, 8*row));
+        const ranges_t overlap = {{{0, 16}}, {{8, 16}}};
+        assert(cut_case(GGML_TYPE_Q4_0, 64, 32, 1, 1, 16, 16, &overlap).rejected());
+    }
+    {
+        cut_case heads(GGML_TYPE_F32, 8, 4, 6, 2, 2, 4);
+        heads.load();
+        assert(heads.round_trip());
+    }
 }
 
 static void test_rank_memory() {

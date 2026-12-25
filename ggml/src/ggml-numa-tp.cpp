@@ -510,6 +510,10 @@ static std::vector<cut> make_cuts(const ggml_tensor * parent) {
         }
     }
 
+    // rows interleaved between fused weights: list of (first, count) per rank
+    const std::vector<std::vector<std::pair<int, int>>> * ranges = nullptr;
+    memcpy(&ranges, parent->op_params, sizeof(ranges));
+
     std::vector<cut> cuts;
     int64_t next = 0;
     for (int r = 0; r < N_RANKS; ++r) {
@@ -523,8 +527,17 @@ static std::vector<cut> make_cuts(const ggml_tensor * parent) {
             cuts.push_back({r, 0, 0, 1});
             continue;
         }
-        cuts.push_back({r, next, 0, t->ne[dim]});
-        next += t->ne[dim];
+        if (ranges) {
+            int64_t dst = 0;
+            for (auto [first, count] : ranges->at(r)) {
+                cuts.push_back({r, first, dst, count});
+                dst += count;
+            }
+            if (dst != t->ne[dim]) throw fail("ranges do not match the rank tensor");
+        } else {
+            cuts.push_back({r, next, 0, t->ne[dim]});
+            next += t->ne[dim];
+        }
     }
     if (dim < 0) return cuts;
 
