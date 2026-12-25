@@ -8654,13 +8654,17 @@ static llama_decode_phase llama_phase_of(const llama_context & lctx, int n_token
 }
 
 #ifdef GGML_NUMA_SHARD
-// the counters of a --numa tp context, NULL without GGML_NUMA_TP_STATS=1
-static ggml_numa_tp_stats * llama_numa_tp_stats(const llama_context & lctx) {
-    if (!lctx.model.numa_tp || !ggml_numa_tp_stats_enabled()) return nullptr;
+// the counters of a --numa tp context
+static ggml_numa_tp_stats * llama_numa_tp_rank0_stats(const llama_context & lctx) {
+    if (!lctx.model.numa_tp) return nullptr;
     for (auto backend : lctx.backends) {
         if (ggml_backend_numa_rank(backend) == 0) return &ggml_numa_tp_stats_get(backend);
     }
     return nullptr;
+}
+
+static ggml_numa_tp_stats * llama_numa_tp_stats(const llama_context & lctx) {
+    return ggml_numa_tp_stats_enabled() ? llama_numa_tp_rank0_stats(lctx) : nullptr;
 }
 
 static void llama_numa_tp_stats_print(const llama_context & lctx) {
@@ -9360,7 +9364,7 @@ static int llama_decode_internal(
         const auto phase = llama_phase_of(lctx, n_tokens, stats && stats->replay);
         if (stats) {
             if (cur_token + n_tokens >= n_tokens_all) stats->replay = false;
-            stats->begin(phase, n_tokens, lctx.n_outputs);
+            if (!cparams.warmup) stats->begin(phase, n_tokens, lctx.n_outputs);
         }
 #ifdef GGML_NUMA_SHARD
         if (auto * tp_stats = llama_numa_tp_stats(lctx)) {
@@ -9527,6 +9531,11 @@ static int llama_decode_internal(
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);
         if (stats) stats->lap(llama_decode_stats::INPUTS);
         try {
+#ifdef GGML_NUMA_SHARD
+            llama_decode_stats::recording recording(stats, llama_numa_tp_rank0_stats(lctx));
+#else
+            llama_decode_stats::recording recording(stats, nullptr);
+#endif
             const ggml_status status = llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
             // a cancelled evaluation is not reported, like without --numa tp
             if (model.numa_tp && status != GGML_STATUS_SUCCESS && status != GGML_STATUS_ABORTED) {
@@ -11958,11 +11967,26 @@ struct llama_context * llama_init_from_model(
     return ctx;
 }
 
-void llama_free(struct llama_context * ctx) {
-    if (ctx && ctx->decode_stats) ctx->decode_stats->print();
+bool llama_decode_stats_reset(struct llama_context * ctx) {
+    if (!ctx->decode_stats) return false;
+    ctx->decode_stats->reset();
 #ifdef GGML_NUMA_SHARD
-    if (ctx) llama_numa_tp_stats_print(*ctx);
+    for (auto * backend : ctx->backends) {
+        if (ggml_backend_numa_rank(backend) == 0) ggml_numa_tp_stats_reset(backend);
+    }
 #endif
+    return true;
+}
+
+void llama_decode_stats_print(struct llama_context * ctx) {
+    if (ctx->decode_stats) ctx->decode_stats->print();
+#ifdef GGML_NUMA_SHARD
+    llama_numa_tp_stats_print(*ctx);
+#endif
+}
+
+void llama_free(struct llama_context * ctx) {
+    if (ctx) llama_decode_stats_print(ctx);
     delete ctx;
 }
 
@@ -17262,6 +17286,7 @@ void llama_set_draft_input_hidden_state(struct llama_context * ctx, const float 
 
 void llama_set_mtp_target_context(struct llama_context * ctx, struct llama_context * target_ctx) {
     ctx->mtp_target_ctx = target_ctx;
+    if (ctx->decode_stats && target_ctx && target_ctx->decode_stats) ctx->decode_stats->share_clock(*target_ctx->decode_stats);
 }
 
 size_t llama_fill_from_utf8(void* utf8, void* cpts, void* scripts) {

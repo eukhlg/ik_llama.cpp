@@ -1747,6 +1747,11 @@ LLAMA_API struct llama_grammar* llama_sampler_init_grammar_lazy_patterns(
     LLAMA_API struct llama_timings llama_get_timings(struct llama_context * ctx);
 
     LLAMA_API void llama_print_timings(struct llama_context * ctx);
+
+    // Statistics of llama_decode, turned on by LLAMA_DECODE_STATS=1 or LLAMA_DECODE_PROFILE=1 (see llama-decode-stats.h).
+    // Without them reset returns false and print does nothing. Printing also resets.
+    LLAMA_API bool llama_decode_stats_reset(struct llama_context * ctx);
+    LLAMA_API void llama_decode_stats_print(struct llama_context * ctx);
     LLAMA_API void llama_reset_timings(struct llama_context * ctx);
 
     // Print system information
