@@ -1197,7 +1197,7 @@ struct ggml_backend_sched_split {
     // graph view of this split
     struct ggml_cgraph graph;
     // --numa tp: the inputs are copied before the previous split is computed, so that both run at the same time
-    bool early_inputs;
+    int  early_inputs; // --numa tp: the inputs are copied this many splits earlier, 0: when the split starts
 };
 
 struct ggml_backend_sched {
@@ -2486,32 +2486,51 @@ static bool ggml_backend_sched_overlap(const struct ggml_tensor * a, const struc
 
 // The ranks meet before the inputs of a split are copied. When the split before it belongs to the other rank, that rank
 // would have to finish it first, and the two would run one after the other. This is only needed if one of the inputs
-// comes from there. The order of the copies does not change, so memory that a copy takes over is free as before; the
-// split in between works in the memory of its own rank.
+// comes from there. Otherwise the inputs are copied one split earlier. The order of the copies does not change, so
+// memory that a copy takes over is free as before; the split in between works in the memory of its own rank.
+//
+// Both ranks may need the same inputs, like the positions and the mask in the first attention layer:
+//     A: ...    B: with inputs    A: with inputs
+// The inputs of B are copied before the first split of A, and so are those of the second one, two splits early. The first
+// split of A then runs after the copies into its own rank, so it must not use the memory they are written to.
 static void ggml_backend_sched_find_early_inputs(ggml_backend_sched_t sched) {
     auto rank_of = [](const struct ggml_backend_sched_split & split) { return split.backend_id == 1 ? 1 : 0; };
-    for (int i = 0; i < sched->n_splits; ++i) sched->splits[i].early_inputs = false;
+    for (int i = 0; i < sched->n_splits; ++i) sched->splits[i].early_inputs = 0;
     if (!ggml_backend_sched_is_numa_tp(sched)) return;
     for (int i = 1; i < sched->n_splits; ++i) {
         auto & split = sched->splits[i];
         const auto & before = sched->splits[i - 1];
-        if (split.n_inputs == 0 || before.early_inputs || rank_of(split) == rank_of(before)) continue;
+        if (split.n_inputs == 0 || before.early_inputs > 1 || rank_of(split) == rank_of(before)) continue;
         if (split.graph.n_nodes > 0 && ggml_numa_tp_is_reduce(split.graph.nodes[0])) continue;
+        const int n_early = before.early_inputs + 1;
         bool independent = true;
         for (int j = 0; j < split.n_inputs && independent; ++j) {
             const struct ggml_tensor * input = split.inputs[j];
-            for (int k = 0; k < before.graph.n_nodes && independent; ++k) {
-                const struct ggml_tensor * node = before.graph.nodes[k];
-                independent = node != input && node != input->view_src && !ggml_backend_sched_overlap(node, input);
+            for (int e = 1; e <= n_early && independent; ++e) {
+                const struct ggml_cgraph & graph = sched->splits[i - e].graph;
+                for (int k = 0; k < graph.n_nodes && independent; ++k) {
+                    const struct ggml_tensor * node = graph.nodes[k];
+                    independent = node != input && node != input->view_src && !ggml_backend_sched_overlap(node, input);
+                }
+            }
+            if (n_early < 2) continue;
+            const struct ggml_tensor * copy = tensor_copy(split.inputs[j], split.backend_id, sched->cur_copy);
+            const struct ggml_cgraph & graph = sched->splits[i - 2].graph; // of the same rank
+            for (int k = 0; k < graph.n_nodes && independent; ++k) {
+                const struct ggml_tensor * node = graph.nodes[k];
+                independent = !ggml_backend_sched_overlap(node, copy);
+                for (int s = 0; s < GGML_MAX_SRC && independent; ++s) {
+                    independent = !node->src[s] || !ggml_backend_sched_overlap(node->src[s], copy);
+                }
             }
         }
-        split.early_inputs = independent;
+        split.early_inputs = independent ? n_early : 0;
     }
 }
 
 int ggml_backend_sched_n_early_inputs(ggml_backend_sched_t sched) {
     int n = 0;
-    for (int i = 0; i < sched->n_splits; ++i) n += sched->splits[i].early_inputs;
+    for (int i = 0; i < sched->n_splits; ++i) n += sched->splits[i].early_inputs > 0;
     return n;
 }
 
@@ -2605,9 +2624,12 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
                 }
                 if (!sync(times.leave)) return;
             }
-            if (i + 1 < sched->n_splits && sched->splits[i + 1].early_inputs) {
+            if (i + 1 < sched->n_splits && sched->splits[i + 1].early_inputs == 1) {
                 if (!inputs && !reduce && !sync(times.arrive)) return;
-                if (rank != owner) copy_inputs(&sched->splits[i + 1]);
+                if (rank != owner) {
+                    copy_inputs(&sched->splits[i + 1]);
+                    if (i + 2 < sched->n_splits && sched->splits[i + 2].early_inputs == 2) copy_inputs(&sched->splits[i + 2]);
+                }
                 if (!sync(times.leave)) return;
             }
             if (timed && rank == 0) {

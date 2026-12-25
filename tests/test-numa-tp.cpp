@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -576,6 +577,168 @@ static void test_failures(ggml_backend_t rank[2]) {
     assert(ggml_numa_tp_run(rank[0], rank[1], [](int) {}));
 }
 
+// ---- the inputs of a split are copied before the split of the other rank in front of it, if they do not need it
+
+// A graph for both ranks. The same operations without ranks give the reference.
+struct rank_graph {
+    ggml_context * ctx = ggml_init({ggml_tensor_overhead()*1024 + ggml_graph_overhead(), nullptr, true});
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_backend_sched_t sched;     // NULL: reference
+    ggml_backend_t * rank;
+    std::vector<ggml_tensor *> inputs;
+
+    rank_graph(ggml_backend_sched_t sched, ggml_backend_t * rank) : sched(sched), rank(rank) {}
+    ~rank_graph() { ggml_free(ctx); }
+    ggml_tensor * input(int64_t n) {
+        inputs.push_back(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n));
+        ggml_set_input(inputs.back());
+        return inputs.back();
+    }
+    ggml_tensor * on(int r, ggml_tensor * t) {
+        if (sched) ggml_backend_sched_set_tensor_backend(sched, t, rank[r]);
+        ggml_build_forward_expand(graph, t);
+        return t;
+    }
+    void fill_inputs() {
+        for (size_t k = 0; k < inputs.size(); ++k) {
+            if (!inputs[k]->buffer) continue; // not used by the graph
+            std::vector<float> data(inputs[k]->ne[0]);
+            for (size_t i = 0; i < data.size(); ++i) data[i] = 0.25f + 0.01f*((i*7 + k*13) % 101);
+            ggml_backend_tensor_set(inputs[k], data.data(), 0, ggml_nbytes(inputs[k]));
+        }
+    }
+};
+static std::vector<float> values(const ggml_tensor * t) {
+    std::vector<float> v(ggml_nelements(t));
+    ggml_backend_tensor_get(t, v.data(), 0, ggml_nbytes(t));
+    return v;
+}
+using build_t = std::function<ggml_tensor *(rank_graph &)>;
+
+// Computes the graph twice on the ranks and once without them. Returns the number of splits with early inputs.
+static int check_graph(ggml_backend_t rank[2], const build_t & build) {
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    std::vector<float> expected;
+    {
+        rank_graph g(nullptr, rank);
+        ggml_tensor * out = build(g);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(g.ctx, cpu);
+        g.fill_inputs();
+        assert(ggml_backend_graph_compute(cpu, g.graph) == GGML_STATUS_SUCCESS);
+        expected = values(out);
+        ggml_backend_buffer_free(buf);
+    }
+    ggml_backend_t backends[3] = { rank[0], rank[1], cpu };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 3, 1024, false);
+    int n_early;
+    {
+        rank_graph g(sched, rank);
+        ggml_tensor * out = build(g);
+        ggml_set_output(out);
+        assert(ggml_backend_sched_alloc_graph(sched, g.graph));
+        n_early = ggml_backend_sched_n_early_inputs(sched);
+        for (int run = 0; run < 2; ++run) {
+            g.fill_inputs();
+            assert(ggml_backend_sched_graph_compute(sched, g.graph) == GGML_STATUS_SUCCESS);
+            assert(values(out) == expected);
+        }
+    }
+    ggml_backend_sched_free(sched);
+    ggml_backend_free(cpu);
+    return n_early;
+}
+
+static void test_early_inputs(ggml_backend_t rank[2]) {
+    printf("inputs copied early\n");
+    const int64_t n = 4096;
+    for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_n_threads(rank[r], 2);
+
+    // rank 1, rank 0, rank 1: the last two need the same new input, none needs a result of the other rank
+    auto shared_input = [&](int reads) {
+        return [n, reads](rank_graph & g) {
+            ggml_tensor * x = g.input(n), * y = g.input(n);
+            ggml_tensor * b = g.on(1, ggml_sqr(g.ctx, x));
+            ggml_tensor * a = g.on(0, ggml_sqr(g.ctx, y));
+            a = g.on(0, ggml_add(g.ctx, a, y));
+            switch (reads) {
+                case 0: b = g.on(1, ggml_mul(g.ctx, b, y)); break;                                       // the input
+                case 1: b = g.on(1, ggml_mul(g.ctx, b, a)); break;                                       // a result of rank 0
+                case 2: b = g.on(1, ggml_mul(g.ctx, b, ggml_view_1d(g.ctx, a, n, 0))); break;            // a view of it
+                case 3: a = g.on(0, ggml_scale_inplace(g.ctx, a, 0.5f)); b = g.on(1, ggml_mul(g.ctx, b, a)); break; // changed in place
+            }
+            return g.on(0, ggml_add(g.ctx, a, b));
+        };
+    };
+    const int n_shared = check_graph(rank, shared_input(0));
+    // the splits of y on both ranks: one and two splits early. Reading `a` has to wait for rank 0.
+    assert(n_shared == 2);
+    for (int reads = 1; reads < 4; ++reads) assert(check_graph(rank, shared_input(reads)) < n_shared);
+
+    // Random graphs. The allocator reuses the memory of everything that is not needed any more, also for the copies.
+    int n_early = 0;
+    for (unsigned seed = 1; seed <= 300; ++seed) {
+        n_early += check_graph(rank, [&](rank_graph & g) {
+            unsigned state = seed*2654435761u;
+            auto next = [&](unsigned m) { state = state*1664525u + 1013904223u; return (state >> 16) % m; };
+            std::vector<std::pair<ggml_tensor *, int>> live; // value, and the rank it is on. -1: input
+            for (unsigned k = 0; k < 2 + seed % 3; ++k) live.push_back({g.input(n), -1});
+            int r = 0;
+            for (int i = 0; i < 40; ++i) {
+                if (next(3) == 0) r = 1 - r;
+                // mostly inputs and values of the same rank, so that splits without a dependence exist
+                auto pick = [&] {
+                    size_t k = next(live.size());
+                    for (int tries = 0; tries < 6 && live[k].second == 1 - r; ++tries) k = next(live.size());
+                    return live[k];
+                };
+                const auto a = pick(), b = pick();
+                ggml_tensor * t;
+                switch (next(5)) {
+                    case 0:  t = ggml_mul(g.ctx, a.first, b.first); t = ggml_scale(g.ctx, g.on(r, t), 0.7f); break;
+                    case 1:  t = ggml_add(g.ctx, ggml_view_1d(g.ctx, a.first, n, 0), b.first); break;
+                    case 2:  t = ggml_tanh(g.ctx, a.first); break;
+                    default: t = ggml_add(g.ctx, a.first, b.first); t = ggml_scale(g.ctx, g.on(r, t), 0.5f); break;
+                }
+                live.push_back({g.on(r, t), r});
+                if (live.size() > 7) live.erase(live.begin() + next(5));
+            }
+            ggml_tensor * sum = nullptr;
+            for (auto & v : live) sum = sum ? g.on(1, ggml_add(g.ctx, sum, v.first)) : g.on(1, ggml_scale(g.ctx, v.first, 1.0f));
+            return sum;
+        });
+    }
+    printf("  random graphs: %d splits with early inputs\n", n_early);
+    assert(n_early > 100);
+
+    // cancelled at every point: both ranks come back, and the next evaluation is right
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ggml_backend_t backends[3] = { rank[0], rank[1], cpu };
+    ggml_backend_sched_t sched = ggml_backend_sched_new(backends, nullptr, 3, 1024, false);
+    {
+        rank_graph g(sched, rank);
+        ggml_tensor * out = shared_input(0)(g);
+        ggml_set_output(out);
+        assert(ggml_backend_sched_alloc_graph(sched, g.graph) && ggml_backend_sched_n_early_inputs(sched) == 2);
+        g.fill_inputs();
+        assert(ggml_backend_sched_graph_compute(sched, g.graph) == GGML_STATUS_SUCCESS);
+        const auto expected = values(out);
+        std::atomic<int> left{0};
+        auto cancel = [](void * data) { return ((std::atomic<int> *) data)->fetch_sub(1) == 0; };
+        for (int at = 0; at < 6; ++at) {
+            left = at;
+            for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_abort_callback(rank[r], cancel, &left);
+            g.fill_inputs();
+            const auto status = ggml_backend_sched_graph_compute(sched, g.graph);
+            for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_abort_callback(rank[r], nullptr, nullptr);
+            assert(status == (left < 0 ? GGML_STATUS_ABORTED : GGML_STATUS_SUCCESS));
+            g.fill_inputs();
+            assert(ggml_backend_sched_graph_compute(sched, g.graph) == GGML_STATUS_SUCCESS && values(out) == expected);
+        }
+    }
+    ggml_backend_sched_free(sched);
+    ggml_backend_free(cpu);
+}
+
 // graphs that must be refused before the ranks start
 static void test_validate() {
     printf("validation\n");
@@ -721,6 +884,7 @@ int main() {
     test_worker_cpus(rank);
     test_reduce(rank);
     test_failures(rank);
+    test_early_inputs(rank);
     test_validate();
     ggml_backend_free(rank[0]);
     ggml_backend_free(rank[1]);
