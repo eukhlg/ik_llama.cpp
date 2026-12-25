@@ -1974,7 +1974,7 @@ static bool llama_kv_cache_init(
             ++ntensor;
         }
         if (ntensor > 0) {
-            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+            ggml_backend_buffer_t buf = llama_alloc_ctx_tensors(ctx, buft);
             if (!buf) {
                 LLAMA_LOG_ERROR("%s: failed to allocate buffer for kv cache\n", __func__);
                 return false;
@@ -9844,7 +9844,7 @@ static void llama_kv_cache_defrag_internal(struct llama_context & lctx) {
     // build_defrag moves kr_l for whichever layer holds one, so the budget follows the cache
     // rather than the architecture that allocated it.
     const bool has_dsa_indexer_defrag = !kv_self.kr_l.empty();
-    const uint32_t tensors_per_move = has_dsa_indexer_defrag ? 9 : 6;
+    const uint32_t tensors_per_move = (has_dsa_indexer_defrag ? 9 : 6) * (lctx.model.numa_tp ? 2 : 1); // --numa tp: per rank
     const uint32_t max_moves = (lctx.model.max_nodes(1) - 2*n_layer)/(tensors_per_move*n_layer);
 
     // determine which KV cells to move where
@@ -10973,6 +10973,7 @@ struct llama_context * llama_init_from_model(
     cparams.reduce_type      = params.type_reduce;
     if (model->numa_tp) {
         cparams.reduce_type = GGML_TYPE_F32; // the sum is a memory copy on the CPU, keep full precision
+        cparams.offload_kqv = true;          // KV of the heads each rank computes
     }
     cparams.graph_attn_precision = params.type_graph_attn;
     cparams.idx_type_k       = params.idx_type_k;

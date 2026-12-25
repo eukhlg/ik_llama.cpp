@@ -183,6 +183,17 @@ bool llm_build_context::supports_op(const ggml_tensor * op) const {
     return false;
 }
 
+// The tensors that hold a cache: one per CPU rank with --numa tp, otherwise the cache tensor itself
+static std::vector<ggml_tensor *> llm_cache_parts(const llama_model & model, ggml_tensor * cache) {
+    if (!model.numa_tp || !cache->extra) return { cache };
+    std::vector<ggml_tensor *> parts;
+    auto split = (const ggml_split_tensor_t *) cache->extra;
+    for (int id = 0; id < split->n_device; ++id) {
+        if (split->splits[id]) parts.push_back(split->splits[id]);
+    }
+    return parts;
+}
+
 ggml_cgraph * llm_build_context::build_k_shift() {
     struct ggml_cgraph * gf = ggml_new_graph_custom(ctx0, model.max_nodes(n_tokens), false);
 
@@ -229,41 +240,45 @@ ggml_cgraph * llm_build_context::build_k_shift() {
         if ((hparams.swa_layers[il] && (apply_mask & 0x2)) || (!hparams.swa_layers[il] && (apply_mask & 0x1))) {
             rope_factors = build_rope_factors(il);
         }
-        struct ggml_tensor * k =
-            ggml_view_3d(ctx0, kv_self.k_l[il],
-                    n_embd_head_k_l, n_head_kv, n_ctx,
-                    ggml_row_size(kv_self.k_l[il]->type, n_embd_head_k_l),
-                    n_head_kv*ggml_row_size(kv_self.k_l[il]->type, n_embd_head_k_l),
-                    0);
+        for (ggml_tensor * k_l : llm_cache_parts(model, kv_self.k_l[il])) {
+            const int64_t n_head_part = k_l == kv_self.k_l[il] ? n_head_kv : k_l->ne[0]*k_l->ne[1]/(n_embd_head_k_l*n_ctx);
+            struct ggml_tensor * k =
+                ggml_view_3d(ctx0, k_l,
+                        n_embd_head_k_l, n_head_part, n_ctx,
+                        ggml_row_size(k_l->type, n_embd_head_k_l),
+                        n_head_part*ggml_row_size(k_l->type, n_embd_head_k_l),
+                        0);
 
-        struct ggml_tensor * tmp;
-        const int hadamard_size = k_cache_hadamard ? model.hadamard_size_k(il) : 0;
-        if (ggml_is_quantized(k->type) || hadamard_size > 0) {
-            // dequantize to f32 -> RoPE -> quantize back
-            tmp = ggml_cast(ctx0, k, GGML_TYPE_F32);
-            cb(tmp, "K_f32", il);
-            for (auto * backend : lctx.backends) {
-                // Figure out which backend KV cache belongs to
-                if (ggml_backend_supports_buft(backend, lctx.model.buft_layer[il].buft)) {
-                    ggml_backend_sched_set_tensor_backend(lctx.sched, tmp, backend);
-                    break;
+            struct ggml_tensor * tmp;
+            const int hadamard_size = k_cache_hadamard ? model.hadamard_size_k(il) : 0;
+            if (ggml_is_quantized(k->type) || hadamard_size > 0) {
+                // dequantize to f32 -> RoPE -> quantize back
+                tmp = ggml_cast(ctx0, k, GGML_TYPE_F32);
+                cb(tmp, "K_f32", il);
+                for (auto * backend : lctx.backends) {
+                    // Figure out which backend KV cache belongs to
+                    auto buft = model.numa_tp && k_l->buffer ? ggml_backend_buffer_get_type(k_l->buffer) : lctx.model.buft_layer[il].buft;
+                    if (ggml_backend_supports_buft(backend, buft)) {
+                        ggml_backend_sched_set_tensor_backend(lctx.sched, tmp, backend);
+                        break;
+                    }
                 }
+                if (hadamard_size > 0) tmp = ggml_hadamard(ctx0, tmp, hadamard_size);
+                tmp = ggml_rope_ext_inplace(ctx0, tmp,
+                        lctx.inp_K_shift, rope_factors, n_rot_l, rope_type_shift, n_ctx_orig, freq_base_l, freq_scale_l,
+                        ext_factor, yarn_attn_factor_shift, beta_fast, beta_slow);
+                if (hadamard_size > 0) tmp = ggml_hadamard(ctx0, tmp, hadamard_size);
+                cb(tmp, "K_shifted_f32", il);
+                tmp = ggml_cpy(ctx0, tmp, k);
+            } else {
+                // we rotate only the first n_rot dimensions
+                tmp = ggml_rope_ext_inplace(ctx0, k,
+                        lctx.inp_K_shift, rope_factors, n_rot_l, rope_type_shift, n_ctx_orig, freq_base_l, freq_scale_l,
+                        ext_factor, yarn_attn_factor_shift, beta_fast, beta_slow);
             }
-            if (hadamard_size > 0) tmp = ggml_hadamard(ctx0, tmp, hadamard_size);
-            tmp = ggml_rope_ext_inplace(ctx0, tmp,
-                    lctx.inp_K_shift, rope_factors, n_rot_l, rope_type_shift, n_ctx_orig, freq_base_l, freq_scale_l,
-                    ext_factor, yarn_attn_factor_shift, beta_fast, beta_slow);
-            if (hadamard_size > 0) tmp = ggml_hadamard(ctx0, tmp, hadamard_size);
-            cb(tmp, "K_shifted_f32", il);
-            tmp = ggml_cpy(ctx0, tmp, k);
-        } else {
-            // we rotate only the first n_rot dimensions
-            tmp = ggml_rope_ext_inplace(ctx0, k,
-                    lctx.inp_K_shift, rope_factors, n_rot_l, rope_type_shift, n_ctx_orig, freq_base_l, freq_scale_l,
-                    ext_factor, yarn_attn_factor_shift, beta_fast, beta_slow);
+            cb(tmp, "K_shifted", il);
+            ggml_build_forward_expand(gf, tmp);
         }
-        cb(tmp, "K_shifted", il);
-        ggml_build_forward_expand(gf, tmp);
     }
 
     // DSA lightning-indexer key cache (GLM-5.2 / DeepSeek-V3.2): the persistent indexer keys in
@@ -421,6 +436,19 @@ ggml_cgraph * llm_build_context::build_defrag(const std::vector<uint32_t> & ids)
                 continue;
             }
             if (kv_self.k_l[il] == nullptr) {
+                continue;
+            }
+            if (model.numa_tp && kv_self.k_l[il]->extra) {
+                // flash attention only: the V cache is not transposed
+                for (ggml_tensor * cache : { kv_self.k_l[il], kv_self.v_l[il] }) { // V is always there: no MLA models
+                    for (ggml_tensor * part : llm_cache_parts(model, cache)) {
+                        const int64_t n_embd = ggml_nelements(part)/kv_self.size;
+                        const size_t  row    = ggml_row_size(part->type, n_embd);
+                        ggml_build_forward_expand(gf, ggml_cpy(ctx0,
+                                    ggml_view_2d(ctx0, part, n_embd, nm, row, row*i),
+                                    ggml_view_2d(ctx0, part, n_embd, nm, row, row*id)));
+                    }
+                }
                 continue;
             }
             const int64_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
