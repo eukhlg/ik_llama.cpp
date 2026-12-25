@@ -208,12 +208,13 @@ static void test_teams(ggml_backend_t rank[2]) {
     for (int n_threads : {1, 3, 2}) {
         for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_n_threads(rank[r], n_threads);
         std::atomic<int> inside{0};
-        ggml_numa_tp_run(rank[0], rank[1], [&](int r) {
+        const bool ok = ggml_numa_tp_run(rank[0], rank[1], [&](int r) {
             // both teams have to be inside at the same time to get past this
             ++inside;
             while (inside < 2) std::this_thread::yield();
             for (int i = 0; i < 50; ++i) assert(ggml_backend_graph_compute(rank[r], graph[r]) == GGML_STATUS_SUCCESS);
         });
+        assert(ok);
         for (int r = 0; r < 2; ++r) {
             for (int i = 0; i < 64*32; ++i) assert(((float *) out[r]->data)[i] == 128.f*(1 + r));
         }
@@ -283,6 +284,31 @@ static void test_reduce(ggml_backend_t rank[2]) {
         for (int r = 0; r < 2; ++r) ggml_backend_buffer_free(buf[r]);
         ggml_free(ctx);
     }
+}
+
+// a rank that leaves with an exception neither blocks the other one nor breaks the next run
+static void test_failures(ggml_backend_t rank[2]) {
+    printf("failures\n");
+    for (int bad = 0; bad < 2; ++bad) {
+        for (int n_before : {0, 1, 3}) {
+            int passed[2] = {0, 0};
+            const bool ok = ggml_numa_tp_run(rank[0], rank[1], [&](int r) {
+                for (int i = 0; i < 5; ++i) {
+                    if (r == bad && i == n_before) throw std::runtime_error("test");
+                    if (!ggml_numa_tp_sync(r)) return;
+                    ++passed[r];
+                }
+            });
+            assert(!ok && passed[0] == n_before && passed[1] == n_before);
+            int count[2] = {0, 0};
+            assert(ggml_numa_tp_run(rank[0], rank[1], [&](int r) {
+                for (int i = 0; i < 100; ++i) count[r] += ggml_numa_tp_sync(r);
+            }));
+            assert(count[0] == 100 && count[1] == 100);
+        }
+    }
+    assert(!ggml_numa_tp_run(rank[0], rank[1], [](int) { throw std::runtime_error("test, both ranks"); }));
+    assert(ggml_numa_tp_run(rank[0], rank[1], [](int) {}));
 }
 
 // graphs that must be refused before the ranks start
@@ -357,6 +383,7 @@ int main() {
     test_teams(rank);
     test_team_size(rank);
     test_reduce(rank);
+    test_failures(rank);
     test_validate();
     ggml_backend_free(rank[0]);
     ggml_backend_free(rank[1]);

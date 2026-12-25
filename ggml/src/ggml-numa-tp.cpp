@@ -85,7 +85,8 @@ struct rank_team {
         free(work);
     }
 
-    void submit(std::function<void()> f) {
+    // noexcept: after the first rank has started, nothing may stop the second one from starting
+    void submit(std::function<void()> && f) noexcept {
         {
             std::lock_guard<std::mutex> lock(mutex);
             job  = std::move(f);
@@ -93,9 +94,11 @@ struct rank_team {
         }
         cv.notify_all();
     }
-    void wait() {
+    // false if the job threw
+    bool wait() {
         std::unique_lock<std::mutex> lock(mutex);
         cv.wait(lock, [this] { return !busy; });
+        return !failed;
     }
 
     // on the coordinator: fn(ith, nth) on n workers
@@ -145,10 +148,19 @@ private:
             cv.wait(lock, [this] { return busy || stop; });
             if (!busy) return;
             lock.unlock();
-            job();
+            bool ok = false;
+            try {
+                job();
+                ok = true;
+            } catch (const std::exception & e) {
+                fprintf(stderr, "NUMA TP: rank %d failed: %s\n", rank, e.what());
+            } catch (...) {
+                fprintf(stderr, "NUMA TP: rank %d failed\n", rank);
+            }
             lock.lock();
-            job  = nullptr;
-            busy = false;
+            job    = nullptr;
+            failed = !ok;
+            busy   = false;
             cv.notify_all();
         }
     }
@@ -158,7 +170,7 @@ private:
     std::mutex mutex;
     std::condition_variable cv;
     std::function<void()> job;
-    bool busy = false, stop = false;
+    bool busy = false, stop = false, failed = false;
     std::thread thread;
 
 public:
@@ -175,6 +187,7 @@ struct alignas(ALIGN) ticket {
 struct rank_teams {
     std::unique_ptr<rank_team> team[N_RANKS];
     ticket     arrived[N_RANKS];
+    std::atomic<bool> broken{false}; // a rank has left its job with an exception
     std::mutex run_mutex;   // one graph at a time: contexts share the CPUs
     rank_teams() { for (int r = 0; r < N_RANKS; ++r) team[r].reset(new rank_team(r)); }
 };
@@ -846,7 +859,7 @@ GGML_CALL static ggml_status rank_backend_compute(ggml_backend_t backend, ggml_c
     std::lock_guard<std::mutex> lock(ctx->teams->run_mutex);
     auto team = ctx->teams->team[ctx->rank].get();
     ggml_status status = GGML_STATUS_SUCCESS;
-    team->submit([&] {
+    std::function<void()> job = [&] {
         if (graph->n_nodes > 0 && ggml_numa_tp_is_reduce(graph->nodes[0])) {
             if (const char * why = reduce_error(graph->nodes[0], true)) {
                 fprintf(stderr, "NUMA TP: cannot compute %s: %s\n", graph->nodes[0]->name, why);
@@ -856,9 +869,9 @@ GGML_CALL static ggml_status rank_backend_compute(ggml_backend_t backend, ggml_c
             sum_range(graph->nodes[0], 0, ggml_nelements(graph->nodes[0]));
         }
         status = compute_on_team(ctx, team, graph);
-    });
-    team->wait();
-    return status;
+    };
+    team->submit(std::move(job));
+    return team->wait() ? status : GGML_STATUS_FAILED;
 }
 
 GGML_CALL static bool rank_backend_supports_op(ggml_backend_t, const ggml_tensor *) { return true; }
@@ -874,10 +887,15 @@ static ggml_guid_t rank_backend_guid() {
 
 ggml_backend_t ggml_backend_numa_rank_init(int rank) {
     if (!ggml_numa_tp_active() || rank < 0 || rank >= N_RANKS) return nullptr;
-    auto ctx   = new rank_backend_context;
+    std::unique_ptr<rank_backend_context> ctx(new rank_backend_context);
     ctx->rank  = rank;
     ctx->name  = "NUMA" + std::to_string(rank);
-    ctx->teams = get_teams();
+    try {
+        ctx->teams = get_teams();
+    } catch (const std::exception & e) { // no thread for a coordinator
+        fprintf(stderr, "NUMA TP: cannot start the worker teams: %s\n", e.what());
+        return nullptr;
+    }
     ggml_backend_i iface = {};
     iface.get_name                = rank_backend_name;
     iface.free                    = rank_backend_free;
@@ -886,7 +904,7 @@ ggml_backend_t ggml_backend_numa_rank_init(int rank) {
     iface.supports_op             = rank_backend_supports_op;
     iface.supports_buft           = rank_backend_supports_buft;
     iface.offload_op              = rank_backend_offload_op;
-    return new ggml_backend { rank_backend_guid(), iface, ctx };
+    return new ggml_backend { rank_backend_guid(), iface, ctx.release() };
 }
 
 bool ggml_backend_is_numa_rank(ggml_backend_t backend) {
@@ -908,24 +926,35 @@ void ggml_backend_numa_rank_set_abort_callback(ggml_backend_t backend, ggml_abor
 
 // -------------------------------------------------------------------------------------------------- executor
 
-void ggml_numa_tp_run(ggml_backend_t rank0, ggml_backend_t rank1, const std::function<void(int)> & fn) {
+bool ggml_numa_tp_run(ggml_backend_t rank0, ggml_backend_t rank1, const std::function<void(int)> & fn) {
     ggml_backend_t backend[N_RANKS] = { rank0, rank1 };
     auto teams = ((rank_backend_context *) rank0->context)->teams;
     GGML_ASSERT(!rank_team::current() && "nested ggml_numa_tp_run");
     std::lock_guard<std::mutex> lock(teams->run_mutex);
-    for (int r = 0; r < N_RANKS; ++r) teams->arrived[r].value.store(0, std::memory_order_relaxed);
+    // Both jobs exist before the first one starts: a rank that runs alone would wait for the other one forever.
+    std::function<void()> jobs[N_RANKS];
     for (int r = 0; r < N_RANKS; ++r) {
-        const int n = ((rank_backend_context *) backend[r]->context)->n_threads;
-        teams->team[r]->submit([&, r, n] {
-            rank_team::current()->set_size(n);
-            if (ggml_numa_tp_stats_enabled()) ggml_numa_tp_stats_get().n_threads[r] = rank_team::current()->started;
-            fn(r);
-        });
+        jobs[r] = [&, r] {
+            try {
+                rank_team::current()->set_size(((rank_backend_context *) backend[r]->context)->n_threads);
+                if (ggml_numa_tp_stats_enabled()) ggml_numa_tp_stats_get().n_threads[r] = rank_team::current()->started;
+                fn(r);
+            } catch (...) {
+                teams->broken.store(true, std::memory_order_release); // lets the other rank out of ggml_numa_tp_sync
+                throw;
+            }
+        };
     }
-    for (int r = 0; r < N_RANKS; ++r) teams->team[r]->wait();
+    for (int r = 0; r < N_RANKS; ++r) teams->arrived[r].value.store(0, std::memory_order_relaxed);
+    teams->broken.store(false, std::memory_order_relaxed);
+    for (int r = 0; r < N_RANKS; ++r) teams->team[r]->submit(std::move(jobs[r]));
+    // Always wait for both: the jobs use this frame and the buffers of the graph.
+    bool ok = true;
+    for (int r = 0; r < N_RANKS; ++r) ok = teams->team[r]->wait() && ok;
+    return ok;
 }
 
-void ggml_numa_tp_sync(int rank) {
+bool ggml_numa_tp_sync(int rank) {
     rank_team * self = rank_team::current();
     GGML_ASSERT(self && self->rank == rank);
     static thread_local rank_teams * teams = nullptr;
@@ -933,9 +962,17 @@ void ggml_numa_tp_sync(int rank) {
     const uint64_t t = teams->arrived[rank].value.load(std::memory_order_relaxed) + 1;
     teams->arrived[rank].value.store(t, std::memory_order_release);
     const auto & other = teams->arrived[1 - rank].value;
-    for (int spin = 0; other.load(std::memory_order_acquire) < t; ++spin) {
-        if (spin < 100000) cpu_relax(); else std::this_thread::yield();
+    for (int spin = 0; other.load(std::memory_order_acquire) < t;) {
+        if (spin < 100000) {
+            ++spin;
+            cpu_relax();
+            continue;
+        }
+        // a long wait: the other rank is busy, or it will never come
+        if (teams->broken.load(std::memory_order_acquire)) return false;
+        std::this_thread::yield();
     }
+    return true;
 }
 
 void ggml_numa_tp_reduce(int rank, ggml_tensor * node) {

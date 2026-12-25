@@ -57,10 +57,12 @@ GGML_API int  ggml_backend_numa_rank(ggml_backend_t backend);
 GGML_API void ggml_backend_numa_rank_set_n_threads(ggml_backend_t backend, int n_threads); // of this rank
 GGML_API void ggml_backend_numa_rank_set_abort_callback(ggml_backend_t backend, ggml_abort_callback cb, void * data);
 
-// Run fn(rank) on both teams at the same time and wait. Inside fn the rank backends compute on the calling team.
-void ggml_numa_tp_run(ggml_backend_t rank0, ggml_backend_t rank1, const std::function<void(int)> & fn);
-// Both teams wait for each other (inside ggml_numa_tp_run only).
-void ggml_numa_tp_sync(int rank);
+// Run fn(rank) on both teams at the same time and wait for both. Inside fn the rank backends compute on the
+// calling team. False if fn threw on a rank (the message is printed).
+bool ggml_numa_tp_run(ggml_backend_t rank0, ggml_backend_t rank1, const std::function<void(int)> & fn);
+// Both teams wait for each other (inside ggml_numa_tp_run only). False if the other one has left with an
+// exception: return from fn then, it will not come back.
+bool ggml_numa_tp_sync(int rank);
 // Sum the two operands of a validated GGML_OP_REDUCE node into both of them. Called by both teams.
 void ggml_numa_tp_reduce(int rank, ggml_tensor * node);
 

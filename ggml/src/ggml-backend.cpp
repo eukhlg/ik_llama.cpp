@@ -2478,15 +2478,16 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
     auto & stats = ggml_numa_tp_stats_get();
     const int64_t t_start = timed ? ggml_time_us() : 0;
 
-    ggml_numa_tp_run(sched->backends[0], sched->backends[1], [&](int rank) {
+    const bool ok = ggml_numa_tp_run(sched->backends[0], sched->backends[1], [&](int rank) {
         std::vector<int32_t> ids;
         std::vector<uint32_t> unique_ids;
         ggml_tensor * last_ids_tensor = nullptr;
         int64_t t_wait = 0, t_reduce = 0, t_compute = 0;
         auto sync = [&] {
             const int64_t t = timed ? ggml_time_us() : 0;
-            ggml_numa_tp_sync(rank);
+            const bool both = ggml_numa_tp_sync(rank);
             if (timed) t_wait += ggml_time_us() - t;
+            return both;
         };
 
         for (int i = 0; i < sched->n_splits; ++i) {
@@ -2496,7 +2497,7 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
             const bool reduce = first && ggml_numa_tp_is_reduce(first);
             if (split->n_inputs > 0 || reduce) {
                 // the sources must be complete, and must stay alive until they are copied and summed
-                sync();
+                if (!sync()) return;
                 if (rank == owner && split->n_inputs > 0 && status.load(std::memory_order_relaxed) == GGML_STATUS_SUCCESS) {
                     ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
                 }
@@ -2505,7 +2506,7 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
                     ggml_numa_tp_reduce(rank, first);
                     if (timed) t_reduce += ggml_time_us() - t;
                 }
-                sync();
+                if (!sync()) return;
                 if (timed && rank == 0) {
                     stats.reduces += reduce;
                     if (reduce) stats.reduce_bytes += ggml_nbytes(first);
@@ -2532,7 +2533,7 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
         stats.segments   += sched->n_splits;
         stats.t_total_us += ggml_time_us() - t_start;
     }
-    return (ggml_status) status.load();
+    return ok ? (ggml_status) status.load() : GGML_STATUS_FAILED;
 }
 #endif
 
