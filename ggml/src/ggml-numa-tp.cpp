@@ -13,11 +13,13 @@
 #include "ggml-backend-impl.h"
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -196,9 +198,14 @@ static std::shared_ptr<rank_teams> get_teams() {
     return teams;
 }
 
+bool ggml_numa_tp_check_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_NUMA_TP_CHECK"); return e && atoi(e) != 0; }();
+    return on;
+}
+
 bool ggml_numa_tp_stats_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_NUMA_TP_STATS"); return e && atoi(e) != 0; }();
-    return on;
+    return on || ggml_numa_tp_check_enabled();
 }
 
 ggml_numa_tp_stats & ggml_numa_tp_stats_get() {
@@ -215,6 +222,9 @@ void ggml_numa_tp_stats_print() {
     for (int r = 0; r < N_RANKS; ++r) {
         fprintf(stderr, "NUMA TP: rank %d (node %d, %d threads): compute %.3f ms, sum %.3f ms, wait for the other rank %.3f ms per graph\n",
                 r, ggml_numa_node_id(r), s.n_threads[r], s.t_compute_us[r]/g/1000, s.t_reduce_us[r]/g/1000, s.t_wait_us[r]/g/1000);
+    }
+    if (s.routing_checked) {
+        fprintf(stderr, "NUMA TP: routing: %lld tensors compared, %lld differ\n", (long long) s.routing_checked, (long long) s.routing_different);
     }
     s = {};
 }
@@ -845,6 +855,76 @@ bool ggml_numa_tp_validate(const ggml_numa_tp_segment * segments, int n_segments
         }
     }
     return true;
+}
+
+static const char * ROUTING_IDS          = "numa_tp_experts-";
+static const char * ROUTING_COEFFICIENTS = "numa_tp_coefficients-";
+
+void ggml_numa_tp_mark_routing(ggml_tensor * experts, ggml_tensor * coefficients, int il) {
+    ggml_format_name(experts,      "%s%d", ROUTING_IDS, il);
+    ggml_format_name(coefficients, "%s%d", ROUTING_COEFFICIENTS, il);
+    for (ggml_tensor * t : { experts, coefficients }) {
+        ggml_set_output(t);
+        ggml_set_output(const_cast<ggml_tensor *>(root_of(t))); // the allocator looks at the owner of the memory
+    }
+}
+
+// rows with a difference between two tensors of the same shape with 4-byte elements
+static int64_t different_rows(const ggml_tensor * a, const ggml_tensor * b, int64_t & first, double & max_diff) {
+    int64_t n = 0;
+    first = -1;
+    max_diff = 0;
+    for (int64_t i2 = 0; i2 < a->ne[2]; ++i2) {
+        for (int64_t i1 = 0; i1 < a->ne[1]; ++i1) {
+            bool same = true;
+            for (int64_t i0 = 0; i0 < a->ne[0]; ++i0) {
+                const char * pa = (const char *) a->data + i2*a->nb[2] + i1*a->nb[1] + i0*a->nb[0];
+                const char * pb = (const char *) b->data + i2*b->nb[2] + i1*b->nb[1] + i0*b->nb[0];
+                if (!memcmp(pa, pb, 4)) continue;
+                same = false;
+                if (a->type == GGML_TYPE_F32) max_diff = std::max(max_diff, (double) std::fabs(*(const float *) pa - *(const float *) pb));
+            }
+            if (same) continue;
+            if (n++ == 0) first = i2*a->ne[1] + i1;
+        }
+    }
+    return n;
+}
+
+int ggml_numa_tp_check_routing(const ggml_numa_tp_segment * segments, int n_segments) {
+    std::map<std::string, const ggml_tensor *> marked[N_RANKS];
+    for (int i = 0; i < n_segments; ++i) {
+        if (segments[i].rank != 0 && segments[i].rank != 1) continue;
+        for (int j = 0; j < segments[i].graph->n_nodes; ++j) {
+            const ggml_tensor * node = segments[i].graph->nodes[j];
+            if (!strncmp(node->name, ROUTING_IDS, strlen(ROUTING_IDS)) || !strncmp(node->name, ROUTING_COEFFICIENTS, strlen(ROUTING_COEFFICIENTS))) {
+                marked[segments[i].rank][node->name] = node;
+            }
+        }
+    }
+    auto & stats = ggml_numa_tp_stats_get();
+    int n_different = 0;
+    for (const auto & [name, a] : marked[0]) {
+        const auto it = marked[1].find(name);
+        if (it == marked[1].end()) continue; // a layer that is not partitioned runs on one rank
+        const ggml_tensor * b = it->second;
+        ++stats.routing_checked;
+        int64_t first = -1, n = -1;
+        double max_diff = 0;
+        if (a->type == b->type && (a->type == GGML_TYPE_I32 || a->type == GGML_TYPE_F32) && ggml_are_same_shape(a, b)) {
+            n = different_rows(a, b, first, max_diff);
+        }
+        if (n == 0) continue;
+        ++n_different;
+        if (++stats.routing_different > 10) continue;
+        if (n < 0) {
+            fprintf(stderr, "NUMA TP: %s: the ranks use different types or shapes\n", name.c_str());
+        } else {
+            fprintf(stderr, "NUMA TP: %s: %lld rows differ between the ranks, the first is %lld, largest difference %g\n",
+                    name.c_str(), (long long) n, (long long) first, max_diff);
+        }
+    }
+    return n_different;
 }
 
 GGML_CALL static ggml_status rank_backend_compute(ggml_backend_t backend, ggml_cgraph * graph) {

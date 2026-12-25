@@ -8,6 +8,9 @@
 #include "llama-delta-net.h"
 
 #include "ggml.h"
+#ifdef GGML_NUMA_SHARD
+#include "ggml-numa-tp.h"
+#endif
 
 #include <unordered_set>
 #include <algorithm>
@@ -2150,6 +2153,12 @@ llm_expert_gating_func_type   gating_op,
         weights = ggml_scale(ctx, weights, w_scale);
         cb(weights, "ffn_moe_weights_scaled", il);
     }
+
+#ifdef GGML_NUMA_SHARD
+    if (lctx.model.numa_tp && ggml_numa_tp_check_enabled()) {
+        ggml_numa_tp_mark_routing(selected_experts, weights, il);
+    }
+#endif
 
     if (graph) {
         ggml_build_forward_expand(graph, weights);

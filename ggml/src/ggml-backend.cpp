@@ -2459,14 +2459,18 @@ static bool ggml_backend_sched_is_numa_tp(ggml_backend_sched_t sched) {
            ggml_backend_numa_rank(sched->backends[1]) == 1;
 }
 
-// Reject a graph the ranks cannot compute while nothing runs yet. Reused graphs are not checked again.
-static bool ggml_backend_sched_validate_numa_tp(ggml_backend_sched_t sched, bool allocated) {
-    if (!ggml_backend_sched_is_numa_tp(sched)) return true;
+static std::vector<ggml_numa_tp_segment> ggml_backend_sched_numa_tp_segments(ggml_backend_sched_t sched) {
     std::vector<ggml_numa_tp_segment> segments(sched->n_splits);
     for (int i = 0; i < sched->n_splits; ++i) {
         segments[i] = { &sched->splits[i].graph, sched->splits[i].backend_id };
     }
-    return ggml_numa_tp_validate(segments.data(), sched->n_splits, allocated);
+    return segments;
+}
+
+// Reject a graph the ranks cannot compute while nothing runs yet. Reused graphs are not checked again.
+static bool ggml_backend_sched_validate_numa_tp(ggml_backend_sched_t sched, bool allocated) {
+    if (!ggml_backend_sched_is_numa_tp(sched)) return true;
+    return ggml_numa_tp_validate(ggml_backend_sched_numa_tp_segments(sched).data(), sched->n_splits, allocated);
 }
 
 // Both ranks walk the same list of splits and compute their own ones, so everything between two
@@ -2532,6 +2536,9 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
         stats.graphs++;
         stats.segments   += sched->n_splits;
         stats.t_total_us += ggml_time_us() - t_start;
+    }
+    if (ggml_numa_tp_check_enabled() && ok && status.load() == GGML_STATUS_SUCCESS) {
+        ggml_numa_tp_check_routing(ggml_backend_sched_numa_tp_segments(sched).data(), sched->n_splits);
     }
     return ok ? (ggml_status) status.load() : GGML_STATUS_FAILED;
 }

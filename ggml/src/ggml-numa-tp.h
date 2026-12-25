@@ -81,12 +81,21 @@ struct ggml_numa_tp_segment {
 // Prints the first problem and returns false. Meant for graph allocation, not for every evaluation.
 GGML_API bool ggml_numa_tp_validate(const ggml_numa_tp_segment * segments, int n_segments, bool allocated);
 
+// GGML_NUMA_TP_CHECK=1: compare the MoE routing of the ranks. Each rank routes on its own, from the same input and
+// its own copy of the weights, so the selected experts and their coefficients must be equal bit by bit.
+GGML_API bool ggml_numa_tp_check_enabled();
+// Mark the final routing tensors of a layer, so that they live until the end of the graph.
+GGML_API void ggml_numa_tp_mark_routing(ggml_tensor * experts, ggml_tensor * coefficients, int il);
+// Compare the marked tensors after the evaluation, with nothing running. Returns how many differ and prints the first ones.
+GGML_API int ggml_numa_tp_check_routing(const ggml_numa_tp_segment * segments, int n_segments);
+
 // Counters of the executor (GGML_NUMA_TP_STATS=1)
 struct ggml_numa_tp_stats {
     int64_t graphs = 0, segments = 0, reduces = 0, copies = 0;
     int64_t reduce_bytes = 0, copy_bytes = 0;
     int64_t t_total_us = 0;
     int n_threads[GGML_NUMA_TP_RANKS] = {0, 0};        // observed team sizes
+    int64_t routing_checked = 0, routing_different = 0; // tensors, GGML_NUMA_TP_CHECK=1
     int64_t t_wait_us[GGML_NUMA_TP_RANKS]   = {0, 0};  // waiting for the other rank
     int64_t t_reduce_us[GGML_NUMA_TP_RANKS] = {0, 0};
     int64_t t_compute_us[GGML_NUMA_TP_RANKS] = {0, 0};

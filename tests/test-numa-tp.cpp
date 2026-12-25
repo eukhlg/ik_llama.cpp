@@ -450,9 +450,38 @@ static void test_validate() {
     ggml_free(ctx);
 }
 
+static void test_routing_check() {
+    printf("routing check\n");
+    ggml_context * ctx = ggml_init({(size_t) 1 << 20, nullptr, false});
+    ggml_tensor * ids[2], * coefficients[2];
+    ggml_cgraph * graph[2];
+    for (int r = 0; r < 2; ++r) {
+        ggml_tensor * all = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 8, 3); // like top-k: a view of the first columns
+        ids[r]          = ggml_view_2d(ctx, all, 2, 3, all->nb[1], 0);
+        coefficients[r] = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 2, 3);
+        for (int i = 0; i < 24; ++i) ((int32_t *) all->data)[i] = i % 8 < 2 ? i : 100*r + i; // unselected ones may differ
+        for (int i = 0; i < 6; ++i) ((float *) coefficients[r]->data)[i] = 0.1f*i;
+        ggml_numa_tp_mark_routing(ids[r], coefficients[r], 7);
+        assert((ids[r]->flags & GGML_TENSOR_FLAG_OUTPUT) && (all->flags & GGML_TENSOR_FLAG_OUTPUT));
+        graph[r] = ggml_new_graph_custom(ctx, 8, false);
+        graph[r]->nodes[0] = ids[r];
+        graph[r]->nodes[1] = coefficients[r];
+        graph[r]->n_nodes  = 2;
+    }
+    const ggml_numa_tp_segment segments[2] = {{graph[0], 0}, {graph[1], 1}};
+    assert(ggml_numa_tp_check_routing(segments, 2) == 0);
+    ((int32_t *) ids[1]->data)[8 + 1] ^= 1;     // another expert for token 1
+    assert(ggml_numa_tp_check_routing(segments, 2) == 1);
+    ((float *) coefficients[1]->data)[5] += 1e-7f;
+    assert(ggml_numa_tp_check_routing(segments, 2) == 2);
+    assert(ggml_numa_tp_check_routing(segments, 1) == 0); // a layer on one rank
+    ggml_free(ctx);
+}
+
 int main() {
     ggml_free(ggml_init({0, nullptr, false}));
     test_cuts();
+    test_routing_check();
 
     ggml_numa_init(GGML_NUMA_STRATEGY_TP);
     if (!ggml_numa_tp_active()) {
