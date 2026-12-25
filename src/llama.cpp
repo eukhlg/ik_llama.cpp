@@ -8562,7 +8562,7 @@ static void llama_numa_tp_set_threads([[maybe_unused]] llama_context & lctx, [[m
 #endif
 }
 
-static void llama_graph_compute(
+static ggml_status llama_graph_compute(
         llama_context & lctx,
           ggml_cgraph * gf,
                   int   n_threads,
@@ -8586,6 +8586,7 @@ static void llama_graph_compute(
     lctx.periodic_tg_completion.arm(periodic_tg_eligible, status == GGML_STATUS_SUCCESS);
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(lctx.sched));
+    return status;
 }
 
 static void llama_graph_compute_sched(
@@ -9373,7 +9374,11 @@ static int llama_decode_internal(
 #endif
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);
         try {
-            llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
+            const ggml_status status = llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
+            // a cancelled evaluation is not reported, like without --numa tp
+            if (model.numa_tp && status != GGML_STATUS_SUCCESS && status != GGML_STATUS_ABORTED) {
+                throw std::runtime_error("a CPU rank failed");
+            }
         } catch (const std::exception & e) {
             LLAMA_LOG_ERROR("%s: graph compute failed: %s\n", __func__, e.what());
             // A failure in the middle of the graph may have already updated
