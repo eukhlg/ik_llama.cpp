@@ -2582,6 +2582,7 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
     if (ggml_numa_tp_check_enabled() && ok && status.load() == GGML_STATUS_SUCCESS) {
         ggml_numa_tp_check_routing(ggml_backend_sched_numa_tp_segments(sched).data(), sched->n_splits, all_stats);
     }
+    all_stats.routing_expected = -1; // only known for the graphs of llama_decode
     return ok ? (ggml_status) status.load() : GGML_STATUS_FAILED;
 }
 #endif

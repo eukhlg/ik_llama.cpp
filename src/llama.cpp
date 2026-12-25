@@ -8618,6 +8618,17 @@ static void llama_numa_tp_stats_print(const llama_context & lctx) {
     }
 }
 
+// The routing tensors a rank must have in a graph: the selected experts and their coefficients of every MoE layer.
+static int llama_numa_tp_routing_tensors(const llama_model & model, llama_mtp_op_type op) {
+    if (op == MTP_OP_WARMUP) return 0; // only fills the KV cache
+    const int n_layer = model.hparams.n_layer, n_main = n_layer - model.hparams.nextn_predict_layers;
+    int n = 0;
+    for (int il = op == MTP_OP_NONE ? 0 : n_main; il < (op == MTP_OP_NONE ? n_main : n_layer); ++il) {
+        if (model.layers[il].ffn_gate_inp) n += 2;
+    }
+    return n;
+}
+
 static ggml_numa_tp_phase llama_numa_tp_phase(const llama_context & lctx, int n_tokens, bool replay) {
     switch (lctx.cparams.mtp_op_type) {
         case MTP_OP_WARMUP:          return GGML_NUMA_TP_MTP_WARMUP;
@@ -9308,6 +9319,7 @@ static int llama_decode_internal(
 #ifdef GGML_NUMA_SHARD
         if (auto * stats = llama_numa_tp_stats(lctx)) {
             const auto phase = llama_numa_tp_phase(lctx, n_tokens, stats->replay);
+            stats->routing_expected = llama_numa_tp_routing_tensors(model, cparams.mtp_op_type);
             if (cur_token + n_tokens >= n_tokens_all && phase == GGML_NUMA_TP_REPLAY) stats->replay = false;
             for (auto backend : lctx.backends) {
                 if (ggml_backend_numa_rank(backend) == 0) ggml_numa_tp_stats_begin(backend, phase, n_tokens);

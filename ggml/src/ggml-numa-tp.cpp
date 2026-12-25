@@ -260,8 +260,9 @@ void ggml_numa_tp_stats_print(ggml_backend_t rank0) {
         fprintf(stderr, "NUMA TP: recurrent state: %lld checkpoints saved, %.3f ms each; %lld restored, %.3f ms each\n",
                 (long long) s.saves, s.saves ? s.t_save_us/1000.0/s.saves : 0.0, (long long) s.restores, s.restores ? s.t_restore_us/1000.0/s.restores : 0.0);
     }
-    if (s.routing_checked) {
-        fprintf(stderr, "NUMA TP: routing: %lld tensors compared, %lld differ\n", (long long) s.routing_checked, (long long) s.routing_different);
+    if (s.routing_checked || s.routing_missing) {
+        fprintf(stderr, "NUMA TP: routing: %lld tensors compared, %lld differ, %lld missing\n",
+                (long long) s.routing_checked, (long long) s.routing_different, (long long) s.routing_missing);
     }
     s = {};
 }
@@ -1109,9 +1110,21 @@ int ggml_numa_tp_check_routing(const ggml_numa_tp_segment * segments, int n_segm
         }
     }
     int n_different = 0;
+    auto missing = [&](const std::string & what) {
+        ++n_different;
+        if (++stats.routing_missing <= 10) fprintf(stderr, "NUMA TP: %s\n", what.c_str());
+    };
+    for (int r = 0; r < N_RANKS; ++r) {
+        for (const auto & [name, t] : marked[r]) {
+            if (!marked[1 - r].count(name)) missing(name + ": only rank " + std::to_string(r) + " has it");
+        }
+        if (stats.routing_expected >= 0 && (int) marked[r].size() != stats.routing_expected) {
+            missing("rank " + std::to_string(r) + " has " + std::to_string(marked[r].size()) + " routing tensors instead of " + std::to_string(stats.routing_expected));
+        }
+    }
     for (const auto & [name, a] : marked[0]) {
         const auto it = marked[1].find(name);
-        if (it == marked[1].end()) continue; // a layer that is not partitioned runs on one rank
+        if (it == marked[1].end()) continue;
         const ggml_tensor * b = it->second;
         ++stats.routing_checked;
         int64_t first = -1, n = -1;

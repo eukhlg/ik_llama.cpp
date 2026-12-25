@@ -92,7 +92,9 @@ GGML_API bool ggml_numa_tp_validate(const ggml_numa_tp_segment * segments, int n
 GGML_API bool ggml_numa_tp_check_enabled();
 // Mark the final routing tensors of a layer, so that they live until the end of the graph.
 GGML_API void ggml_numa_tp_mark_routing(ggml_tensor * experts, ggml_tensor * coefficients, int il);
-// Compare the marked tensors after the evaluation, with nothing running. Returns how many differ and prints the first ones.
+// Compare the marked tensors after the evaluation, with nothing running. Returns how many differ and prints the first
+// ones. A tensor that only one rank has counts as different, and so does a graph without the stats.routing_expected
+// tensors per rank.
 GGML_API int ggml_numa_tp_check_routing(const ggml_numa_tp_segment * segments, int n_segments, struct ggml_numa_tp_stats & stats);
 
 // What a graph is for. The caller names the next graph, the executor does not know.
@@ -137,7 +139,8 @@ struct ggml_numa_tp_stats {
     int    n_threads[GGML_NUMA_TP_RANKS] = {0, 0}; // observed team sizes
     double region_us[GGML_NUMA_TP_RANKS] = {0, 0}; // an empty parallel region
     int64_t saves = 0, t_save_us = 0, restores = 0, t_restore_us = 0; // checkpoints of the recurrent state
-    int64_t routing_checked = 0, routing_different = 0;               // tensors, GGML_NUMA_TP_CHECK=1
+    int64_t routing_checked = 0, routing_different = 0, routing_missing = 0; // tensors, GGML_NUMA_TP_CHECK=1
+    int     routing_expected = -1; // tensors per rank in the next graph, -1: unknown
 };
 GGML_API bool ggml_numa_tp_stats_enabled();
 // The counters of a context belong to its rank 0 backend. One context is evaluated by one thread at a time.
