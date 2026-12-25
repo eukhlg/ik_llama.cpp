@@ -2649,6 +2649,7 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
         else if (value == "numactl") { params.numa = GGML_NUMA_STRATEGY_NUMACTL; }
 #ifdef GGML_NUMA_SHARD
         else if (value == "shard")  { params.numa = GGML_NUMA_STRATEGY_SHARD; }
+        else if (value == "tp")     { params.numa = GGML_NUMA_STRATEGY_TP; }
 #endif
         else { invalid_param = true; }
         return true;
@@ -3738,6 +3739,8 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
 #ifdef GGML_NUMA_SHARD
                                                                         "  - shard: split the large weights by rows between two NUMA nodes, each node computing its own\n"
                                                                         "           rows from local memory; small weights and the KV cache are copied to both. implies --no-mmap\n"
+                                                                        "  - tp: tensor parallel over two NUMA nodes (experimental): each node has its own weights, KV cache\n"
+                                                                        "        and half of the threads. needs -fa; Qwen3 only\n"
 #endif
                                                                         "if run without this previously, it is recommended to drop the system page cache before using this\n"
                                                                         "see https://github.com/ggerganov/llama.cpp/issues/1437" });
@@ -4540,10 +4543,10 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
     llama_init_result iparams;
 #ifdef GGML_NUMA_SHARD
 
-    if (params.numa == GGML_NUMA_STRATEGY_SHARD && ggml_numa_node_count() != 2) {
-        fprintf(stderr, "%s: --numa shard supports exactly 2 NUMA nodes (found %d with allowed CPUs and memory); "
+    if ((params.numa == GGML_NUMA_STRATEGY_SHARD || params.numa == GGML_NUMA_STRATEGY_TP) && ggml_numa_node_count() != 2) {
+        fprintf(stderr, "%s: --numa %s supports exactly 2 NUMA nodes (found %d with allowed CPUs and memory); "
                 "on a larger system, restrict the process to two nodes, e.g. numactl --cpunodebind=2,3\n",
-                __func__, ggml_numa_node_count());
+                __func__, params.numa == GGML_NUMA_STRATEGY_TP ? "tp" : "shard", ggml_numa_node_count());
         return iparams;
     }
 #endif

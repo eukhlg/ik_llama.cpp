@@ -37,6 +37,7 @@
 #endif
 
 bool ggml_numa_tp_active() { return ggml_numa_tp_enabled(); }
+bool ggml_numa_tp_requested_mode() { return ggml_numa_tp_requested(); }
 
 static constexpr int    N_RANKS = GGML_NUMA_TP_RANKS;
 static constexpr size_t ALIGN   = 64;

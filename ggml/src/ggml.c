@@ -5435,6 +5435,10 @@ bool ggml_numa_shard_active(void) {
     return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD && g_state.numa.n_shard_nodes >= 2;
 }
 
+bool ggml_numa_tp_requested(void) {
+    return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_TP;
+}
+
 bool ggml_numa_tp_enabled(void) {
     return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_TP && g_state.numa.n_shard_nodes == 2;
 }

@@ -6402,6 +6402,19 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
     try {
 #ifdef GGML_NUMA_SHARD
         if (model.numa_tp) {
+            const char * reason =
+                params.use_mlock             ? "--mlock" :
+                params.defer_experts         ? "--defer-experts" :
+                params.ncmoe > 0             ? "--n-cpu-moe" :
+                params.fit                   ? "--fit" :
+                params.merge_qkv             ? "-mqkv" :
+                params.merge_up_gate_exps    ? "-muge" :
+                params.repack_tensors        ? "-rtr" :
+                params.mtp                   ? "MTP" : nullptr;
+            if (reason) {
+                LLAMA_LOG_ERROR("%s: --numa tp does not support %s\n", __func__, reason);
+                return -1;
+            }
             // the ranks take the place of the GPUs in split mode 'graph'
             params.split_mode   = LLAMA_SPLIT_MODE_GRAPH;
             params.n_gpu_layers = 999;
@@ -10505,6 +10518,7 @@ struct llama_model * llama_model_load_from_file(
         model->rpc_servers = extract_device_from_rpc_device(string_split(params.rpc_servers, ","));
     }
 
+    [[maybe_unused]] const bool has_overrides = params.tensor_buft_overrides && params.tensor_buft_overrides->pattern;
     auto n_gpu = llama_get_device_count(*model, 0);
     if (params.n_gpu_layers < 0) {
         params.n_gpu_layers = n_gpu > 0 ? 999 : 0;
@@ -10534,6 +10548,21 @@ struct llama_model * llama_model_load_from_file(
     }
 #ifdef GGML_NUMA_SHARD
     model->numa_tp = ggml_numa_tp_active();
+    if (model->numa_tp && has_overrides) {
+        LLAMA_LOG_ERROR("%s: --numa tp does not support tensor overrides\n", __func__);
+        delete model;
+        return nullptr;
+    }
+    if (ggml_numa_tp_requested_mode() && !model->numa_tp) {
+        LLAMA_LOG_ERROR("%s: --numa tp needs exactly two NUMA nodes with allowed CPUs and memory\n", __func__);
+        delete model;
+        return nullptr;
+    }
+    if (model->numa_tp && ((params.devices && params.devices[0]) || has_rpc)) {
+        LLAMA_LOG_ERROR("%s: --numa tp cannot be combined with devices or RPC servers\n", __func__);
+        delete model;
+        return nullptr;
+    }
 #endif
     model->set_tensor_overrides(params);
     // model->devices hold device indices that are used to offload

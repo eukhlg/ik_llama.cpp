@@ -25,6 +25,8 @@
 
 // --numa tp is on and the process can use exactly two nodes
 GGML_API bool ggml_numa_tp_active();
+// --numa tp is on, whatever the topology
+GGML_API bool ggml_numa_tp_requested_mode();
 
 // Memory of one rank, bound to its node. Not a host buffer type: the scheduler must copy and synchronize
 // whenever another backend reads it. The data can still be addressed directly.
