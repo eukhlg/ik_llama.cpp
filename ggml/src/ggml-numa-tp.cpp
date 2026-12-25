@@ -22,13 +22,10 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
-#if defined(__gnu_linux__)
-#include <pthread.h>
-#include <sched.h>
-#endif
 #ifdef GGML_USE_OPENMP
 #include <omp.h>
 #endif
@@ -52,27 +49,13 @@ static inline void cpu_relax() {
 
 // ---------------------------------------------------------------------------------------------- worker teams
 
-static void pin_to(int cpu) {
-#if defined(__gnu_linux__)
-    if (cpu < 0 || cpu >= CPU_SETSIZE) return;
-    cpu_set_t mask;
-    CPU_ZERO(&mask);
-    CPU_SET(cpu, &mask);
-    pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
-#else
-    (void) cpu;
-#endif
-}
-
 namespace {
 
 // One coordinator thread per rank. It is worker 0 of its team and stays pinned like the rest of the team, so
 // the graphs of a rank always run on the same CPUs. An idle coordinator sleeps.
 struct rank_team {
     explicit rank_team(int rank) : rank(rank) {
-        int ids[GGML_NUMA_MAX_CPUS];
-        const int n = ggml_numa_rank_cpus(rank, ids, GGML_NUMA_MAX_CPUS);
-        cpus.assign(ids, ids + n);
+        cpus   = ggml_numa_rank_cpus(rank, &n_cpus);
         thread = std::thread([this] { loop(); });
     }
     ~rank_team() {
@@ -101,12 +84,20 @@ struct rank_team {
         return !failed;
     }
 
+    // on worker ith
+    void pin(int ith) const {
+        if (n_cpus > 0) ggml_numa_pin_worker(cpus[ith % n_cpus]);
+    }
+
     // on the coordinator: fn(ith, nth) on n workers
     template <typename F> void parallel(int n, F && fn) {
 #ifdef GGML_USE_OPENMP
         if (n > 1) {
             #pragma omp parallel num_threads(n)
-            fn(omp_get_thread_num(), omp_get_num_threads());
+            {
+                pin(omp_get_thread_num());
+                fn(omp_get_thread_num(), omp_get_num_threads());
+            }
             return;
         }
 #endif
@@ -114,13 +105,10 @@ struct rank_team {
         fn(0, 1);
     }
 
-    // on the coordinator: a new team size can bring new threads
+    // on the coordinator: start the threads of a new team size
     void set_size(int n) {
         if (n == size) return;
-        parallel(n, [this](int ith, int nth) {
-            if (!cpus.empty()) pin_to(cpus[ith % cpus.size()]);
-            if (ith == 0) started = nth;
-        });
+        parallel(n, [this](int ith, int nth) { if (ith == 0) started = nth; });
         if (started != n) fprintf(stderr, "NUMA TP: rank %d runs %d threads instead of %d\n", rank, started, n);
         size = n;
     }
@@ -134,15 +122,16 @@ struct rank_team {
         return work;
     }
 
-    const int        rank;
-    std::vector<int> cpus;
-    int              size    = 0; // threads asked for
-    int              started = 0; // threads OpenMP gave
+    const int       rank;
+    const int32_t * cpus    = nullptr;
+    int             n_cpus  = 0;
+    int             size    = 0; // threads asked for
+    int             started = 0; // threads OpenMP gave
 
 private:
     void loop() {
         current() = this;
-        if (!cpus.empty()) pin_to(cpus[0]);
+        pin(0);
         std::unique_lock<std::mutex> lock(mutex);
         for (;;) {
             cv.wait(lock, [this] { return busy || stop; });
@@ -299,19 +288,26 @@ static ggml_backend_buffer_i rank_buffer_i = {
 // Fault the pages in on the rank's CPUs. The binding already decides where the data goes, but page tables
 // follow the thread that touches a page first.
 static void prefault(int rank, void * data, size_t size) {
-    int ids[GGML_NUMA_MAX_CPUS];
-    const int n_cpu = ggml_numa_rank_cpus(rank, ids, GGML_NUMA_MAX_CPUS);
+    int n_cpu = 0;
+    const int32_t * cpus = ggml_numa_rank_cpus(rank, &n_cpu);
     const size_t page = ggml_numa_page_size();
     const int n = (int) std::min<size_t>(std::max(1, n_cpu), (size + (64u << 20) - 1) >> 26);
-    std::vector<std::thread> workers;
+    auto touch = [=](int i) {
+        volatile char * p = (volatile char *) data;
+        for (size_t o = size / page * i / n * page, e = i == n - 1 ? size : size / page * (i + 1) / n * page; o < e; o += page) p[o] = 0;
+    };
+    std::vector<std::thread> workers(n);
     for (int i = 0; i < n; ++i) {
-        workers.emplace_back([=] {
-            if (n_cpu > 0) pin_to(ids[i % n_cpu]);
-            volatile char * p = (volatile char *) data;
-            for (size_t o = size / page * i / n * page, e = i == n - 1 ? size : size / page * (i + 1) / n * page; o < e; o += page) p[o] = 0;
-        });
+        try {
+            workers[i] = std::thread([=] {
+                if (n_cpu > 0) ggml_numa_pin_worker(cpus[i % n_cpu]);
+                touch(i);
+            });
+        } catch (const std::system_error &) {
+            touch(i); // no more threads: only the page tables may end up on the other node
+        }
     }
-    for (auto & w : workers) w.join();
+    for (auto & w : workers) if (w.joinable()) w.join();
 }
 
 GGML_CALL static ggml_backend_buffer_t rank_buft_alloc(ggml_backend_buffer_type_t buft, size_t size) {
@@ -729,9 +725,11 @@ static ggml_status compute_on_team(rank_backend_context * ctx, rank_team * team,
 
     team->set_size(ctx->n_threads);
     ggml_cplan plan = ggml_graph_plan(&local, ctx->n_threads);
-    // Keep the team at its size: OpenMP ends the workers a smaller team does not need, and the ones it starts
-    // later inherit the single CPU of the coordinator.
+    // Keep the team at its size: OpenMP ends the workers a smaller team does not need, and new ones cost time.
+    // They would also inherit the single CPU of the coordinator, so every worker checks its CPU in each graph.
     if (plan.n_threads > 1) plan.n_threads = team->size;
+    plan.cpu_affinity   = team->cpus;
+    plan.n_cpu_affinity = team->n_cpus;
     if (plan.work_size) {
         plan.work_data = (uint8_t *) team->work_data(plan.work_size);
         if (!plan.work_data) return GGML_STATUS_ALLOC_FAILED;

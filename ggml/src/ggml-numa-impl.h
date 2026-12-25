@@ -40,8 +40,13 @@ int ggml_numa_shard_cpu(int node, int ith, int nth);
 // --numa tp on exactly two usable nodes. A rank is the shard node with the same index.
 bool ggml_numa_tp_enabled(void);
 bool ggml_numa_tp_requested(void);
-// CPUs of a rank in the order its workers use them. Returns their number, 0 when the topology is unknown.
-int ggml_numa_rank_cpus(int rank, int * cpus, int max_cpus);
+// CPUs of a rank in the order its workers use them. The list never moves: a plan that uses it as its cpu_affinity
+// belongs to a rank. NULL and 0 without --numa tp.
+const int32_t * ggml_numa_rank_cpus(int rank, int * count);
+bool ggml_numa_is_rank_cpus(const int32_t * cpus);
+// Pin the calling thread. Costs a system call only if this thread is not pinned to the CPU yet. False (with one
+// message per process) if the system refused; the call is not repeated then.
+bool ggml_numa_pin_worker(int cpu);
 
 // Directly placed weights share the original storage across nodes.
 struct ggml_numa_copies {

@@ -6,6 +6,7 @@
 #include "ggml-backend.h"
 #include "ggml-numa.h"
 #include "ggml-numa-tp.h"
+#include "ggml-numa-impl.h"
 
 #include <algorithm>
 #include <atomic>
@@ -20,6 +21,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include <sched.h>
+#include <unistd.h>
 
 using ranges_t = std::vector<std::vector<std::pair<int, int>>>;
 
@@ -254,6 +258,84 @@ static void test_team_size(ggml_backend_t rank[2]) {
     assert(thread_ids() == before);
 }
 
+// Threads of this process pinned to each CPU of a rank, in the order of the rank's list. The main thread is not
+// pinned; any other thread that can run on several CPUs is an error.
+static std::vector<int> pinned_threads(int rank) {
+    int n_cpus = 0;
+    const int32_t * cpus = ggml_numa_rank_cpus(rank, &n_cpus);
+    std::vector<int> count(n_cpus, 0);
+    for (const auto & id : thread_ids()) {
+        const pid_t tid = std::stoi(id);
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        if (tid == getpid() || sched_getaffinity(tid, sizeof(mask), &mask) != 0) continue; // the thread has just ended
+        assert(CPU_COUNT(&mask) == 1);
+        for (int i = 0; i < n_cpus; ++i) count[i] += CPU_ISSET(cpus[i], &mask) != 0;
+    }
+    return count;
+}
+
+// every rank runs n_threads workers on n_threads different CPUs
+static void check_distribution(int n_threads, const char * when) {
+    for (int r = 0; r < 2; ++r) {
+        std::vector<int> count;
+        bool ok = false;
+        for (int wait = 0; wait < 200 && !ok; ++wait) { // OpenMP ends surplus threads in the background
+            if (wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            count = pinned_threads(r);
+            ok = true;
+            for (int i = 0; i < (int) count.size(); ++i) ok = ok && count[i] == (i < n_threads);
+        }
+        if (ok) continue;
+        printf("%s: rank %d, threads per CPU:", when, r);
+        for (int c : count) printf(" %d", c);
+        printf(", expected %d CPUs with one\n", n_threads);
+        assert(false);
+    }
+}
+
+// Workers end and new ones start: 12 -> 3 -> 12 threads, and a foreign parallel region on the coordinators.
+static void test_worker_cpus(ggml_backend_t rank[2]) {
+    int n_cpus[2];
+    for (int r = 0; r < 2; ++r) ggml_numa_rank_cpus(r, &n_cpus[r]);
+    const int many = std::min({12, n_cpus[0], n_cpus[1]});
+    if (many < 4) {
+        printf("worker CPUs: skipped, needs 4 CPUs on each node\n");
+        return;
+    }
+    printf("worker CPUs, %d threads per rank\n", many);
+    ggml_context * ctx = ggml_init({(size_t) 1 << 20, nullptr, false});
+    ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 256);
+    memset(a->data, 0, ggml_nbytes(a));
+    ggml_tensor * out = ggml_soft_max(ctx, a);
+    ggml_cgraph * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, out);
+    auto run = [&](int n_threads) {
+        for (int r = 0; r < 2; ++r) {
+            ggml_backend_numa_rank_set_n_threads(rank[r], n_threads);
+            assert(ggml_backend_graph_compute(rank[r], graph) == GGML_STATUS_SUCCESS);
+        }
+    };
+    for (int round = 0; round < 5; ++round) {
+        run(many); check_distribution(many, "many");
+        run(3);    check_distribution(3,    "few");
+    }
+    run(many);
+#ifdef _OPENMP
+    // not started by the team, so its size does not tell that the workers have changed
+    for (int round = 0; round < 5; ++round) {
+        const bool ok = ggml_numa_tp_run(rank[0], rank[1], [&](int r) {
+            #pragma omp parallel num_threads(2)
+            { volatile int x = 0; (void) x; }
+            assert(ggml_backend_graph_compute(rank[r], graph) == GGML_STATUS_SUCCESS);
+        });
+        assert(ok);
+        check_distribution(many, "after another parallel region");
+    }
+#endif
+    ggml_free(ctx);
+}
+
 static void test_reduce(ggml_backend_t rank[2]) {
     printf("sum of the partial results\n");
     for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_n_threads(rank[r], 2);
@@ -382,6 +464,7 @@ int main() {
     assert(rank[0] && rank[1] && ggml_backend_numa_rank(rank[1]) == 1);
     test_teams(rank);
     test_team_size(rank);
+    test_worker_cpus(rank);
     test_reduce(rank);
     test_failures(rank);
     test_validate();

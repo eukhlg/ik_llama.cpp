@@ -23,6 +23,7 @@
 #endif
 
 #if defined(__gnu_linux__)
+#include <pthread.h>
 #include <stdatomic.h>
 #include <syscall.h>
 #include <sys/mman.h>
@@ -82,7 +83,7 @@ static int read_cpu_id(int cpu, const char * file) {
 // Initialized once with the NUMA masks. A zero count keeps the node-wide
 // fallback when sibling topology is unavailable.
 static struct ggml_numa_placement {
-    int ids[GGML_NUMA_MAX_CPUS];
+    int32_t ids[GGML_NUMA_MAX_CPUS];
     int count;
     bool pin_partial;
 } g_placement[GGML_NUMA_MAX_NODES];
@@ -95,6 +96,12 @@ static void init_node_placement(int node, const cpu_set_t * allowed) {
     }
     if (count == 0) {
         GGML_ABORT("--numa shard needs at least one allowed CPU on node %d", ggml_numa_node_id(node));
+    }
+
+    // --numa tp pins every worker, so it needs a list even if the topology below cannot be read
+    if (ggml_numa_tp_enabled()) {
+        for (int i = 0; i < count; ++i) g_placement[node].ids[i] = cpus[i].id;
+        g_placement[node].count = count;
     }
 
     // Cache indices are not necessarily cache levels. L3 sharing is optional.
@@ -187,13 +194,44 @@ int ggml_numa_shard_cpu(int node, int ith, int nth) {
     return p->ids[ith - first];
 }
 
-int ggml_numa_rank_cpus(int rank, int * cpus, int max_cpus) {
-    if (rank < 0 || rank >= GGML_NUMA_MAX_NODES) return 0;
-    const struct ggml_numa_placement * p = &g_placement[rank];
-    const int n = MIN(p->count, max_cpus);
-    for (int i = 0; i < n; ++i) cpus[i] = p->ids[i];
-    return n;
+const int32_t * ggml_numa_rank_cpus(int rank, int * count) {
+    if (!ggml_numa_tp_enabled() || rank < 0 || rank > 1 || g_placement[rank].count == 0) {
+        *count = 0;
+        return NULL;
+    }
+    *count = g_placement[rank].count;
+    return g_placement[rank].ids;
 }
+
+bool ggml_numa_is_rank_cpus(const int32_t * cpus) {
+    return cpus && ggml_numa_tp_enabled() && (cpus == g_placement[0].ids || cpus == g_placement[1].ids);
+}
+
+bool ggml_numa_pin_worker(int cpu) {
+    static _Thread_local int  pinned = -1;
+    static _Thread_local bool ok     = false;
+    if (pinned == cpu) return ok;
+    int rv = EINVAL;
+    if (cpu >= 0 && cpu < CPU_SETSIZE) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(cpu, &mask);
+        rv = pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
+    }
+    pinned = cpu;
+    ok     = rv == 0;
+    if (!ok) {
+        static atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!atomic_flag_test_and_set(&warned)) {
+            fprintf(stderr, "warning: --numa tp: cannot pin a worker to CPU %d: %s\n", cpu, strerror(rv));
+        }
+    }
+    return ok;
+}
+#else
+const int32_t * ggml_numa_rank_cpus(int rank, int * count) { UNUSED(rank); *count = 0; return NULL; }
+bool ggml_numa_is_rank_cpus(const int32_t * cpus) { UNUSED(cpus); return false; }
+bool ggml_numa_pin_worker(int cpu) { UNUSED(cpu); return false; }
 #endif
 
 // rows of one ownership unit of a sharded weight, resolved through views (0 = not sharded)

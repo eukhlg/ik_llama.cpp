@@ -31724,6 +31724,13 @@ static bool set_cpu_thread_affinity(const struct ggml_cplan * cplan, int thread_
         }
     }
 
+#ifdef GGML_NUMA_SHARD
+    // --numa tp: OpenMP may have replaced a worker since the last graph, the others are pinned already
+    if (ggml_numa_is_rank_cpus(cplan->cpu_affinity)) {
+        ggml_numa_pin_worker(cplan->cpu_affinity[thread_n % cplan->n_cpu_affinity]);
+        return true;
+    }
+#endif
     pin_cpu(cplan->cpu_affinity[thread_n % cplan->n_cpu_affinity]);
     return true;
 }
@@ -32338,7 +32345,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 #if defined(__gnu_linux__)
     // the calling thread is worker 0 and gets pinned below; remember its affinity
     cpu_set_t saved_affinity;
-    const bool restore_affinity =
+#ifdef GGML_NUMA_SHARD
+    const bool stays_pinned = ggml_numa_is_rank_cpus(cplan->cpu_affinity); // a coordinator of --numa tp
+#else
+    const bool stays_pinned = false;
+#endif
+    const bool restore_affinity = !stays_pinned &&
         (ggml_is_numa() || (cplan->cpu_affinity != NULL && cplan->n_cpu_affinity > 0)) &&
         pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
 #endif
