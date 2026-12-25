@@ -41,9 +41,10 @@ GGML_API ggml_backend_buffer_t ggml_backend_numa_split_alloc_ctx_tensors(ggml_co
 GGML_API bool ggml_backend_numa_split_plan(const ggml_context * ctx, size_t size[GGML_NUMA_TP_RANKS]);
 
 // Read the partitions of `parent` from its source: read(dst, offset, size) reads bytes of the unsplit tensor.
-// Rows go straight to their rank. Throws for layouts that cannot be cut.
+// Rows go straight to their rank; slices of a row are scattered through a staging buffer of at most
+// `max_staging` bytes, but at least one row. Returns the staging bytes used. Throws for layouts that cannot be cut.
 using ggml_numa_tp_read = std::function<void(void * dst, size_t offset, size_t size)>;
-GGML_API void ggml_numa_tp_load(const ggml_tensor * parent, const ggml_numa_tp_read & read);
+GGML_API size_t ggml_numa_tp_load(const ggml_tensor * parent, const ggml_numa_tp_read & read, size_t max_staging);
 // The inverse: assemble the unsplit tensor from the ranks. dst holds ggml_nbytes(parent) bytes.
 GGML_API void ggml_numa_tp_gather(const ggml_tensor * parent, void * dst);
 

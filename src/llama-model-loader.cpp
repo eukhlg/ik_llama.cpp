@@ -1907,7 +1907,7 @@ bool llama_model_loader::load_all_data(
             ggml_numa_tp_load(cur, [&](void * dst, size_t offset, size_t size) {
                 file->seek(weight->offs + offset, SEEK_SET);
                 file->read_raw(dst, size);
-            });
+            }, 4u << 20);
             if (check_tensors) {
                 auto split = (const ggml_split_tensor_t *) cur->extra;
                 for (int r = 0; r < split->n_device; ++r) {

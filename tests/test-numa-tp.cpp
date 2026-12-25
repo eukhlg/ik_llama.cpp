@@ -23,6 +23,7 @@ struct cut_case {
     ggml_tensor * part[2];
     ggml_split_tensor_t split;
     std::vector<char> source;
+    size_t max_read = 0;
 
     cut_case(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int dim, int64_t first, int64_t second) {
         ctx = ggml_init({ggml_tensor_overhead()*8 + 3*ggml_row_size(type, n0)*n1*n2 + 4096, nullptr, false});
@@ -44,11 +45,12 @@ struct cut_case {
     }
     ~cut_case() { ggml_free(ctx); }
 
-    void load() {
-        ggml_numa_tp_load(parent, [this](void * dst, size_t offset, size_t size) {
+    size_t load(size_t staging = 4096) {
+        return ggml_numa_tp_load(parent, [this](void * dst, size_t offset, size_t size) {
             assert(offset + size <= source.size());
+            max_read = std::max(max_read, size);
             memcpy(dst, source.data() + offset, size);
-        });
+        }, staging);
     }
     bool round_trip() {
         std::vector<char> joined(source.size(), 0x55);
@@ -77,7 +79,36 @@ static void test_cuts() {
         assert(!memcmp(copies.part[0]->data, copies.part[1]->data, copies.source.size()));
     }
 
+    printf("slices of a row\n");
+    for (ggml_type type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_KS}) {
+        for (int64_t first : {256, 768}) { // equal is not required
+            cut_case c(type, 1024, 37, 1, 0, first, 1024 - first);
+            const size_t row = ggml_row_size(type, 1024);
+            const size_t staging = c.load(5*row + 1);
+            assert(staging == 5*row && c.max_read <= 5*row);
+            assert(c.round_trip());
+            assert(ggml_nbytes(c.part[0]) == 37*ggml_row_size(type, first));
+        }
+    }
+    {
+        // a rank tensor is an ordinary tensor: decoding it gives the slice of the decoded row
+        cut_case c(GGML_TYPE_Q4_0, 128, 3, 1, 0, 64, 64);
+        c.load();
+        float whole[128], half[64];
+        auto to_float = ggml_internal_get_type_traits(GGML_TYPE_Q4_0).to_float;
+        const size_t row = ggml_row_size(GGML_TYPE_Q4_0, 128);
+        for (int ir = 0; ir < 3; ++ir) {
+            to_float(c.source.data() + ir*row, whole, 128);
+            for (int r = 0; r < 2; ++r) {
+                to_float((char *) c.part[r]->data + ir*c.part[r]->nb[1], half, 64);
+                assert(!memcmp(half, whole + 64*r, sizeof(half)));
+            }
+        }
+    }
+
     printf("illegal cuts\n");
+    assert(cut_case(GGML_TYPE_Q4_0, 128, 4, 1, 0, 48, 80).rejected());   // inside a block
+    assert(cut_case(GGML_TYPE_Q4_0, 128, 4, 1, 0, 64, 32).rejected());   // does not cover the row
     assert(cut_case(GGML_TYPE_F32, 16, 8, 1, 1, 3, 4).rejected());       // does not cover the rows
     assert(cut_case(GGML_TYPE_Q8_0_R8, 128, 16, 1, 1, 8, 8).rejected()); // interleaved rows
 

@@ -174,7 +174,7 @@ GGML_CALL static void * split_buffer_base(ggml_backend_buffer_t) { return (void 
 
 GGML_CALL static void split_buffer_set_tensor(ggml_backend_buffer_t, ggml_tensor * t, const void * data, size_t offset, size_t size) {
     GGML_ASSERT(offset == 0 && size == ggml_nbytes(t) && "partitioned tensors are set as a whole");
-    ggml_numa_tp_load(t, [data](void * dst, size_t o, size_t n) { memcpy(dst, (const char *) data + o, n); });
+    ggml_numa_tp_load(t, [data](void * dst, size_t o, size_t n) { memcpy(dst, (const char *) data + o, n); }, 1u << 20);
 }
 GGML_CALL static void split_buffer_get_tensor(ggml_backend_buffer_t, const ggml_tensor * t, void * data, size_t offset, size_t size) {
     if (offset == 0 && size == ggml_nbytes(t)) {
@@ -313,6 +313,12 @@ struct cut {                      // one piece of a row or of a slab
 };
 }
 
+// Bytes of n elements inside a row, without the per-row header some types have (every rank keeps its own copy)
+static size_t cut_bytes(const ggml_tensor * t, int64_t n) {
+    const auto traits = ggml_internal_get_type_traits(t->type);
+    return n / traits.blck_size * traits.type_size;
+}
+
 // types whose data mixes 4, 8 or 16 consecutive rows
 static bool is_interleaved(ggml_type type) {
     const std::string name = ggml_type_name(type);
@@ -328,10 +334,19 @@ static std::vector<cut> make_cuts(const ggml_tensor * parent) {
     auto s = (const ggml_split_tensor_t *) parent->extra;
     if (!s || s->n_device != N_RANKS) throw fail("no partition for two ranks");
     const int dim = s->split_dim;
+    const auto traits = ggml_internal_get_type_traits(parent->type);
     if (dim > 2 || parent->ne[3] != 1) throw fail("unsupported split dimension");
     if (!ggml_is_contiguous(parent)) throw fail("not contiguous");
     if (is_interleaved(parent->type)) throw fail("its rows are interleaved, use a file with the plain type");
-    if (dim == 0) throw fail("slices of a row are not supported");
+    if (dim == 0) {
+        // Every rank gets its own copy of the row header, so it must not depend on the length of the row.
+        const bool shared_header = parent->type == GGML_TYPE_IQ4_KS || parent->type == GGML_TYPE_IQ5_KS ||
+                                   parent->type == GGML_TYPE_IQ4_KSS || parent->type == GGML_TYPE_IQ2_KS;
+        if ((traits.row_meta_size > 0 && !shared_header) ||
+            ggml_row_size(parent->type, parent->ne[0]) != traits.row_meta_size + cut_bytes(parent, parent->ne[0])) {
+            throw fail("the blocks of a row are not independent");
+        }
+    }
 
     std::vector<cut> cuts;
     int64_t next = 0;
@@ -356,13 +371,14 @@ static std::vector<cut> make_cuts(const ggml_tensor * parent) {
     int64_t end = 0;
     for (auto & c : sorted) {
         if (c.src != end || c.n <= 0) throw fail("the ranks do not cover the tensor exactly once");
+        if (dim == 0 && (c.src % traits.blck_size || c.n % traits.blck_size || c.dst % traits.blck_size)) throw fail("not a whole number of blocks");
         end += c.n;
     }
     if (end != parent->ne[dim]) throw fail("the ranks do not cover the tensor exactly once");
     return cuts;
 }
 
-void ggml_numa_tp_load(const ggml_tensor * parent, const ggml_numa_tp_read & read) {
+size_t ggml_numa_tp_load(const ggml_tensor * parent, const ggml_numa_tp_read & read, size_t max_staging) {
     const auto cuts = make_cuts(parent);
     auto s = (const ggml_split_tensor_t *) parent->extra;
     const size_t row = parent->nb[1];
@@ -375,18 +391,39 @@ void ggml_numa_tp_load(const ggml_tensor * parent, const ggml_numa_tp_read & rea
             if (first) memcpy(dst, first, ggml_nbytes(parent)); else read(dst, 0, ggml_nbytes(parent));
             first = dst;
         }
-        return;
+        return 0;
     }
     if (s->split_dim == 2) {
         for (auto & c : cuts) read((char *) s->splits[c.rank]->data + c.dst*parent->nb[2], c.src*parent->nb[2], c.n*parent->nb[2]);
-        return;
+        return 0;
     }
-    for (int64_t i2 = 0; i2 < parent->ne[2]; ++i2) {
+    if (s->split_dim == 1) {
+        for (int64_t i2 = 0; i2 < parent->ne[2]; ++i2) {
+            for (auto & c : cuts) {
+                const ggml_tensor * t = s->splits[c.rank];
+                read((char *) t->data + i2*t->nb[2] + c.dst*row, i2*parent->nb[2] + c.src*row, c.n*row);
+            }
+        }
+        return 0;
+    }
+    const size_t meta = ggml_internal_get_type_traits(parent->type).row_meta_size;
+    const int64_t nrows = ggml_nrows(parent);
+    const int64_t step  = std::min<int64_t>(nrows, std::max<int64_t>(1, max_staging / row));
+    std::vector<char> staging(step * row);
+    for (int64_t ir = 0; ir < nrows; ir += step) {
+        const int64_t n = std::min(step, nrows - ir);
+        read(staging.data(), ir*row, n*row);
         for (auto & c : cuts) {
             const ggml_tensor * t = s->splits[c.rank];
-            read((char *) t->data + i2*t->nb[2] + c.dst*row, i2*parent->nb[2] + c.src*row, c.n*row);
+            const size_t src = meta + cut_bytes(parent, c.src), dst = meta + cut_bytes(parent, c.dst), size = cut_bytes(parent, c.n);
+            for (int64_t i = 0; i < n; ++i) {
+                char * out = (char *) t->data + (ir + i)*t->nb[1];
+                if (meta && c.dst == 0) memcpy(out, staging.data() + i*row, meta);
+                memcpy(out + dst, staging.data() + i*row + src, size);
+            }
         }
     }
+    return staging.size();
 }
 
 void ggml_numa_tp_gather(const ggml_tensor * parent, void * dst) {
@@ -397,13 +434,20 @@ void ggml_numa_tp_gather(const ggml_tensor * parent, void * dst) {
         memcpy(dst, s->splits[cuts.front().rank]->data, ggml_nbytes(parent));
         return;
     }
+    const size_t meta = ggml_internal_get_type_traits(parent->type).row_meta_size;
     for (auto & c : cuts) {
         const ggml_tensor * t = s->splits[c.rank];
         if (s->split_dim == 2) {
             memcpy((char *) dst + c.src*parent->nb[2], (const char *) t->data + c.dst*parent->nb[2], c.n*parent->nb[2]);
-        } else {
+        } else if (s->split_dim == 1) {
             for (int64_t i2 = 0; i2 < parent->ne[2]; ++i2) {
                 memcpy((char *) dst + i2*parent->nb[2] + c.src*row, (const char *) t->data + i2*t->nb[2] + c.dst*row, c.n*row);
+            }
+        } else {
+            for (int64_t ir = 0; ir < ggml_nrows(parent); ++ir) {
+                const char * in = (const char *) t->data + ir*t->nb[1];
+                if (meta) memcpy((char *) dst + ir*row, in, meta);
+                memcpy((char *) dst + ir*row + meta + cut_bytes(parent, c.src), in + meta + cut_bytes(parent, c.dst), cut_bytes(parent, c.n));
             }
         }
     }
