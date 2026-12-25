@@ -2464,6 +2464,9 @@ static bool ggml_backend_sched_is_numa_tp(ggml_backend_sched_t sched) {
 // reductions. Splits of the CPU backend (embeddings, inputs) run on rank 0.
 static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t sched) {
     std::atomic<int> status{GGML_STATUS_SUCCESS};
+    const bool timed = ggml_numa_tp_stats_enabled();
+    auto & stats = ggml_numa_tp_stats_get();
+    const int64_t t_start = timed ? ggml_time_us() : 0;
 
     for (int i = 0; i < sched->n_splits; ++i) {
         if (const ggml_tensor * node = ggml_numa_tp_find_unsupported(&sched->splits[i].graph)) {
@@ -2475,6 +2478,12 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
         std::vector<int32_t> ids;
         std::vector<uint32_t> unique_ids;
         ggml_tensor * last_ids_tensor = nullptr;
+        int64_t t_wait = 0, t_reduce = 0, t_compute = 0;
+        auto sync = [&] {
+            const int64_t t = timed ? ggml_time_us() : 0;
+            ggml_numa_tp_sync(rank);
+            if (timed) t_wait += ggml_time_us() - t;
+        };
 
         for (int i = 0; i < sched->n_splits; ++i) {
             ggml_backend_sched_split * split = &sched->splits[i];
@@ -2483,22 +2492,42 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
             const bool reduce = ggml_numa_tp_is_reduce(first);
             if (split->n_inputs > 0 || reduce) {
                 // the sources must be complete, and must stay alive until they are copied and summed
-                ggml_numa_tp_sync(rank);
+                sync();
                 if (rank == owner && split->n_inputs > 0 && status.load(std::memory_order_relaxed) == GGML_STATUS_SUCCESS) {
                     ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
                 }
                 if (reduce && status.load(std::memory_order_relaxed) == GGML_STATUS_SUCCESS) {
+                    const int64_t t = timed ? ggml_time_us() : 0;
                     ggml_numa_tp_reduce(rank, first);
+                    if (timed) t_reduce += ggml_time_us() - t;
                 }
-                ggml_numa_tp_sync(rank);
+                sync();
+                if (timed && rank == 0) {
+                    stats.reduces += reduce;
+                    if (reduce) stats.reduce_bytes += ggml_nbytes(first);
+                    stats.copies  += split->n_inputs;
+                    for (int j = 0; j < split->n_inputs; ++j) stats.copy_bytes += ggml_nbytes(split->inputs[j]);
+                }
             }
             if (rank != owner || status.load(std::memory_order_relaxed) != GGML_STATUS_SUCCESS) continue;
+            const int64_t t = timed ? ggml_time_us() : 0;
             const ggml_status ec = ggml_backend_graph_compute_async(sched->backends[owner], &split->graph);
+            if (timed) t_compute += ggml_time_us() - t;
             // a failed rank keeps meeting the other one, it just stops computing
             if (ec != GGML_STATUS_SUCCESS) status.store(ec);
         }
+        if (timed) {
+            stats.t_wait_us[rank]    += t_wait;
+            stats.t_reduce_us[rank]  += t_reduce;
+            stats.t_compute_us[rank] += t_compute;
+        }
     });
 
+    if (timed) {
+        stats.graphs++;
+        stats.segments   += sched->n_splits;
+        stats.t_total_us += ggml_time_us() - t_start;
+    }
     return (ggml_status) status.load();
 }
 #endif

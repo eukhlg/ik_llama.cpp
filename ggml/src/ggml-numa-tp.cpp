@@ -194,6 +194,29 @@ static std::shared_ptr<rank_teams> get_teams() {
     return teams;
 }
 
+bool ggml_numa_tp_stats_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_NUMA_TP_STATS"); return e && atoi(e) != 0; }();
+    return on;
+}
+
+ggml_numa_tp_stats & ggml_numa_tp_stats_get() {
+    static ggml_numa_tp_stats stats;
+    return stats;
+}
+
+void ggml_numa_tp_stats_print() {
+    auto & s = ggml_numa_tp_stats_get();
+    if (!s.graphs) return;
+    const double g = s.graphs;
+    fprintf(stderr, "NUMA TP: %lld graphs, %.3f ms each; per graph %.1f segments, %.1f sums (%.1f KiB), %.1f copies (%.1f KiB)\n",
+            (long long) s.graphs, s.t_total_us/g/1000, s.segments/g, s.reduces/g, s.reduce_bytes/g/1024, s.copies/g, s.copy_bytes/g/1024);
+    for (int r = 0; r < N_RANKS; ++r) {
+        fprintf(stderr, "NUMA TP: rank %d (node %d, %d threads): compute %.3f ms, sum %.3f ms, wait for the other rank %.3f ms per graph\n",
+                r, ggml_numa_node_id(r), s.n_threads[r], s.t_compute_us[r]/g/1000, s.t_reduce_us[r]/g/1000, s.t_wait_us[r]/g/1000);
+    }
+    s = {};
+}
+
 // ----------------------------------------------------------------------------------------------- rank memory
 
 struct rank_buft_context {
@@ -802,6 +825,7 @@ void ggml_numa_tp_run(ggml_backend_t rank0, ggml_backend_t rank1, const std::fun
         const int n = ((rank_backend_context *) backend[r]->context)->n_threads;
         teams->team[r]->submit([&, r, n] {
             rank_team::current()->set_size(n);
+            if (ggml_numa_tp_stats_enabled()) ggml_numa_tp_stats_get().n_threads[r] = rank_team::current()->started;
             fn(r);
         });
     }

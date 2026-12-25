@@ -69,4 +69,19 @@ bool ggml_numa_tp_is_reduce(const ggml_tensor * node);
 // First node that would read or write a partitioned tensor through its parent, which has no storage. NULL: none.
 GGML_API const ggml_tensor * ggml_numa_tp_find_unsupported(const ggml_cgraph * graph);
 
+// Counters of the executor (GGML_NUMA_TP_STATS=1)
+struct ggml_numa_tp_stats {
+    int64_t graphs = 0, segments = 0, reduces = 0, copies = 0;
+    int64_t reduce_bytes = 0, copy_bytes = 0;
+    int64_t t_total_us = 0;
+    int n_threads[GGML_NUMA_TP_RANKS] = {0, 0};        // observed team sizes
+    int64_t t_wait_us[GGML_NUMA_TP_RANKS]   = {0, 0};  // waiting for the other rank
+    int64_t t_reduce_us[GGML_NUMA_TP_RANKS] = {0, 0};
+    int64_t t_compute_us[GGML_NUMA_TP_RANKS] = {0, 0};
+};
+GGML_API bool ggml_numa_tp_stats_enabled();
+ggml_numa_tp_stats & ggml_numa_tp_stats_get();
+// Print the counters since the last call and reset them
+GGML_API void ggml_numa_tp_stats_print();
+
 #endif
