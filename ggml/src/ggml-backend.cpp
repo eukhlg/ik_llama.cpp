@@ -2533,7 +2533,6 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
             t_wait += now() - t;
             return both;
         };
-        // compute, and split the time into the output layer and the rest
         auto compute = [&](ggml_backend_t backend, ggml_cgraph * graph, int64_t & t_compute) {
             int64_t t = now(), t_plan = 0, teams = 0;
             const ggml_status ec = ggml_backend_graph_compute_async(backend, graph);
@@ -2582,18 +2581,9 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
                 for (int j = 0; j < split->n_inputs; ++j) stats.copy_bytes += ggml_nbytes(split->inputs[j]);
             }
             if (rank != owner || status.load(std::memory_order_relaxed) != GGML_STATUS_SUCCESS) continue;
-            int head = split->graph.n_nodes;
-            if (timed) {
-                for (head = 0; head < split->graph.n_nodes && !ggml_numa_tp_is_head(split->graph.nodes[head]); ++head) {}
-            }
-            ggml_status ec;
-            if (head == split->graph.n_nodes || head == 0) {
-                ec = compute(sched->backends[owner], &split->graph, head == 0 ? times.head : times.layers);
-            } else {
-                ggml_cgraph layers = ggml_graph_view(&split->graph, 0, head), output = ggml_graph_view(&split->graph, head, split->graph.n_nodes);
-                ec = compute(sched->backends[owner], &layers, times.layers);
-                if (ec == GGML_STATUS_SUCCESS) ec = compute(sched->backends[owner], &output, times.head);
-            }
+            bool head = false; // a segment with the output layer has nothing else but its norm
+            for (int j = split->graph.n_nodes - 1; timed && !head && j >= 0; --j) head = ggml_numa_tp_is_head(split->graph.nodes[j]);
+            const ggml_status ec = compute(sched->backends[owner], &split->graph, head ? times.head : times.layers);
             // a failed rank keeps meeting the other one, it just stops computing
             if (ec != GGML_STATUS_SUCCESS) status.store(ec);
         }
