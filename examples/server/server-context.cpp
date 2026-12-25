@@ -282,6 +282,10 @@ bool server_context::load_model(const gpt_params& params_) {
 
     add_bos_token = llama_should_add_bos_token(model);
     has_eos_token = llama_add_eos_token(model) != 1;
+    eog_tokens.clear();
+    for (llama_token id = 0; id < llama_n_vocab(model); ++id) {
+        if (llama_token_is_eog(model, id)) eog_tokens.push_back(id);
+    }
 
     if (!common_speculative_prepare_startup(params_base, false)) {
         return false;
@@ -1765,7 +1769,9 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
             }
         }
         if (json_value(data, "ignore_eos", false) && has_eos_token) {
+            // generation stops at any of them, not only at the EOS token
             slot.sparams.logit_bias[llama_token_eos(model)] = -INFINITY;
+            for (llama_token id : eog_tokens) slot.sparams.logit_bias[id] = -INFINITY;
         }
 
     }

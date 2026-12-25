@@ -268,6 +268,7 @@ struct server_context {
     bool clean_kv_cache = true;
     bool add_bos_token = true;
     bool has_eos_token = false;
+    std::vector<llama_token> eog_tokens; // end of turn, end of text, ...
 
     // multimodal
     mtmd_context* mctx = nullptr;

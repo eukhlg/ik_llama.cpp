@@ -4666,6 +4666,9 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
 
     if (params.ignore_eos) {
         params.sparams.logit_bias[llama_token_eos(model)] = -INFINITY;
+        for (llama_token id = 0; id < llama_n_vocab(model); ++id) {
+            if (llama_token_is_eog(model, id)) params.sparams.logit_bias[id] = -INFINITY;
+        }
     }
 
     if (params.sparams.dry_penalty_last_n == -1) {
