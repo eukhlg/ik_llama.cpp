@@ -10,6 +10,7 @@
 #include "ggml.h"
 #ifdef GGML_NUMA_SHARD
 #include "ggml-numa.h"
+#include "ggml-numa-impl.h"
 #endif
 
 #if defined IQK_IMPLEMENT && defined GGML_IQK_FLASH_ATTENTION
@@ -170,6 +171,15 @@ static inline int iqk_fa_split_k_max_steps(int nek1, int nek2, int nth, int max_
     return nstep_k;
 }
 
+// Split-K for 2..7 query tokens? With --numa tp each rank has its part of the KV heads, which may be a single one.
+// Without the split the threads share whole query heads and tokens: 8 heads and 4 tokens keep only 8 of 12 threads busy.
+static inline bool iqk_fa_split_k_tokens(int nek2) {
+#ifdef GGML_NUMA_SHARD
+    if (ggml_numa_tp_enabled()) return true;
+#endif
+    return nek2 > 1;
+}
+
 static int iqk_fa_split_k_chunk_simple(int nek1, int nek2, int nth) {
     int gcd = simple_gcd(nek2, nth);
     int nth_k  = nth/gcd;
@@ -188,7 +198,7 @@ static int iqk_fa_split_k_chunk_simple(int nek1, int nek2, int nth) {
 // per-chunk overhead) within the work buffer bound. With max_nk > 0, larger chunks are used only
 // if nothing within the bound fits.
 static int iqk_fa_split_k_chunk(int nek1, int nek2, int nth, int max_nk = 0) {
-    if (nek2 <= 1) return iqk_fa_split_k_chunk_simple(nek1, nek2, nth);
+    if (nek2 <= 1 && max_nk == 0) return iqk_fa_split_k_chunk_simple(nek1, nek2, nth);
     thread_local int c_nek1 = -1, c_nek2 = -1, c_nth = -1, c_max = -1, c_nk = 0;
     if (nek1 == c_nek1 && nek2 == c_nek2 && nth == c_nth && max_nk == c_max) return c_nk;
     constexpr int kOverheadRows = 32;
@@ -263,7 +273,7 @@ size_t iqk_fa_work_buffer_size(const struct ggml_tensor * dst, int nth) {
     }
     // multi-token GQA split-K (2..7 query tokens), must match iqk_flash_attn_noalibi
     if (!dst->src[6] && Q->ne[1] >= 2 && Q->ne[1] <= 7 && Q->ne[3] == 1 && rk2 > 1 && Q->ne[2]/V->ne[2] == rk2 &&
-        K->ne[2] > 1 && nth >= 1 && K->ne[1]/32 > 1) {
+        iqk_fa_split_k_tokens(K->ne[2]) && nth >= 1 && K->ne[1]/32 > 1) {
         const int max_nk = iqk_fa_split_k_max_nk(ggml_row_size(K->type, K->ne[0]) + ggml_row_size(V->type, V->ne[0]));
         int nstep_k = iqk_fa_split_k_max_steps(K->ne[1], K->ne[2], nth, max_nk);
         size_t result_size = (V->ne[0] + 16)*rk2*sizeof(float)*Q->ne[1];
@@ -775,7 +785,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
     // GQA split-K for 2..7 query tokens (e.g. speculative decoding): same scheme as the
     // single-token path below, each chunk is processed for every query token.
     // Must match the multi-token branch of iqk_fa_work_buffer_size.
-    if (!rs && neq3 == 1 && rk2 > 1 && rk2 == rv2 && neq1 >= 2 && neq1 <= 7 && nek2 > 1 && nek1/32 > 1 && nth >= 1) {
+    if (!rs && neq3 == 1 && rk2 > 1 && rk2 == rv2 && neq1 >= 2 && neq1 <= 7 && iqk_fa_split_k_tokens(nek2) && nek1/32 > 1 && nth >= 1) {
         const size_t result_size_tok = (Dv + 16)*rk2*sizeof(float);
         const size_t result_size     = result_size_tok*neq1;
         const int max_nk = iqk_fa_split_k_max_nk(ggml_row_size(ggml_type(int_type_k_in), Dk) + ggml_row_size(ggml_type(int_type_v), Dv));

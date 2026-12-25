@@ -13,6 +13,7 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -739,6 +740,47 @@ static void test_early_inputs(ggml_backend_t rank[2]) {
     ggml_backend_free(cpu);
 }
 
+// A rank with one KV head: a few tokens at once must give the same as one after the other.
+static void test_attention(ggml_backend_t rank[2]) {
+    printf("attention of a few tokens\n");
+    const int64_t dk = 64, n_head = 8;
+    for (int threads : {1, 2, 5, 12}) for (int64_t n_kv : {64, 352, 1600}) for (int64_t n_tok : {2, 4, 7}) {
+        ggml_backend_numa_rank_set_n_threads(rank[0], threads);
+        ggml_context * ctx = ggml_init({ggml_tensor_overhead()*64 + 2*ggml_graph_overhead(), nullptr, true});
+        ggml_tensor * q = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dk, n_tok, n_head);
+        ggml_tensor * k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dk, n_kv, 1);
+        ggml_tensor * v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, dk, n_kv, 1);
+        ggml_tensor * m = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_kv, n_tok + GGML_KQ_MASK_PAD);
+        const float scale = 1.0f/sqrtf(dk);
+        ggml_tensor * all = ggml_flash_attn_ext(ctx, q, k, v, m, scale, 0.0f, 0.0f);
+        ggml_cgraph * graph = ggml_new_graph(ctx);
+        ggml_build_forward_expand(graph, all);
+        std::vector<ggml_tensor *> single;
+        for (int64_t i = 0; i < n_tok; ++i) {
+            ggml_tensor * qi = ggml_view_3d(ctx, q, dk, 1, n_head, q->nb[1], q->nb[2], i*q->nb[1]);
+            ggml_tensor * mi = ggml_view_2d(ctx, m, n_kv, GGML_KQ_MASK_PAD, m->nb[1], i*m->nb[1]);
+            single.push_back(ggml_flash_attn_ext(ctx, qi, k, v, mi, scale, 0.0f, 0.0f));
+            ggml_build_forward_expand(graph, single.back());
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_numa_rank_buffer_type(0));
+        auto value = [](int64_t i) { return 0.01f*((i*7919 + 13) % 199) - 1.0f; };
+        for (int64_t i = 0; i < ggml_nelements(q); ++i) ((float *) q->data)[i] = 2*value(i);
+        for (int64_t i = 0; i < ggml_nelements(k); ++i) ((ggml_fp16_t *) k->data)[i] = ggml_fp32_to_fp16(value(i*3 + 1));
+        for (int64_t i = 0; i < ggml_nelements(v); ++i) ((ggml_fp16_t *) v->data)[i] = ggml_fp32_to_fp16(value(i*5 + 2));
+        for (int64_t i = 0; i < m->ne[1]; ++i) for (int64_t j = 0; j < n_kv; ++j) { // each token sees one cell more
+            ((ggml_fp16_t *) m->data)[i*n_kv + j] = ggml_fp32_to_fp16(j < n_kv - 28 + std::min(i, n_tok) ? 0.0f : -INFINITY);
+        }
+        assert(ggml_backend_graph_compute(rank[0], graph) == GGML_STATUS_SUCCESS);
+        const float * a = (const float *) all->data; // dk, heads, tokens
+        for (int64_t i = 0; i < n_tok; ++i) {
+            const float * b = (const float *) single[i]->data;
+            for (int64_t j = 0; j < dk*n_head; ++j) assert(std::fabs(a[i*dk*n_head + j] - b[j]) < 2e-4f);
+        }
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+}
+
 // graphs that must be refused before the ranks start
 static void test_validate() {
     printf("validation\n");
@@ -885,6 +927,7 @@ int main() {
     test_reduce(rank);
     test_failures(rank);
     test_early_inputs(rank);
+    test_attention(rank);
     test_validate();
     ggml_backend_free(rank[0]);
     ggml_backend_free(rank[1]);
