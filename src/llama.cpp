@@ -3605,9 +3605,16 @@ static void llm_load_print_meta(llama_model_loader & ml, llama_model & model) {
 
 }
 
-// A copy of `tensor` in another type, in its own buffer. NULL if the buffer cannot be allocated.
-static std::unique_ptr<ggml_tensor> llm_requantize_tensor(llama_model & model, const ggml_tensor * tensor, ggml_type new_type,
-        int n_interleaved, const char * name) {
+namespace {
+struct llama_buffer_free { void operator()(ggml_backend_buffer * b) const { ggml_backend_buffer_free(b); } };
+struct llama_owned_tensor {
+    std::unique_ptr<ggml_tensor> tensor;
+    std::unique_ptr<ggml_backend_buffer, llama_buffer_free> buffer; // until the model takes it
+};
+}
+
+// A copy of `tensor` in another type, in its own buffer. Empty if the buffer cannot be allocated.
+static llama_owned_tensor llm_requantize_tensor(const ggml_tensor * tensor, ggml_type new_type, int n_interleaved, const char * name) {
     const auto nbytes_orig = ggml_nbytes(tensor);
     const auto row_size    = ggml_row_size(new_type, tensor->ne[0]);
     const auto nbytes_new  = row_size*ggml_nrows(tensor);
@@ -3629,12 +3636,13 @@ static std::unique_ptr<ggml_tensor> llm_requantize_tensor(llama_model & model, c
     new_output->nb[2] = new_output->nb[1] * new_output->ne[1];
     new_output->nb[3] = new_output->nb[2] * new_output->ne[2];
     GGML_ASSERT(ggml_nbytes(new_output.get()) == nbytes_new);
-    new_output->buffer = ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(tensor->buffer), nbytes_new);
+    llama_owned_tensor result;
+    result.buffer.reset(ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(tensor->buffer), nbytes_new));
+    new_output->buffer = result.buffer.get();
     if (new_output->buffer == nullptr) {
         LLAMA_LOG_WARN("%s: failed to allocate %zu bytes for the extra output tensor => not requantizing\n", __func__, nbytes_new);
-        return nullptr;
+        return result;
     }
-    model.bufs.push_back(new_output->buffer);
     new_output->data   = ggml_backend_buffer_get_base(new_output->buffer);
     new_output->op     = GGML_OP_NONE;
     for (int j = 0; j < GGML_MAX_SRC; ++j) new_output->src[j] = nullptr;
@@ -3667,7 +3675,8 @@ static std::unique_ptr<ggml_tensor> llm_requantize_tensor(llama_model & model, c
     if (!is_host) {
         ggml_backend_tensor_set(new_output.get(), new_data, 0, nbytes_new);
     }
-    return new_output;
+    result.tensor = std::move(new_output);
+    return result;
 }
 
 static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type) {
@@ -3709,18 +3718,21 @@ static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type
             ggml_type_name(new_type), nbytes_new/1024./1024.);
 
     if (!split) {
-        auto new_output = llm_requantize_tensor(model, model.output, new_type, n_interleaved, "output_extra.weight");
-        if (!new_output) return;
-        model.output_mtp_ptr = std::move(new_output);
+        auto new_output = llm_requantize_tensor(model.output, new_type, n_interleaved, "output_extra.weight");
+        if (!new_output.tensor) return;
+        model.bufs.push_back(new_output.buffer.get());
+        new_output.buffer.release();
+        model.output_mtp_ptr = std::move(new_output.tensor);
         model.output_mtp     = model.output_mtp_ptr.get();
         return;
     }
 
-    std::vector<std::unique_ptr<ggml_tensor>> new_parts(split->n_device);
+    // the model changes only after all parts exist
+    std::vector<llama_owned_tensor> new_parts(split->n_device);
     for (int id = 0; id < split->n_device; ++id) {
         if (!split->splits[id]) continue;
-        new_parts[id] = llm_requantize_tensor(model, split->splits[id], new_type, n_interleaved, format("output_extra.weight.%d", id).c_str());
-        if (!new_parts[id]) return;
+        new_parts[id] = llm_requantize_tensor(split->splits[id], new_type, n_interleaved, format("output_extra.weight.%d", id).c_str());
+        if (!new_parts[id].tensor) return;
     }
     // the parent has no storage, like the parent of the output layer
     auto parent = std::make_unique<ggml_tensor>(*model.output);
@@ -3731,11 +3743,17 @@ static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type
     parent->nb[3] = parent->nb[2] * parent->ne[2];
     ggml_set_name(parent.get(), "output_extra.weight");
     auto & s = model.split_output_mtp;
-    for (auto & t : new_parts) s.tensor_splits.push_back(t.get());
+    model.bufs.reserve(model.bufs.size() + new_parts.size());
+    s.tensor_splits.reserve(new_parts.size());
+    model.output_mtp_parts.reserve(new_parts.size());
+    for (auto & part : new_parts) {
+        if (part.buffer) model.bufs.push_back(part.buffer.release());
+        s.tensor_splits.push_back(part.tensor.get());
+        model.output_mtp_parts.push_back(std::move(part.tensor));
+    }
     s.ggml = *split;
     s.ggml.splits = s.tensor_splits.data();
     parent->extra = &s.ggml;
-    model.output_mtp_parts = std::move(new_parts);
     model.output_mtp_ptr   = std::move(parent);
     model.output_mtp       = model.output_mtp_ptr.get();
 }
