@@ -117,6 +117,31 @@ static void check_weights(const char * path, llama_model * model) {
     gguf_free(gguf);
 }
 
+// Cancel the verification of a draft: the recurrent state goes back to the checkpoint and the sequence goes on.
+static void test_cancelled_verification(llama_model * model, llama_context_params cparams) {
+    static int calls, limit;
+    for (int stop_after : {0, 40, 90}) {
+        std::unique_ptr<llama_context, void (*)(llama_context *)> ctx(llama_init_from_model(model, cparams), llama_free);
+        check(ctx != nullptr, "create a context");
+        if (!ctx) return;
+        step(ctx.get(), "cancelled draft: prompt", 0, 40, 0, 0, false);
+        llama_ckpt_data ckpt = {};
+        const int mode = LLAMA_SPEC_CKPT_GPU_FALLBACK; // keeps the state from before the draft
+        check(llama_spec_ckpt_init(ctx.get(), ckpt, mode, 6) == mode && llama_spec_ckpt_save(ctx.get(), ckpt, 0), "save a checkpoint");
+        calls = 0;
+        limit = stop_after;
+        std::vector<llama_token> draft(4);
+        for (int i = 0; i < 4; ++i) draft[i] = token(1600 + i);
+        llama_set_abort_callback(ctx.get(), [](void *) { return __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED) > limit; }, nullptr);
+        check(llama_decode(ctx.get(), llama_batch_get_one(draft.data(), 4, 40, 0)) == 0, "a cancelled verification returns 0");
+        llama_set_abort_callback(ctx.get(), nullptr, nullptr);
+        check(calls > stop_after, "the verification was cancelled");
+        check(llama_spec_ckpt_restore_ex(ctx.get(), ckpt, 0, 40, 0) == LLAMA_SPEC_CKPT_RESTORE_BASE_REPLAY_REQUIRED, "restore the checkpoint");
+        llama_spec_ckpt_discard(ctx.get(), ckpt);
+        step(ctx.get(), "after a cancelled verification", 1600, 4, 40);
+    }
+}
+
 static bool has_mtp(const char * path) {
     gguf_context * gguf = gguf_init_from_file(path, {true, nullptr});
     bool found = false;
@@ -279,13 +304,15 @@ int main(int argc, char ** argv) {
         limit = stop_after;
         llama_kv_cache_clear(x);
         llama_set_abort_callback(x, [](void *) { return __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED) > limit; }, nullptr);
-        llama_decode(x, llama_batch_get_one(tokens.data(), 64, 0, 0));
+        // a cancelled evaluation is not an error: there is no return value for it, and it is 0 in every NUMA mode
+        check(llama_decode(x, llama_batch_get_one(tokens.data(), 64, 0, 0)) == 0, "a cancelled evaluation returns 0");
         llama_set_abort_callback(x, nullptr, nullptr);
         llama_kv_cache_clear(x);
         return calls;
     };
     const int all_calls = count_calls(1 << 30);
-    for (int stop_after : {0, all_calls/2, all_calls - all_calls/8}) {
+    // consecutive points hit the nodes before, at and after a sum
+    for (int stop_after : {0, 1, all_calls/3, all_calls/3 + 1, all_calls/3 + 2, all_calls/3 + 3, all_calls/2, all_calls - all_calls/8}) {
         const int n = count_calls(stop_after);
         printf("cancelled after %d of %d nodes\n", n, all_calls);
         check(n > stop_after && n < all_calls, "the evaluation was cancelled");
@@ -325,6 +352,7 @@ int main(int argc, char ** argv) {
     }
 
     ctx.reset();
+    if (llama_model_has_recurrent(model)) test_cancelled_verification(model, cparams);
     if (mparams.mtp) test_mtp(model, cparams);
     llama_free_model(model);
     fclose(g_file);

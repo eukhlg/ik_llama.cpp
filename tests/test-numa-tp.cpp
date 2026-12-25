@@ -183,7 +183,7 @@ template <typename F> static bool aborts(F && fn) {
     const pid_t pid = fork();
     assert(pid >= 0);
     if (pid == 0) {
-        freopen("/dev/null", "w", stderr);
+        if (!freopen("/dev/null", "w", stderr)) _exit(1);
         prctl(PR_SET_DUMPABLE, 0); // no core file
         fn();
         _exit(0);
