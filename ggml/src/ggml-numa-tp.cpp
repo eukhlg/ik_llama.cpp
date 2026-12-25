@@ -13,10 +13,13 @@
 #include "ggml-backend-impl.h"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -26,13 +29,16 @@
 #include <pthread.h>
 #include <sched.h>
 #endif
+#ifdef GGML_USE_OPENMP
+#include <omp.h>
+#endif
 
 bool ggml_numa_tp_active() { return ggml_numa_tp_enabled(); }
 
 static constexpr int    N_RANKS = GGML_NUMA_TP_RANKS;
 static constexpr size_t ALIGN   = 64;
 
-// ---------------------------------------------------------------------------------------------- thread placement
+// ---------------------------------------------------------------------------------------------- worker teams
 
 static void pin_to(int cpu) {
 #if defined(__gnu_linux__)
@@ -44,6 +50,129 @@ static void pin_to(int cpu) {
 #else
     (void) cpu;
 #endif
+}
+
+namespace {
+
+// One coordinator thread per rank. It is worker 0 of its team and stays pinned like the rest of the team, so
+// the graphs of a rank always run on the same CPUs. An idle coordinator sleeps.
+struct rank_team {
+    explicit rank_team(int rank) : rank(rank) {
+        int ids[GGML_NUMA_MAX_CPUS];
+        const int n = ggml_numa_rank_cpus(rank, ids, GGML_NUMA_MAX_CPUS);
+        cpus.assign(ids, ids + n);
+        thread = std::thread([this] { loop(); });
+    }
+    ~rank_team() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stop = true;
+        }
+        cv.notify_all();
+        thread.join();
+        free(work);
+    }
+
+    void submit(std::function<void()> f) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            job  = std::move(f);
+            busy = true;
+        }
+        cv.notify_all();
+    }
+    void wait() {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock, [this] { return !busy; });
+    }
+
+    // on the coordinator: fn(ith, nth) on n workers
+    template <typename F> void parallel(int n, F && fn) {
+#ifdef GGML_USE_OPENMP
+        if (n > 1) {
+            #pragma omp parallel num_threads(n)
+            fn(omp_get_thread_num(), omp_get_num_threads());
+            return;
+        }
+#endif
+        (void) n;
+        fn(0, 1);
+    }
+
+    // on the coordinator: a new team size can bring new threads
+    void set_size(int n) {
+        if (n == size) return;
+        parallel(n, [this](int ith, int nth) {
+            if (!cpus.empty()) pin_to(cpus[ith % cpus.size()]);
+            if (ith == 0) started = nth;
+        });
+        if (started != n) fprintf(stderr, "NUMA TP: rank %d runs %d threads instead of %d\n", rank, started, n);
+        size = n;
+    }
+
+    void * work_data(size_t n) {
+        if (n > work_size) {
+            free(work);
+            work      = malloc(n);
+            work_size = work ? n : 0;
+        }
+        return work;
+    }
+
+    const int        rank;
+    std::vector<int> cpus;
+    int              size    = 0; // threads asked for
+    int              started = 0; // threads OpenMP gave
+
+private:
+    void loop() {
+        current() = this;
+        if (!cpus.empty()) pin_to(cpus[0]);
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            cv.wait(lock, [this] { return busy || stop; });
+            if (!busy) return;
+            lock.unlock();
+            job();
+            lock.lock();
+            job  = nullptr;
+            busy = false;
+            cv.notify_all();
+        }
+    }
+
+    void * work      = nullptr;
+    size_t work_size = 0;
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::function<void()> job;
+    bool busy = false, stop = false;
+    std::thread thread;
+
+public:
+    // the team whose coordinator is the calling thread
+    static rank_team *& current() { static thread_local rank_team * t = nullptr; return t; }
+};
+
+struct rank_teams {
+    std::unique_ptr<rank_team> team[N_RANKS];
+    std::mutex run_mutex;   // one graph at a time: contexts share the CPUs
+    rank_teams() { for (int r = 0; r < N_RANKS; ++r) team[r].reset(new rank_team(r)); }
+};
+
+}
+
+static std::mutex g_teams_mutex;
+static std::weak_ptr<rank_teams> g_teams;
+
+static std::shared_ptr<rank_teams> get_teams() {
+    std::lock_guard<std::mutex> lock(g_teams_mutex);
+    auto teams = g_teams.lock();
+    if (!teams) {
+        teams   = std::make_shared<rank_teams>();
+        g_teams = teams;
+    }
+    return teams;
 }
 
 // ----------------------------------------------------------------------------------------------- rank memory
@@ -65,18 +194,32 @@ GGML_CALL static const char * rank_buffer_name(ggml_backend_buffer_t buffer) { r
 GGML_CALL static void rank_buffer_free(ggml_backend_buffer_t buffer) { ggml_numa_free(buffer->context, buffer->size); }
 GGML_CALL static void * rank_buffer_base(ggml_backend_buffer_t buffer) { return buffer->context; }
 
+// memcpy, on the whole team when a coordinator copies a large block
+static void team_copy(void * dst, const void * src, size_t size) {
+    rank_team * team = rank_team::current();
+    if (!team || team->size < 2 || size < (256u << 10)) {
+        memcpy(dst, src, size);
+        return;
+    }
+    team->parallel(team->size, [=](int ith, int nth) {
+        const size_t a = size * ith / nth / ALIGN * ALIGN;
+        const size_t b = ith == nth - 1 ? size : size * (ith + 1) / nth / ALIGN * ALIGN;
+        memcpy((char *) dst + a, (const char *) src + a, b - a);
+    });
+}
+
 GGML_CALL static void rank_buffer_memset_tensor(ggml_backend_buffer_t, ggml_tensor * t, uint8_t value, size_t offset, size_t size) {
     memset((char *) t->data + offset, value, size);
 }
 GGML_CALL static void rank_buffer_set_tensor(ggml_backend_buffer_t, ggml_tensor * t, const void * data, size_t offset, size_t size) {
-    memcpy((char *) t->data + offset, data, size);
+    team_copy((char *) t->data + offset, data, size);
 }
 GGML_CALL static void rank_buffer_get_tensor(ggml_backend_buffer_t, const ggml_tensor * t, void * data, size_t offset, size_t size) {
-    memcpy(data, (const char *) t->data + offset, size);
+    team_copy(data, (const char *) t->data + offset, size);
 }
 GGML_CALL static bool rank_buffer_cpy_tensor(ggml_backend_buffer_t, const ggml_tensor * src, ggml_tensor * dst) {
     if (ggml_backend_buffer_is_host(src->buffer) || ggml_backend_buft_numa_rank(src->buffer->buft) >= 0) {
-        memcpy(dst->data, src->data, ggml_nbytes(src));
+        team_copy(dst->data, src->data, ggml_nbytes(src));
         return true;
     }
     return false;
@@ -451,6 +594,101 @@ void ggml_numa_tp_gather(const ggml_tensor * parent, void * dst) {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------- rank backend
+
+namespace {
+struct rank_backend_context {
+    int rank = 0;
+    int n_threads = 1;
+    std::string name;
+    ggml_abort_callback abort_callback = nullptr;
+    void * abort_callback_data = nullptr;
+    std::shared_ptr<rank_teams> teams;
+};
+}
+
+GGML_CALL static const char * rank_backend_name(ggml_backend_t backend) { return ((rank_backend_context *) backend->context)->name.c_str(); }
+GGML_CALL static void rank_backend_free(ggml_backend_t backend) {
+    delete (rank_backend_context *) backend->context;
+    delete backend;
+}
+GGML_CALL static ggml_backend_buffer_type_t rank_backend_buft(ggml_backend_t backend) {
+    return ggml_backend_numa_rank_buffer_type(((rank_backend_context *) backend->context)->rank);
+}
+
+static ggml_status compute_on_team(rank_backend_context * ctx, rank_team * team, ggml_cgraph * graph) {
+    team->set_size(ctx->n_threads);
+    ggml_cplan plan = ggml_graph_plan(graph, ctx->n_threads);
+    if (plan.work_size) {
+        plan.work_data = (uint8_t *) team->work_data(plan.work_size);
+        if (!plan.work_data) return GGML_STATUS_ALLOC_FAILED;
+    }
+    plan.abort_callback      = ctx->abort_callback;
+    plan.abort_callback_data = ctx->abort_callback_data;
+    return ggml_graph_compute(graph, &plan);
+}
+
+GGML_CALL static ggml_status rank_backend_compute(ggml_backend_t backend, ggml_cgraph * graph) {
+    auto ctx  = (rank_backend_context *) backend->context;
+    auto self = rank_team::current();
+    if (self) {
+        return compute_on_team(ctx, self, graph);
+    }
+    std::lock_guard<std::mutex> lock(ctx->teams->run_mutex);
+    auto team = ctx->teams->team[ctx->rank].get();
+    ggml_status status = GGML_STATUS_SUCCESS;
+    team->submit([&] {
+        status = compute_on_team(ctx, team, graph);
+    });
+    team->wait();
+    return status;
+}
+
+GGML_CALL static bool rank_backend_supports_op(ggml_backend_t, const ggml_tensor *) { return true; }
+GGML_CALL static bool rank_backend_supports_buft(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
+    return ggml_backend_buft_numa_rank(buft) == ((rank_backend_context *) backend->context)->rank;
+}
+GGML_CALL static bool rank_backend_offload_op(ggml_backend_t, const ggml_tensor *) { return false; }
+
+static ggml_guid_t rank_backend_guid() {
+    static ggml_guid guid = { 0x4e, 0x55, 0x4d, 0x41, 0x2d, 0x54, 0x50, 0x2d, 0x72, 0x61, 0x6e, 0x6b, 0x00, 0x00, 0x00, 0x01 };
+    return &guid;
+}
+
+ggml_backend_t ggml_backend_numa_rank_init(int rank) {
+    if (!ggml_numa_tp_active() || rank < 0 || rank >= N_RANKS) return nullptr;
+    auto ctx   = new rank_backend_context;
+    ctx->rank  = rank;
+    ctx->name  = "NUMA" + std::to_string(rank);
+    ctx->teams = get_teams();
+    ggml_backend_i iface = {};
+    iface.get_name                = rank_backend_name;
+    iface.free                    = rank_backend_free;
+    iface.get_default_buffer_type = rank_backend_buft;
+    iface.graph_compute           = rank_backend_compute;
+    iface.supports_op             = rank_backend_supports_op;
+    iface.supports_buft           = rank_backend_supports_buft;
+    iface.offload_op              = rank_backend_offload_op;
+    return new ggml_backend { rank_backend_guid(), iface, ctx };
+}
+
+bool ggml_backend_is_numa_rank(ggml_backend_t backend) {
+    return backend && ggml_guid_matches(backend->guid, rank_backend_guid());
+}
+int ggml_backend_numa_rank(ggml_backend_t backend) {
+    return ggml_backend_is_numa_rank(backend) ? ((rank_backend_context *) backend->context)->rank : -1;
+}
+void ggml_backend_numa_rank_set_n_threads(ggml_backend_t backend, int n_threads) {
+    GGML_ASSERT(ggml_backend_is_numa_rank(backend) && n_threads > 0);
+    ((rank_backend_context *) backend->context)->n_threads = n_threads;
+}
+void ggml_backend_numa_rank_set_abort_callback(ggml_backend_t backend, ggml_abort_callback cb, void * data) {
+    GGML_ASSERT(ggml_backend_is_numa_rank(backend));
+    auto ctx = (rank_backend_context *) backend->context;
+    ctx->abort_callback      = cb;
+    ctx->abort_callback_data = data;
 }
 
 #endif

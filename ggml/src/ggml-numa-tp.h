@@ -48,4 +48,11 @@ GGML_API size_t ggml_numa_tp_load(const ggml_tensor * parent, const ggml_numa_tp
 // The inverse: assemble the unsplit tensor from the ranks. dst holds ggml_nbytes(parent) bytes.
 GGML_API void ggml_numa_tp_gather(const ggml_tensor * parent, void * dst);
 
+// Backend of one rank. All rank backends of a process share one worker team per node.
+GGML_API ggml_backend_t ggml_backend_numa_rank_init(int rank);
+GGML_API bool ggml_backend_is_numa_rank(ggml_backend_t backend);
+GGML_API int  ggml_backend_numa_rank(ggml_backend_t backend);
+GGML_API void ggml_backend_numa_rank_set_n_threads(ggml_backend_t backend, int n_threads); // of this rank
+GGML_API void ggml_backend_numa_rank_set_abort_callback(ggml_backend_t backend, ggml_abort_callback cb, void * data);
+
 #endif

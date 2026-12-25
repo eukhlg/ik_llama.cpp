@@ -153,6 +153,41 @@ static void test_rank_memory() {
     ggml_free(ctx);
 }
 
+static void test_teams(ggml_backend_t rank[2]) {
+    printf("worker teams\n");
+    ggml_context * ctx = ggml_init({ggml_tensor_overhead()*64 + ggml_graph_overhead()*2, nullptr, true});
+    ggml_tensor * out[2];
+    ggml_cgraph * graph[2];
+    ggml_backend_buffer_t buf[2];
+    for (int r = 0; r < 2; ++r) {
+        ggml_context * c = ggml_init({ggml_tensor_overhead()*2, nullptr, true});
+        ggml_tensor * a = ggml_new_tensor_2d(c, GGML_TYPE_F32, 256, 64);
+        ggml_tensor * b = ggml_new_tensor_2d(c, GGML_TYPE_F32, 256, 32);
+        buf[r] = ggml_backend_alloc_ctx_tensors_from_buft(c, ggml_backend_numa_rank_buffer_type(r));
+        for (int i = 0; i < 256*64; ++i) ((float *) a->data)[i] = 1 + r;
+        for (int i = 0; i < 256*32; ++i) ((float *) b->data)[i] = 0.5f;
+        ggml_context * g = ggml_init({ggml_tensor_overhead()*2 + ggml_graph_overhead(), nullptr, true});
+        out[r]   = ggml_mul_mat(g, a, b);
+        graph[r] = ggml_new_graph(g);
+        ggml_build_forward_expand(graph[r], out[r]);
+        ggml_backend_buffer_t res = ggml_backend_alloc_ctx_tensors_from_buft(g, ggml_backend_numa_rank_buffer_type(r));
+        assert(buf[r] && res);
+    }
+    for (int n_threads : {1, 3, 2}) {
+        for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_n_threads(rank[r], n_threads);
+        for (int r = 0; r < 2; ++r) assert(ggml_backend_graph_compute(rank[r], graph[r]) == GGML_STATUS_SUCCESS);
+        for (int r = 0; r < 2; ++r) {
+            for (int i = 0; i < 64*32; ++i) assert(((float *) out[r]->data)[i] == 128.f*(1 + r));
+        }
+    }
+    // a rank that is told to stop does so without leaving its team in a bad state
+    ggml_backend_numa_rank_set_abort_callback(rank[1], [](void *) { return true; }, nullptr);
+    assert(ggml_backend_graph_compute(rank[1], graph[1]) == GGML_STATUS_ABORTED);
+    ggml_backend_numa_rank_set_abort_callback(rank[1], nullptr, nullptr);
+    assert(ggml_backend_graph_compute(rank[1], graph[1]) == GGML_STATUS_SUCCESS);
+    ggml_free(ctx);
+}
+
 int main() {
     ggml_free(ggml_init({0, nullptr, false}));
     test_cuts();
@@ -163,6 +198,11 @@ int main() {
         return 77;
     }
     test_rank_memory();
+    ggml_backend_t rank[2] = { ggml_backend_numa_rank_init(0), ggml_backend_numa_rank_init(1) };
+    assert(rank[0] && rank[1] && ggml_backend_numa_rank(rank[1]) == 1);
+    test_teams(rank);
+    ggml_backend_free(rank[0]);
+    ggml_backend_free(rank[1]);
     printf("test-numa-tp: ok\n");
     return 0;
 }
