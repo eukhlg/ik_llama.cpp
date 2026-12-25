@@ -219,6 +219,7 @@ if (GGML_NUMA_SHARD AND GGML_OPENMP AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     llama_build_and_test(test-numa-tp.cpp)
     target_include_directories(test-numa-tp PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
     set_tests_properties(test-numa-tp PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "OMP_DYNAMIC=FALSE")
+    llama_build(test-numa-tp-model.cpp) # needs a model file, see the usage in the source
 endif()
 if (GGML_NUMA_SHARD AND GGML_IQK_MUL_MAT AND GGML_EXPERT_CHUNKING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     llama_build_and_test(test-numa-barrier.cpp)

@@ -557,6 +557,16 @@ static ggml_backend_buffer_t llama_alloc_ctx_tensors(ggml_context * ctx, ggml_ba
     return ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
 }
 
+// Architectures checked with --numa tp. Split mode 'graph' covers more of them.
+static bool llama_numa_tp_supports_arch(llm_arch arch) {
+    switch (arch) {
+        case LLM_ARCH_QWEN3:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // --numa tp: the weights stored on the ranks, except views and tensors other weights are views of
 static std::vector<ggml_tensor *> llama_numa_tp_weights([[maybe_unused]] const llama_model & model) {
     std::vector<ggml_tensor *> weights;
@@ -5408,6 +5418,10 @@ static bool llm_load_tensors(
         }
     }
 
+    if (model.numa_tp && (split_mode != LLAMA_SPLIT_MODE_GRAPH || !llama_numa_tp_supports_arch(model.arch))) {
+        throw std::runtime_error(format("--numa tp does not support architecture %s", llama_model_arch_name(model.arch)));
+    }
+
     if (iqk_has_fancy_simd()) {
         LLAMA_LOG_INFO("======================================= HAVE_FANCY_SIMD is defined\n");
     } else {
@@ -6387,6 +6401,14 @@ static bool llm_load_tensors(
 static int llama_model_load(const std::string & fname, llama_model & model, llama_model_params & params) {
     try {
 #ifdef GGML_NUMA_SHARD
+        if (model.numa_tp) {
+            // the ranks take the place of the GPUs in split mode 'graph'
+            params.split_mode   = LLAMA_SPLIT_MODE_GRAPH;
+            params.n_gpu_layers = 999;
+            params.main_gpu     = 0;
+            params.use_mmap     = false;
+            params.tensor_split = nullptr; // equal ranks
+        }
         // Direct NUMA placement needs anonymous weight pages.
         if (params.use_mmap && ggml_numa_shard_active()) {
             LLAMA_LOG_INFO("%s: NUMA shard: using --no-mmap\n", __func__);
@@ -10510,6 +10532,9 @@ struct llama_model * llama_model_load_from_file(
             return true;
         };
     }
+#ifdef GGML_NUMA_SHARD
+    model->numa_tp = ggml_numa_tp_active();
+#endif
     model->set_tensor_overrides(params);
     // model->devices hold device indices that are used to offload
     // use model->devices to determine offload device
@@ -11583,6 +11608,16 @@ struct llama_context * llama_init_from_model(
                 return nullptr;
             }
 
+#ifdef GGML_NUMA_SHARD
+            if (model->numa_tp) {
+                if (const ggml_tensor * node = ggml_numa_tp_find_unsupported(gf)) {
+                    LLAMA_LOG_ERROR("%s: --numa tp does not support this model: %s (%s) has no partitioned path\n",
+                            __func__, ggml_get_name(node), ggml_op_name(node->op));
+                    llama_free(ctx);
+                    return nullptr;
+                }
+            }
+#endif
             // initialize scheduler with the worst-case graph
             bool gf_success = ggml_backend_sched_reserve(ctx->sched, gf);
             if (!gf_success)
