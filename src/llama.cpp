@@ -561,6 +561,7 @@ static ggml_backend_buffer_t llama_alloc_ctx_tensors(ggml_context * ctx, ggml_ba
 static bool llama_numa_tp_supports_arch(llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_QWEN3:
+        case LLM_ARCH_QWEN3MOE:
             return true;
         default:
             return false;

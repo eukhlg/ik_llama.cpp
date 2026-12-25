@@ -3740,7 +3740,7 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                                         "  - shard: split the large weights by rows between two NUMA nodes, each node computing its own\n"
                                                                         "           rows from local memory; small weights and the KV cache are copied to both. implies --no-mmap\n"
                                                                         "  - tp: tensor parallel over two NUMA nodes (experimental): each node has its own weights, KV cache\n"
-                                                                        "        and half of the threads. needs -fa; Qwen3 only\n"
+                                                                        "        and half of the threads. needs -fa; Qwen3 and Qwen3-MoE only\n"
 #endif
                                                                         "if run without this previously, it is recommended to drop the system page cache before using this\n"
                                                                         "see https://github.com/ggerganov/llama.cpp/issues/1437" });
