@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
+#include "ggml-numa-tp.h"
 #include "ggml.h"
 #include <memory>
 #include "ggml-backend.h"
@@ -1899,6 +1900,26 @@ bool llama_model_loader::load_all_data(
             load_nvfp4_tensor(cur, buffer_size, *weight, *file, read_bufs[thread_idx], model, load_mutex, check_tensors);
             return n_size;
         }
+
+#ifdef GGML_NUMA_SHARD
+        // --numa tp: read only what each rank keeps. Parallel.
+        if (ggml_backend_buffer_is_numa_split(cur->buffer)) {
+            ggml_numa_tp_load(cur, [&](void * dst, size_t offset, size_t size) {
+                file->seek(weight->offs + offset, SEEK_SET);
+                file->read_raw(dst, size);
+            });
+            if (check_tensors) {
+                auto split = (const ggml_split_tensor_t *) cur->extra;
+                for (int r = 0; r < split->n_device; ++r) {
+                    const ggml_tensor * t = split->splits[r];
+                    if (t && !ggml_validate_row_data(t->type, t->data, ggml_nbytes(t))) {
+                        throw std::runtime_error(format("tensor '%s' has invalid data", ggml_get_name(t)));
+                    }
+                }
+            }
+            return n_size;
+        }
+#endif
 
 #if defined(__linux__)
         // Large tensors in their own host buffer (e.g. pinned CUDA_Host experts): read them with O_DIRECT

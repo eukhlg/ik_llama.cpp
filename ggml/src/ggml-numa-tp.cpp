@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -171,6 +172,20 @@ GGML_CALL static void split_buffer_free(ggml_backend_buffer_t buffer) {
 // parents have no storage: the address only satisfies the allocator and is never read
 GGML_CALL static void * split_buffer_base(ggml_backend_buffer_t) { return (void *) 0x1000; }
 
+GGML_CALL static void split_buffer_set_tensor(ggml_backend_buffer_t, ggml_tensor * t, const void * data, size_t offset, size_t size) {
+    GGML_ASSERT(offset == 0 && size == ggml_nbytes(t) && "partitioned tensors are set as a whole");
+    ggml_numa_tp_load(t, [data](void * dst, size_t o, size_t n) { memcpy(dst, (const char *) data + o, n); });
+}
+GGML_CALL static void split_buffer_get_tensor(ggml_backend_buffer_t, const ggml_tensor * t, void * data, size_t offset, size_t size) {
+    if (offset == 0 && size == ggml_nbytes(t)) {
+        ggml_numa_tp_gather(t, data);
+        return;
+    }
+    std::vector<char> all(ggml_nbytes(t));
+    GGML_ASSERT(offset + size <= all.size());
+    ggml_numa_tp_gather(t, all.data());
+    memcpy(data, all.data() + offset, size);
+}
 GGML_CALL static void split_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     for (auto b : ((split_buffer_context *) buffer->context)->rank) if (b) ggml_backend_buffer_clear(b, value);
 }
@@ -181,8 +196,8 @@ static ggml_backend_buffer_i split_buffer_i = {
     /* .get_base      = */ split_buffer_base,
     /* .init_tensor   = */ nullptr,
     /* .memset_tensor = */ nullptr,
-    /* .set_tensor    = */ nullptr,
-    /* .get_tensor    = */ nullptr,
+    /* .set_tensor    = */ split_buffer_set_tensor,
+    /* .get_tensor    = */ split_buffer_get_tensor,
     /* .cpy_tensor    = */ nullptr,
     /* .clear         = */ split_buffer_clear,
     /* .reset         = */ nullptr,
@@ -287,6 +302,111 @@ ggml_backend_buffer_t ggml_backend_numa_split_alloc_ctx_tensors(ggml_context * c
         }
     }
     return buffer;
+}
+
+// -------------------------------------------------------------------------------- cutting and joining tensors
+
+namespace {
+struct cut {                      // one piece of a row or of a slab
+    int     rank;
+    int64_t src, dst, n;          // elements (dim 0), rows (dim 1) or slabs (dim 2)
+};
+}
+
+// types whose data mixes 4, 8 or 16 consecutive rows
+static bool is_interleaved(ggml_type type) {
+    const std::string name = ggml_type_name(type);
+    const size_t pos = name.rfind("_r");
+    return pos != std::string::npos && pos + 2 < name.size() && name.find_first_not_of("0123456789", pos + 2) == std::string::npos;
+}
+
+// The pieces of the split dimension, in source order per rank. Checked: they cover it once and match the ranks.
+static std::vector<cut> make_cuts(const ggml_tensor * parent) {
+    auto fail = [parent](const char * why) {
+        return std::runtime_error(std::string("NUMA TP: cannot split ") + parent->name + " (" + ggml_type_name(parent->type) + "): " + why);
+    };
+    auto s = (const ggml_split_tensor_t *) parent->extra;
+    if (!s || s->n_device != N_RANKS) throw fail("no partition for two ranks");
+    const int dim = s->split_dim;
+    if (dim > 2 || parent->ne[3] != 1) throw fail("unsupported split dimension");
+    if (!ggml_is_contiguous(parent)) throw fail("not contiguous");
+    if (is_interleaved(parent->type)) throw fail("its rows are interleaved, use a file with the plain type");
+    if (dim == 0) throw fail("slices of a row are not supported");
+
+    std::vector<cut> cuts;
+    int64_t next = 0;
+    for (int r = 0; r < N_RANKS; ++r) {
+        const ggml_tensor * t = s->splits[r];
+        if (!t) continue;
+        if (t->type != parent->type) throw fail("the rank tensor has another type");
+        for (int d = 0; d < 3; ++d) {
+            if (d != dim && t->ne[d] != parent->ne[d]) throw fail("the rank tensor has another shape");
+        }
+        if (dim < 0) {
+            cuts.push_back({r, 0, 0, 1});
+            continue;
+        }
+        cuts.push_back({r, next, 0, t->ne[dim]});
+        next += t->ne[dim];
+    }
+    if (dim < 0) return cuts;
+
+    std::vector<cut> sorted = cuts;
+    std::sort(sorted.begin(), sorted.end(), [](const cut & a, const cut & b) { return a.src < b.src; });
+    int64_t end = 0;
+    for (auto & c : sorted) {
+        if (c.src != end || c.n <= 0) throw fail("the ranks do not cover the tensor exactly once");
+        end += c.n;
+    }
+    if (end != parent->ne[dim]) throw fail("the ranks do not cover the tensor exactly once");
+    return cuts;
+}
+
+void ggml_numa_tp_load(const ggml_tensor * parent, const ggml_numa_tp_read & read) {
+    const auto cuts = make_cuts(parent);
+    auto s = (const ggml_split_tensor_t *) parent->extra;
+    const size_t row = parent->nb[1];
+
+    if (s->split_dim < 0) {
+        // both ranks get their own copy, read once
+        const void * first = nullptr;
+        for (auto & c : cuts) {
+            void * dst = s->splits[c.rank]->data;
+            if (first) memcpy(dst, first, ggml_nbytes(parent)); else read(dst, 0, ggml_nbytes(parent));
+            first = dst;
+        }
+        return;
+    }
+    if (s->split_dim == 2) {
+        for (auto & c : cuts) read((char *) s->splits[c.rank]->data + c.dst*parent->nb[2], c.src*parent->nb[2], c.n*parent->nb[2]);
+        return;
+    }
+    for (int64_t i2 = 0; i2 < parent->ne[2]; ++i2) {
+        for (auto & c : cuts) {
+            const ggml_tensor * t = s->splits[c.rank];
+            read((char *) t->data + i2*t->nb[2] + c.dst*row, i2*parent->nb[2] + c.src*row, c.n*row);
+        }
+    }
+}
+
+void ggml_numa_tp_gather(const ggml_tensor * parent, void * dst) {
+    const auto cuts = make_cuts(parent);
+    auto s = (const ggml_split_tensor_t *) parent->extra;
+    const size_t row = parent->nb[1];
+    if (s->split_dim < 0) {
+        memcpy(dst, s->splits[cuts.front().rank]->data, ggml_nbytes(parent));
+        return;
+    }
+    for (auto & c : cuts) {
+        const ggml_tensor * t = s->splits[c.rank];
+        if (s->split_dim == 2) {
+            memcpy((char *) dst + c.src*parent->nb[2], (const char *) t->data + c.dst*parent->nb[2], c.n*parent->nb[2]);
+        } else {
+            for (int64_t i2 = 0; i2 < parent->ne[2]; ++i2) {
+                memcpy((char *) dst + i2*parent->nb[2] + c.src*row, (const char *) t->data + i2*t->nb[2] + c.dst*row, c.n*row);
+            }
+        }
+    }
 }
 
 #endif

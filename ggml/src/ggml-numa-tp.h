@@ -18,6 +18,8 @@
 #include "ggml-backend.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 
 #define GGML_NUMA_TP_RANKS 2
 
@@ -37,5 +39,12 @@ GGML_API bool ggml_backend_buffer_is_numa_split(ggml_backend_buffer_t buffer);
 GGML_API ggml_backend_buffer_t ggml_backend_numa_split_alloc_ctx_tensors(ggml_context * ctx);
 // bytes the ranks need for the partitioned tensors of ctx; false (with a message) if a tensor has no partition
 GGML_API bool ggml_backend_numa_split_plan(const ggml_context * ctx, size_t size[GGML_NUMA_TP_RANKS]);
+
+// Read the partitions of `parent` from its source: read(dst, offset, size) reads bytes of the unsplit tensor.
+// Rows go straight to their rank. Throws for layouts that cannot be cut.
+using ggml_numa_tp_read = std::function<void(void * dst, size_t offset, size_t size)>;
+GGML_API void ggml_numa_tp_load(const ggml_tensor * parent, const ggml_numa_tp_read & read);
+// The inverse: assemble the unsplit tensor from the ranks. dst holds ggml_nbytes(parent) bytes.
+GGML_API void ggml_numa_tp_gather(const ggml_tensor * parent, void * dst);
 
 #endif

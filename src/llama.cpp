@@ -557,6 +557,36 @@ static ggml_backend_buffer_t llama_alloc_ctx_tensors(ggml_context * ctx, ggml_ba
     return ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
 }
 
+// --numa tp: the weights stored on the ranks, except views and tensors other weights are views of
+static std::vector<ggml_tensor *> llama_numa_tp_weights([[maybe_unused]] const llama_model & model) {
+    std::vector<ggml_tensor *> weights;
+#ifdef GGML_NUMA_SHARD
+    if (!model.numa_tp) return weights;
+    std::unordered_set<const ggml_tensor *> viewed;
+    for (auto & it : model.tensors_by_name) {
+        const ggml_tensor * t = it.second;
+        if (t->view_src) viewed.insert(t->view_src);
+        auto split = (const ggml_split_tensor_t *) t->extra;
+        for (int i = 0; split && i < split->n_device; ++i) {
+            if (split->splits[i] && split->splits[i]->view_src) viewed.insert(split->splits[i]->view_src);
+        }
+    }
+    std::unordered_set<ggml_tensor *> seen;
+    auto add = [&](ggml_tensor * t) {
+        if (t && t->buffer && !t->view_src && !viewed.count(t) && seen.insert(t).second &&
+            ggml_backend_buft_numa_rank(ggml_backend_buffer_get_type(t->buffer)) >= 0) {
+            weights.push_back(t);
+        }
+    };
+    for (auto & it : model.tensors_by_name) {
+        add(it.second);
+        auto split = (const ggml_split_tensor_t *) it.second->extra;
+        for (int i = 0; split && i < split->n_device; ++i) add(split->splits[i]);
+    }
+#endif
+    return weights;
+}
+
 int llama_model::device_count() const {
     return llama_get_device_count(*this);
 }
@@ -6238,6 +6268,9 @@ static bool llm_load_tensors(
         return keep_ple_mapping && llama_mapping_for_data(model.mappings, t->data);
     };
 
+    // Weights of the CPU ranks. A rank converts the rows it holds, so this has to follow the partitioning.
+    const std::vector<ggml_tensor *> rank_tensors = dry_run ? std::vector<ggml_tensor *>() : llama_numa_tp_weights(model);
+
     if (!ml.use_mmap || keep_ple_mapping) {
         int n_modified = 0;
         for (auto& it : model.tensors_by_name) {
@@ -6248,6 +6281,9 @@ static bool llm_load_tensors(
                 if (iqk_modify_tensor(it.second)) ++n_modified;
             }
         }
+        for (auto t : rank_tensors) {
+            if (iqk_modify_tensor(t)) ++n_modified;
+        }
         if (n_modified > 0) LLAMA_LOG_INFO("============ Modified %d tensors\n", n_modified);
     }
 
@@ -6257,6 +6293,9 @@ static bool llm_load_tensors(
             if (ggml_backend_buffer_is_host(it.second->buffer)) {
                 if (!iqk_validate_tensor(it.second)) ++nbad;
             }
+        }
+        for (auto t : rank_tensors) {
+            if (!iqk_validate_tensor(t)) ++nbad;
         }
         if (nbad > 0) {
             LLAMA_LOG_ERROR("Found %d bad tensors in model\n", nbad);
