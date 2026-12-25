@@ -10921,6 +10921,11 @@ struct llama_context * llama_init_from_model(
     // The DSA lightning indexer is built only in the layer-mode (non-TP) attention path. Under
     // -sm graph / -sm attn the model runs the tensor-parallel attention path, which has no indexer,
     // so --dsa would silently run dense MLA. Warn instead of degrading silently.
+    if (model->numa_tp && !cparams.flash_attn) {
+        LLAMA_LOG_ERROR("%s: --numa tp needs flash attention\n", __func__); // the partitioned attention has no other path
+        llama_free(ctx);
+        return nullptr;
+    }
     if (cparams.dsa && model->arch != LLM_ARCH_MINIMAX_M3 && model->split_mode == LLAMA_SPLIT_MODE_GRAPH) {
         LLAMA_LOG_WARN("%s: --dsa is not active under -sm graph/attn (tensor-parallel attention has no indexer); running dense MLA\n", __func__);
     }
