@@ -929,9 +929,9 @@ static const char * reduce_error(const ggml_tensor * node, bool allocated) {
 
 // The last node that writes to the memory of a partial result before the sum has to be the one that computes it.
 static const char * partial_error(const ggml_numa_tp_segment * segments, int i_sum, const ggml_tensor * part) {
-    for (int i = i_sum - 1; i >= 0; --i) {
+    for (int i = i_sum; i >= 0; --i) {
         const ggml_cgraph * graph = segments[i].graph;
-        for (int j = graph->n_nodes - 1; j >= 0; --j) {
+        for (int j = i == i_sum ? -1 : graph->n_nodes - 1; j >= 0; --j) {
             const ggml_tensor * node = graph->nodes[j];
             switch (node->op) {
                 case GGML_OP_NONE: case GGML_OP_VIEW: case GGML_OP_RESHAPE: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE:
@@ -947,20 +947,63 @@ static const char * partial_error(const ggml_numa_tp_segment * segments, int i_s
             const bool same = root_of(node) == root || (node->op == GGML_OP_REDUCE && (root_of(node->src[0]) == root || root_of(node->src[1]) == root));
             return same ? nullptr : "a partial result is overwritten before the sum";
         }
+        for (auto copy : segments[i].inputs) {
+            if (copy && copy->data && overlaps(copy, part)) return "a partial result is overwritten by a copy before the sum";
+        }
     }
     return "a partial result is never computed";
 }
 
+static bool is_no_op(const ggml_tensor * node) {
+    return node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+           node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE;
+}
+
+namespace {
+// A sum writes its result to the memory of both partial results. This lasts until something else is written there.
+struct live_sum {
+    const ggml_tensor * node;
+    const char * begin[N_RANKS], * end[N_RANKS];
+    bool intact[N_RANKS] = {true, true};
+
+    explicit live_sum(const ggml_tensor * sum) : node(sum) {
+        for (int r = 0; r < N_RANKS; ++r) {
+            begin[r] = (const char *) sum->src[r]->data;
+            end[r]   = begin[r] + ggml_nbytes(sum->src[r]);
+        }
+    }
+};
+
+// memory of a tensor, its size is computed when it is needed
+struct extent {
+    const ggml_tensor * t;
+    size_t size = 0;
+    bool overlaps(const char * begin, const char * end) {
+        const char * data = (const char *) t->data;
+        if (data >= end) return false;
+        if (data >= begin) return true;
+        if (size == 0) size = ggml_nbytes(t);
+        return data + size > begin;
+    }
+};
+}
+
+// t is the sum, a partial result of it (which holds the sum by now) or a view of one of them
+static bool names_sum(const ggml_tensor * t, const ggml_tensor * sum) {
+    for (; t; t = t->view_src) {
+        if (t == sum || t == sum->src[0] || t == sum->src[1]) return true;
+    }
+    return false;
+}
+
 // FAKE_CPY claims that dst already holds src: they share memory, or a sum has written the same result to both.
-static bool fake_cpy_is_alias(const ggml_numa_tp_segment * segments, int i_segment, const ggml_tensor * node) {
+static bool fake_cpy_is_alias(const std::vector<live_sum> & sums, const ggml_tensor * node) {
     const ggml_tensor * dst = node->src[0], * src = node->src[1];
     if (!dst || !src || node->type != src->type || dst->type != src->type || ggml_nbytes(dst) != ggml_nbytes(src) || node->data != dst->data) return false;
     if (dst->data == src->data) return true;
-    for (int i = i_segment; i >= 0; --i) {
-        const ggml_tensor * sum = segments[i].graph->n_nodes > 0 ? segments[i].graph->nodes[0] : nullptr;
-        if (!sum || !ggml_numa_tp_is_reduce(sum)) continue;
-        const void * a = sum->src[0]->data, * b = sum->src[1]->data;
-        if ((dst->data == a && src->data == b) || (dst->data == b && src->data == a)) return true;
+    for (const auto & s : sums) {
+        const void * a = s.node->src[0]->data, * b = s.node->src[1]->data;
+        if (s.intact[0] && s.intact[1] && ((dst->data == a && src->data == b) || (dst->data == b && src->data == a))) return true;
     }
     return false;
 }
@@ -970,20 +1013,51 @@ bool ggml_numa_tp_validate(const ggml_numa_tp_segment * segments, int n_segments
         fprintf(stderr, "NUMA TP: cannot compute %s (%s): %s\n", node->name, ggml_op_name(node->op), why);
         return false;
     };
+    std::vector<live_sum> sums; // few: the allocator soon uses their memory again
+    auto written = [&sums](const ggml_tensor * t) {
+        extent memory{t};
+        for (size_t i = 0; i < sums.size();) {
+            for (int r = 0; r < N_RANKS; ++r) sums[i].intact[r] = sums[i].intact[r] && !memory.overlaps(sums[i].begin[r], sums[i].end[r]);
+            if (sums[i].intact[0] || sums[i].intact[1]) { ++i; continue; }
+            sums[i] = sums.back();
+            sums.pop_back();
+        }
+    };
     for (int i = 0; i < n_segments; ++i) {
         const ggml_cgraph * graph = segments[i].graph;
         if (auto node = ggml_numa_tp_find_unsupported(graph)) return fail(node, "it uses a partitioned tensor as a whole");
+        for (auto copy : segments[i].inputs) if (allocated && copy && copy->data) written(copy);
         for (int j = 0; j < graph->n_nodes; ++j) {
             const ggml_tensor * node = graph->nodes[j];
             if (ggml_numa_tp_is_reduce(node)) {
                 if (j > 0) return fail(node, "a sum has to be the first node of its split");
                 if (auto why = reduce_error(node, allocated)) return fail(node, why);
-                for (int r = 0; allocated && !ggml_is_empty(node) && r < N_RANKS; ++r) {
+                if (!allocated || ggml_is_empty(node)) continue;
+                for (int r = 0; r < N_RANKS; ++r) {
                     if (auto why = partial_error(segments, i, node->src[r])) return fail(node, why);
                 }
-            } else if (node->op == GGML_OP_FAKE_CPY && allocated && !fake_cpy_is_alias(segments, i, node)) {
-                return fail(node, "its destination does not hold the source");
+                for (int r = 0; r < N_RANKS; ++r) written(node->src[r]);
+                sums.emplace_back(node);
+                continue;
             }
+            if (!allocated || is_no_op(node) || node->op == GGML_OP_REDUCE || ggml_is_empty(node)) continue;
+            if (node->op == GGML_OP_FAKE_CPY) {
+                if (!fake_cpy_is_alias(sums, node)) return fail(node, "its destination does not hold the source");
+                continue;
+            }
+            // Whoever names the memory of a partial result by another tensor wants what was there before the sum.
+            for (auto src : node->src) {
+                if (!src || !src->data) continue;
+                extent memory{src};
+                for (const auto & s : sums) {
+                    for (int r = 0; r < N_RANKS; ++r) {
+                        if (s.intact[r] && memory.overlaps(s.begin[r], s.end[r]) && !names_sum(src, s.node)) {
+                            return fail(node, "it needs a value that a sum has replaced");
+                        }
+                    }
+                }
+            }
+            if (node->data) written(node);
         }
     }
     return true;

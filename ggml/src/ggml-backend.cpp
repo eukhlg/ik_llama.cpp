@@ -2462,7 +2462,11 @@ static bool ggml_backend_sched_is_numa_tp(ggml_backend_sched_t sched) {
 static std::vector<ggml_numa_tp_segment> ggml_backend_sched_numa_tp_segments(ggml_backend_sched_t sched) {
     std::vector<ggml_numa_tp_segment> segments(sched->n_splits);
     for (int i = 0; i < sched->n_splits; ++i) {
-        segments[i] = { &sched->splits[i].graph, sched->splits[i].backend_id };
+        const auto & split = sched->splits[i];
+        segments[i] = { &split.graph, split.backend_id };
+        for (int j = 0; j < split.n_inputs; ++j) {
+            segments[i].inputs.push_back(tensor_copy(split.inputs[j], split.backend_id, sched->cur_copy));
+        }
     }
     return segments;
 }

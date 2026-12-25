@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <vector>
 
 #define GGML_NUMA_TP_RANKS 2
 
@@ -78,6 +79,7 @@ GGML_API const ggml_tensor * ggml_numa_tp_find_unsupported(const ggml_cgraph * g
 struct ggml_numa_tp_segment {
     const ggml_cgraph * graph;
     int rank;
+    std::vector<const ggml_tensor *> inputs = {}; // copies made on this rank before the split starts, also before its sum
 };
 // Check everything the executor relies on, before it starts: the ranks, types, shapes, memory and lifetime of the
 // partial results of every sum, and the aliases made by FAKE_CPY. Addresses are only checked if `allocated`.

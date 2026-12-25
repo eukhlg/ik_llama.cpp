@@ -508,7 +508,7 @@ static void test_validate() {
     set(graph[0], {part[0], other});
     set(graph[1], {part[1]});
     set(graph[2], {sum});
-    const ggml_numa_tp_segment segments[3] = {{graph[0], 0}, {graph[1], 1}, {graph[2], 1}};
+    ggml_numa_tp_segment segments[3] = {{graph[0], 0}, {graph[1], 1}, {graph[2], 1}};
     auto ok = [&](bool allocated = true) { return ggml_numa_tp_validate(segments, 3, allocated); };
     assert(ok() && ok(false));
 
@@ -531,6 +531,34 @@ static void test_validate() {
     alias->buffer = part[0]->buffer; alias->data = part[0]->data;
     set(graph[2], {sum, alias});         assert(ok());
     alias->src[1] = x[1];                assert(!ok());
+    alias->src[1] = part[1];
+
+    // the memory of an operand is used again between the sum and the copy
+    ggml_tensor * after = place(ggml_sqr(ctx, x[0]), 0, 1024 + 128);
+    set(graph[2], {sum, after, alias});  assert(!ok());
+    place(after, 0, 2048);               assert(ok());
+    ggml_tensor * after1 = place(ggml_sqr(ctx, x[1]), 1, 1024);
+    set(graph[2], {sum, after1, alias}); assert(!ok());
+    set(graph[2], {sum, alias, after1}); assert(ok());
+
+    // later nodes see the sum through a partial result, a view of it or the sum itself, not through its older names
+    ggml_tensor * older = place(ggml_sqr(ctx, x[0]), 0, 1024);
+    ggml_tensor * view = ggml_view_1d(ctx, part[0], 32, 64);
+    view->buffer = buf[0]; view->data = (char *) part[0]->data + 64;
+    for (auto [source, allowed] : { std::pair<ggml_tensor *, bool>{part[0], true}, {view, true}, {sum, true}, {older, false} }) {
+        ggml_tensor * reader = place(ggml_sqr(ctx, source), 0, 3072);
+        set(graph[2], {sum, reader});    assert(ok() == allowed);
+        // once other data is there, its name is right again
+        set(graph[2], {sum, older, reader}); assert(ok());
+    }
+
+    // copies of split inputs are written before the sum
+    ggml_tensor * copy = place(ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 64), 0, 2048);
+    segments[2].inputs = {copy};
+    set(graph[2], {sum, alias});         assert(ok());
+    place(copy, 0, 1024 + 128);          assert(!ok());
+    segments[0].inputs = {copy};
+    segments[2].inputs = {};             assert(ok()); // before the partial result is computed
     for (int r = 0; r < 2; ++r) ggml_backend_buffer_free(buf[r]);
     ggml_free(ctx);
 }
