@@ -51,6 +51,16 @@ static inline void cpu_relax() {
 
 // ---------------------------------------------------------------------------------------------- worker teams
 
+bool ggml_numa_tp_check_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_NUMA_TP_CHECK"); return e && atoi(e) != 0; }();
+    return on;
+}
+
+bool ggml_numa_tp_stats_enabled() {
+    static const bool on = [] { const char * e = getenv("GGML_NUMA_TP_STATS"); return e && atoi(e) != 0; }();
+    return on || ggml_numa_tp_check_enabled();
+}
+
 namespace {
 
 // One coordinator thread per rank. It is worker 0 of its team and stays pinned like the rest of the team, so
@@ -113,6 +123,11 @@ struct rank_team {
         parallel(n, [this](int ith, int nth) { if (ith == 0) started = nth; });
         if (started != n) fprintf(stderr, "NUMA TP: rank %d runs %d threads instead of %d\n", rank, started, n);
         size = n;
+        if (!ggml_numa_tp_stats_enabled()) return;
+        const int n_test = 200;
+        const int64_t t = ggml_time_us();
+        for (int i = 0; i < n_test; ++i) parallel(n, [](int, int) {});
+        region_us = n > 1 ? (double) (ggml_time_us() - t)/n_test : 0.0;
     }
 
     void * work_data(size_t n) {
@@ -129,6 +144,10 @@ struct rank_team {
     int             n_cpus  = 0;
     int             size    = 0; // threads asked for
     int             started = 0; // threads OpenMP gave
+
+    // GGML_NUMA_TP_STATS=1
+    int64_t t_plan_us = 0, n_regions = 0;
+    double  region_us = 0; // an empty parallel region of the current size
 
 private:
     void loop() {
@@ -198,35 +217,72 @@ static std::shared_ptr<rank_teams> get_teams() {
     return teams;
 }
 
-bool ggml_numa_tp_check_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_NUMA_TP_CHECK"); return e && atoi(e) != 0; }();
-    return on;
-}
-
-bool ggml_numa_tp_stats_enabled() {
-    static const bool on = [] { const char * e = getenv("GGML_NUMA_TP_STATS"); return e && atoi(e) != 0; }();
-    return on || ggml_numa_tp_check_enabled();
-}
-
-ggml_numa_tp_stats & ggml_numa_tp_stats_get() {
-    static ggml_numa_tp_stats stats;
-    return stats;
-}
-
-void ggml_numa_tp_stats_print() {
-    auto & s = ggml_numa_tp_stats_get();
-    if (!s.graphs) return;
-    const double g = s.graphs;
-    fprintf(stderr, "NUMA TP: %lld graphs, %.3f ms each; per graph %.1f segments, %.1f sums (%.1f KiB), %.1f copies (%.1f KiB)\n",
-            (long long) s.graphs, s.t_total_us/g/1000, s.segments/g, s.reduces/g, s.reduce_bytes/g/1024, s.copies/g, s.copy_bytes/g/1024);
+static void print_phase(const char * name, const ggml_numa_tp_phase_stats & p, const ggml_numa_tp_stats & s) {
+    const double g = 1000.0*p.graphs;
+    fprintf(stderr, "NUMA TP: %s: %lld graphs, %.2f tokens each, %.3f ms each; per graph %.1f segments, %.1f sums (%.1f KiB), %.1f copies (%.1f KiB)\n",
+            name, (long long) p.graphs, (double) p.tokens/p.graphs, p.t_total_us/g, (double) p.segments/p.graphs, (double) p.reduces/p.graphs,
+            p.reduce_bytes/1024.0/p.graphs, (double) p.copies/p.graphs, p.copy_bytes/1024.0/p.graphs);
+    if (p.tokens != p.graphs) {
+        fprintf(stderr, "NUMA TP:   graphs by number of tokens:");
+        for (int i = 1; i < 9; ++i) if (p.width[i]) fprintf(stderr, " %d: %lld", i, (long long) p.width[i]);
+        if (p.width[0]) fprintf(stderr, " more: %lld", (long long) p.width[0]);
+        fprintf(stderr, "\n");
+    }
+    if (p.builds) {
+        fprintf(stderr, "NUMA TP:   not in the time above: %lld graphs built, %.3f ms each, %.3f ms per evaluated graph\n",
+                (long long) p.builds, p.t_build_us/1000.0/p.builds, p.t_build_us/g);
+    }
     for (int r = 0; r < N_RANKS; ++r) {
-        fprintf(stderr, "NUMA TP: rank %d (node %d, %d threads): compute %.3f ms, sum %.3f ms, wait for the other rank %.3f ms per graph\n",
-                r, ggml_numa_node_id(r), s.n_threads[r], s.t_compute_us[r]/g/1000, s.t_reduce_us[r]/g/1000, s.t_wait_us[r]/g/1000);
+        const auto & t = p.rank[r];
+        const int64_t known = t.start + t.layers + t.head + t.plan + t.reduce + t.copy + t.arrive + t.leave + t.tail;
+        fprintf(stderr, "NUMA TP:   rank %d: layers %.3f, output %.3f, plan %.3f, sum %.3f, copy %.3f, wait to start %.3f, for the other rank %.3f + %.3f, "
+                "at the end %.3f, rest %.3f ms; %.1f parallel regions (about %.3f ms, inside layers and output)\n",
+                r, t.layers/g, t.head/g, t.plan/g, t.reduce/g, t.copy/g, t.start/g, t.arrive/g, t.leave/g, t.tail/g, (p.t_total_us - known)/g,
+                (double) t.teams/p.graphs, t.teams*s.region_us[r]/g);
+    }
+}
+
+void ggml_numa_tp_stats_print(ggml_backend_t rank0) {
+    static const char * names[GGML_NUMA_TP_N_PHASES] = { "prefill", "decode", "verification", "replay", "MTP warmup", "MTP update", "MTP draft", "other" };
+    auto & s = ggml_numa_tp_stats_get(rank0);
+    bool any = false;
+    for (int i = 0; i < GGML_NUMA_TP_N_PHASES; ++i) {
+        if (!s.phase[i].graphs) continue;
+        any = true;
+        print_phase(names[i], s.phase[i], s);
+    }
+    if (!any) return;
+    for (int r = 0; r < N_RANKS; ++r) {
+        fprintf(stderr, "NUMA TP: rank %d: node %d, %d threads, empty parallel region %.1f us\n", r, ggml_numa_node_id(r), s.n_threads[r], s.region_us[r]);
+    }
+    if (s.saves || s.restores) {
+        fprintf(stderr, "NUMA TP: recurrent state: %lld checkpoints saved, %.3f ms each; %lld restored, %.3f ms each\n",
+                (long long) s.saves, s.saves ? s.t_save_us/1000.0/s.saves : 0.0, (long long) s.restores, s.restores ? s.t_restore_us/1000.0/s.restores : 0.0);
     }
     if (s.routing_checked) {
         fprintf(stderr, "NUMA TP: routing: %lld tensors compared, %lld differ\n", (long long) s.routing_checked, (long long) s.routing_different);
     }
     s = {};
+}
+
+void ggml_numa_tp_stats_begin(ggml_backend_t rank0, ggml_numa_tp_phase phase, int n_tokens) {
+    auto & s = ggml_numa_tp_stats_get(rank0);
+    s.next = phase;
+    s.phase[phase].tokens += n_tokens;
+    s.phase[phase].width[n_tokens >= 1 && n_tokens <= 8 ? n_tokens : 0]++;
+}
+
+bool ggml_numa_tp_is_head(const ggml_tensor * node) {
+    if (node->op == GGML_OP_CONCAT) return !strcmp(node->name, "result_output");
+    // a tied output layer keeps the name of the embeddings
+    return node->op == GGML_OP_MUL_MAT && (!strncmp(node->src[0]->name, "output", 6) || !strncmp(node->src[0]->name, "token_embd", 10));
+}
+
+void ggml_numa_tp_take_plan(int64_t & t_us, int64_t & teams) {
+    rank_team * team = rank_team::current();
+    t_us  = team->t_plan_us;
+    teams = team->n_regions;
+    team->t_plan_us = team->n_regions = 0;
 }
 
 // ----------------------------------------------------------------------------------------------- rank memory
@@ -706,7 +762,13 @@ struct rank_backend_context {
     ggml_abort_callback abort_callback = nullptr;
     void * abort_callback_data = nullptr;
     std::shared_ptr<rank_teams> teams;
+    ggml_numa_tp_stats stats; // rank 0 only
 };
+}
+
+ggml_numa_tp_stats & ggml_numa_tp_stats_get(ggml_backend_t rank0) {
+    GGML_ASSERT(ggml_backend_numa_rank(rank0) == 0);
+    return ((rank_backend_context *) rank0->context)->stats;
 }
 
 GGML_CALL static const char * rank_backend_name(ggml_backend_t backend) { return ((rank_backend_context *) backend->context)->name.c_str(); }
@@ -739,6 +801,8 @@ const ggml_tensor * ggml_numa_tp_find_unsupported(const ggml_cgraph * graph) {
 // The scheduler starts a new segment at every reduction, so it can only be the first node. The executor has
 // done it already when the segment runs.
 static ggml_status compute_on_team(rank_backend_context * ctx, rank_team * team, ggml_cgraph * graph) {
+    const bool timed = ggml_numa_tp_stats_enabled();
+    const int64_t t_start = timed ? ggml_time_us() : 0;
     // Neither reductions nor FAKE_CPY, which names a result that is already in place, reach the CPU kernels.
     std::vector<ggml_tensor *> nodes;
     nodes.reserve(graph->n_nodes);
@@ -772,6 +836,10 @@ static ggml_status compute_on_team(rank_backend_context * ctx, rank_team * team,
     }
     plan.abort_callback      = ctx->abort_callback;
     plan.abort_callback_data = ctx->abort_callback_data;
+    if (timed) {
+        team->t_plan_us += ggml_time_us() - t_start;
+        team->n_regions += plan.n_threads > 1;
+    }
     return ggml_graph_compute(&local, &plan);
 }
 
@@ -917,7 +985,7 @@ static int64_t different_rows(const ggml_tensor * a, const ggml_tensor * b, int6
     return n;
 }
 
-int ggml_numa_tp_check_routing(const ggml_numa_tp_segment * segments, int n_segments) {
+int ggml_numa_tp_check_routing(const ggml_numa_tp_segment * segments, int n_segments, ggml_numa_tp_stats & stats) {
     std::map<std::string, const ggml_tensor *> marked[N_RANKS];
     for (int i = 0; i < n_segments; ++i) {
         if (segments[i].rank != 0 && segments[i].rank != 1) continue;
@@ -928,7 +996,6 @@ int ggml_numa_tp_check_routing(const ggml_numa_tp_segment * segments, int n_segm
             }
         }
     }
-    auto & stats = ggml_numa_tp_stats_get();
     int n_different = 0;
     for (const auto & [name, a] : marked[0]) {
         const auto it = marked[1].find(name);
@@ -1041,7 +1108,12 @@ bool ggml_numa_tp_run(ggml_backend_t rank0, ggml_backend_t rank1, const std::fun
         jobs[r] = [&, r] {
             try {
                 rank_team::current()->set_size(((rank_backend_context *) backend[r]->context)->n_threads);
-                if (ggml_numa_tp_stats_enabled()) ggml_numa_tp_stats_get().n_threads[r] = rank_team::current()->started;
+                if (ggml_numa_tp_stats_enabled()) {
+                    auto & stats = ggml_numa_tp_stats_get(backend[0]);
+                    stats.n_threads[r] = rank_team::current()->started;
+                    stats.region_us[r] = rank_team::current()->region_us;
+                    rank_team::current()->t_plan_us = rank_team::current()->n_regions = 0;
+                }
                 fn(r);
             } catch (...) {
                 teams->broken.store(true, std::memory_order_release); // lets the other rank out of ggml_numa_tp_sync

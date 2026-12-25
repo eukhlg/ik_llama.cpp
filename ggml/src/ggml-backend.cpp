@@ -2479,19 +2479,35 @@ static bool ggml_backend_sched_validate_numa_tp(ggml_backend_sched_t sched, bool
 static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t sched) {
     std::atomic<int> status{GGML_STATUS_SUCCESS};
     const bool timed = ggml_numa_tp_stats_enabled();
-    auto & stats = ggml_numa_tp_stats_get();
-    const int64_t t_start = timed ? ggml_time_us() : 0;
+    auto now = [timed] { return timed ? ggml_time_us() : 0; };
+    auto & all_stats = ggml_numa_tp_stats_get(sched->backends[0]);
+    auto & stats = all_stats.phase[all_stats.next];
+    const int64_t t_start = now();
+    int64_t t_done[GGML_NUMA_TP_RANKS] = {t_start, t_start};
 
     const bool ok = ggml_numa_tp_run(sched->backends[0], sched->backends[1], [&](int rank) {
         std::vector<int32_t> ids;
         std::vector<uint32_t> unique_ids;
         ggml_tensor * last_ids_tensor = nullptr;
-        int64_t t_wait = 0, t_reduce = 0, t_compute = 0;
-        auto sync = [&] {
-            const int64_t t = timed ? ggml_time_us() : 0;
+        ggml_numa_tp_phase_stats::rank_times times = {};
+        times.start = now() - t_start;
+        auto sync = [&](int64_t & t_wait) {
+            const int64_t t = now();
             const bool both = ggml_numa_tp_sync(rank);
-            if (timed) t_wait += ggml_time_us() - t;
+            t_wait += now() - t;
             return both;
+        };
+        // compute, and split the time into the output layer and the rest
+        auto compute = [&](ggml_backend_t backend, ggml_cgraph * graph, int64_t & t_compute) {
+            int64_t t = now(), t_plan = 0, teams = 0;
+            const ggml_status ec = ggml_backend_graph_compute_async(backend, graph);
+            if (timed) {
+                ggml_numa_tp_take_plan(t_plan, teams);
+                t_compute   += now() - t - t_plan;
+                times.plan  += t_plan;
+                times.teams += teams;
+            }
+            return ec;
         };
 
         for (int i = 0; i < sched->n_splits; ++i) {
@@ -2501,16 +2517,18 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
             const bool reduce = first && ggml_numa_tp_is_reduce(first);
             if (split->n_inputs > 0 || reduce) {
                 // the sources must be complete, and must stay alive until they are copied and summed
-                if (!sync()) return;
+                if (!sync(times.arrive)) return;
                 if (rank == owner && split->n_inputs > 0 && status.load(std::memory_order_relaxed) == GGML_STATUS_SUCCESS) {
+                    const int64_t t = now();
                     ggml_backend_sched_copy_inputs(sched, split, sched->needs_sync, ids, unique_ids, last_ids_tensor);
+                    times.copy += now() - t;
                 }
                 if (reduce && status.load(std::memory_order_relaxed) == GGML_STATUS_SUCCESS) {
-                    const int64_t t = timed ? ggml_time_us() : 0;
+                    const int64_t t = now();
                     ggml_numa_tp_reduce(rank, first);
-                    if (timed) t_reduce += ggml_time_us() - t;
+                    times.reduce += now() - t;
                 }
-                if (!sync()) return;
+                if (!sync(times.leave)) return;
                 if (timed && rank == 0) {
                     stats.reduces += reduce;
                     if (reduce) stats.reduce_bytes += ggml_nbytes(first);
@@ -2519,26 +2537,46 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
                 }
             }
             if (rank != owner || status.load(std::memory_order_relaxed) != GGML_STATUS_SUCCESS) continue;
-            const int64_t t = timed ? ggml_time_us() : 0;
-            const ggml_status ec = ggml_backend_graph_compute_async(sched->backends[owner], &split->graph);
-            if (timed) t_compute += ggml_time_us() - t;
+            int head = split->graph.n_nodes;
+            if (timed) {
+                for (head = 0; head < split->graph.n_nodes && !ggml_numa_tp_is_head(split->graph.nodes[head]); ++head) {}
+            }
+            ggml_status ec;
+            if (head == split->graph.n_nodes || head == 0) {
+                ec = compute(sched->backends[owner], &split->graph, head == 0 ? times.head : times.layers);
+            } else {
+                ggml_cgraph layers = ggml_graph_view(&split->graph, 0, head), output = ggml_graph_view(&split->graph, head, split->graph.n_nodes);
+                ec = compute(sched->backends[owner], &layers, times.layers);
+                if (ec == GGML_STATUS_SUCCESS) ec = compute(sched->backends[owner], &output, times.head);
+            }
             // a failed rank keeps meeting the other one, it just stops computing
             if (ec != GGML_STATUS_SUCCESS) status.store(ec);
         }
         if (timed) {
-            stats.t_wait_us[rank]    += t_wait;
-            stats.t_reduce_us[rank]  += t_reduce;
-            stats.t_compute_us[rank] += t_compute;
+            auto & sum = stats.rank[rank];
+            sum.start  += times.start;
+            sum.layers += times.layers;
+            sum.head   += times.head;
+            sum.plan   += times.plan;
+            sum.reduce += times.reduce;
+            sum.copy   += times.copy;
+            sum.arrive += times.arrive;
+            sum.leave  += times.leave;
+            sum.teams  += times.teams;
+            t_done[rank] = now();
         }
     });
 
     if (timed) {
+        const int64_t t_end = now();
         stats.graphs++;
         stats.segments   += sched->n_splits;
-        stats.t_total_us += ggml_time_us() - t_start;
+        stats.t_total_us += t_end - t_start;
+        for (int r = 0; r < GGML_NUMA_TP_RANKS; ++r) stats.rank[r].tail += t_end - t_done[r];
+        all_stats.next = GGML_NUMA_TP_OTHER;
     }
     if (ggml_numa_tp_check_enabled() && ok && status.load() == GGML_STATUS_SUCCESS) {
-        ggml_numa_tp_check_routing(ggml_backend_sched_numa_tp_segments(sched).data(), sched->n_splits);
+        ggml_numa_tp_check_routing(ggml_backend_sched_numa_tp_segments(sched).data(), sched->n_splits, all_stats);
     }
     return ok ? (ggml_status) status.load() : GGML_STATUS_FAILED;
 }

@@ -90,22 +90,63 @@ GGML_API bool ggml_numa_tp_check_enabled();
 // Mark the final routing tensors of a layer, so that they live until the end of the graph.
 GGML_API void ggml_numa_tp_mark_routing(ggml_tensor * experts, ggml_tensor * coefficients, int il);
 // Compare the marked tensors after the evaluation, with nothing running. Returns how many differ and prints the first ones.
-GGML_API int ggml_numa_tp_check_routing(const ggml_numa_tp_segment * segments, int n_segments);
+GGML_API int ggml_numa_tp_check_routing(const ggml_numa_tp_segment * segments, int n_segments, struct ggml_numa_tp_stats & stats);
 
-// Counters of the executor (GGML_NUMA_TP_STATS=1)
-struct ggml_numa_tp_stats {
-    int64_t graphs = 0, segments = 0, reduces = 0, copies = 0;
+// What a graph is for. The caller names the next graph, the executor does not know.
+enum ggml_numa_tp_phase {
+    GGML_NUMA_TP_PREFILL,
+    GGML_NUMA_TP_DECODE,     // one token
+    GGML_NUMA_TP_VERIFY,     // a few tokens, all with an output: checks a draft
+    GGML_NUMA_TP_REPLAY,     // accepted tokens again, after the recurrent state was restored
+    GGML_NUMA_TP_MTP_WARMUP, // MTP layer over the prompt
+    GGML_NUMA_TP_MTP_UPDATE, // MTP layer over accepted tokens
+    GGML_NUMA_TP_MTP_DRAFT,
+    GGML_NUMA_TP_OTHER,      // not named: context shift, defragmentation, tests
+    GGML_NUMA_TP_N_PHASES,
+};
+
+// Counters of one phase (GGML_NUMA_TP_STATS=1). The times of a rank do not overlap; with the time that is not
+// covered by any of them they add up to t_total_us.
+struct ggml_numa_tp_phase_stats {
+    struct rank_times {
+        int64_t start  = 0; // until the coordinator of the rank runs
+        int64_t layers = 0; // computing everything but the output layer
+        int64_t head   = 0; // computing the output layer (of the target or the MTP model)
+        int64_t plan   = 0; // preparing segments
+        int64_t reduce = 0; // summing
+        int64_t copy   = 0; // copying split inputs
+        int64_t arrive = 0; // waiting until the other rank has its partial result or the source of a copy
+        int64_t leave  = 0; // waiting until the other rank has summed or copied
+        int64_t tail   = 0; // done, the other rank is not
+        int64_t teams  = 0; // number of parallel regions
+    } rank[GGML_NUMA_TP_RANKS];
+    int64_t graphs = 0, tokens = 0, segments = 0, reduces = 0, copies = 0;
     int64_t reduce_bytes = 0, copy_bytes = 0;
     int64_t t_total_us = 0;
-    int n_threads[GGML_NUMA_TP_RANKS] = {0, 0};        // observed team sizes
-    int64_t routing_checked = 0, routing_different = 0; // tensors, GGML_NUMA_TP_CHECK=1
-    int64_t t_wait_us[GGML_NUMA_TP_RANKS]   = {0, 0};  // waiting for the other rank
-    int64_t t_reduce_us[GGML_NUMA_TP_RANKS] = {0, 0};
-    int64_t t_compute_us[GGML_NUMA_TP_RANKS] = {0, 0};
+    int64_t builds = 0, t_build_us = 0; // graphs that were not reused: building, splitting, allocating, checking
+    int64_t width[9] = {0};             // graphs with 1, 2, ... 8 tokens, [0]: more
+};
+
+struct ggml_numa_tp_stats {
+    ggml_numa_tp_phase_stats phase[GGML_NUMA_TP_N_PHASES];
+    ggml_numa_tp_phase next = GGML_NUMA_TP_OTHER;
+    bool   replay = false;      // the next evaluation of the target repeats accepted tokens
+    int    n_threads[GGML_NUMA_TP_RANKS] = {0, 0}; // observed team sizes
+    double region_us[GGML_NUMA_TP_RANKS] = {0, 0}; // an empty parallel region
+    int64_t saves = 0, t_save_us = 0, restores = 0, t_restore_us = 0; // checkpoints of the recurrent state
+    int64_t routing_checked = 0, routing_different = 0;               // tensors, GGML_NUMA_TP_CHECK=1
 };
 GGML_API bool ggml_numa_tp_stats_enabled();
-ggml_numa_tp_stats & ggml_numa_tp_stats_get();
+// The counters of a context belong to its rank 0 backend. One context is evaluated by one thread at a time.
+GGML_API ggml_numa_tp_stats & ggml_numa_tp_stats_get(ggml_backend_t rank0);
+// Name the next graph
+GGML_API void ggml_numa_tp_stats_begin(ggml_backend_t rank0, ggml_numa_tp_phase phase, int n_tokens);
 // Print the counters since the last call and reset them
-GGML_API void ggml_numa_tp_stats_print();
+GGML_API void ggml_numa_tp_stats_print(ggml_backend_t rank0);
+
+// true for the nodes that compute logits
+bool ggml_numa_tp_is_head(const ggml_tensor * node);
+// Time the calling rank has spent preparing segments and the parallel regions it has started. Resets both.
+void ggml_numa_tp_take_plan(int64_t & t_us, int64_t & teams);
 
 #endif

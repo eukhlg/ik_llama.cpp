@@ -500,6 +500,7 @@ static void test_validate() {
 }
 
 static void test_routing_check() {
+    ggml_numa_tp_stats stats;
     printf("routing check\n");
     ggml_context * ctx = ggml_init({(size_t) 1 << 20, nullptr, false});
     ggml_tensor * ids[2], * coefficients[2];
@@ -518,12 +519,12 @@ static void test_routing_check() {
         graph[r]->n_nodes  = 2;
     }
     const ggml_numa_tp_segment segments[2] = {{graph[0], 0}, {graph[1], 1}};
-    assert(ggml_numa_tp_check_routing(segments, 2) == 0);
+    assert(ggml_numa_tp_check_routing(segments, 2, stats) == 0);
     ((int32_t *) ids[1]->data)[8 + 1] ^= 1;     // another expert for token 1
-    assert(ggml_numa_tp_check_routing(segments, 2) == 1);
+    assert(ggml_numa_tp_check_routing(segments, 2, stats) == 1);
     ((float *) coefficients[1]->data)[5] += 1e-7f;
-    assert(ggml_numa_tp_check_routing(segments, 2) == 2);
-    assert(ggml_numa_tp_check_routing(segments, 1) == 0); // a layer on one rank
+    assert(ggml_numa_tp_check_routing(segments, 2, stats) == 2);
+    assert(ggml_numa_tp_check_routing(segments, 1, stats) == 0); // a layer on one rank
     ggml_free(ctx);
 }
 

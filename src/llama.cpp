@@ -8556,6 +8556,37 @@ static size_t llama_output_reserve(llama_context & lctx, size_t n_outputs) {
     return llama_output_reserve(lctx, n_outputs, n_outputs, n_outputs);
 }
 
+#ifdef GGML_NUMA_SHARD
+// the counters of a --numa tp context, NULL without GGML_NUMA_TP_STATS=1
+static ggml_numa_tp_stats * llama_numa_tp_stats(const llama_context & lctx) {
+    if (!lctx.model.numa_tp || !ggml_numa_tp_stats_enabled()) return nullptr;
+    for (auto backend : lctx.backends) {
+        if (ggml_backend_numa_rank(backend) == 0) return &ggml_numa_tp_stats_get(backend);
+    }
+    return nullptr;
+}
+
+static void llama_numa_tp_stats_print(const llama_context & lctx) {
+    if (!llama_numa_tp_stats(lctx)) return;
+    for (auto backend : lctx.backends) {
+        if (ggml_backend_numa_rank(backend) == 0) ggml_numa_tp_stats_print(backend);
+    }
+}
+
+static ggml_numa_tp_phase llama_numa_tp_phase(const llama_context & lctx, int n_tokens, bool replay) {
+    switch (lctx.cparams.mtp_op_type) {
+        case MTP_OP_WARMUP:          return GGML_NUMA_TP_MTP_WARMUP;
+        case MTP_OP_UPDATE_ACCEPTED: return GGML_NUMA_TP_MTP_UPDATE;
+        case MTP_OP_DRAFT_GEN:       return GGML_NUMA_TP_MTP_DRAFT;
+        default: break;
+    }
+    if (replay) return GGML_NUMA_TP_REPLAY;
+    if (n_tokens == 1) return GGML_NUMA_TP_DECODE;
+    // the server also asks for every output of a prompt when MTP is on, so look at the length too
+    return (int) lctx.n_outputs == n_tokens && n_tokens <= 16 ? GGML_NUMA_TP_VERIFY : GGML_NUMA_TP_PREFILL;
+}
+#endif
+
 // --numa tp: every rank gets half of the threads
 static void llama_numa_tp_set_threads([[maybe_unused]] llama_context & lctx, [[maybe_unused]] int n_threads) {
 #ifdef GGML_NUMA_SHARD
@@ -9229,6 +9260,16 @@ static int llama_decode_internal(
         const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch);
         ckpt.conv_offset = capture_conv ? (int) cur_token : -1;
         const uint64_t state_hash      = model_state_hash(lctx);
+#ifdef GGML_NUMA_SHARD
+        if (auto * stats = llama_numa_tp_stats(lctx)) {
+            const auto phase = llama_numa_tp_phase(lctx, n_tokens, stats->replay);
+            if (cur_token + n_tokens >= n_tokens_all && phase == GGML_NUMA_TP_REPLAY) stats->replay = false;
+            for (auto backend : lctx.backends) {
+                if (ggml_backend_numa_rank(backend) == 0) ggml_numa_tp_stats_begin(backend, phase, n_tokens);
+            }
+        }
+        const int64_t t_build_us = ggml_time_us();
+#endif
         if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash)) {
             lctx.reset_scheduler();
             ggml_backend_sched_set_eval_callback(lctx.sched, lctx.cparams.cb_eval, lctx.cparams.cb_eval_user_data);
@@ -9287,6 +9328,12 @@ static int llama_decode_internal(
                     prev.reset();
                 }
             }
+#ifdef GGML_NUMA_SHARD
+            if (auto * stats = llama_numa_tp_stats(lctx)) {
+                stats->phase[stats->next].builds++;
+                stats->phase[stats->next].t_build_us += ggml_time_us() - t_build_us;
+            }
+#endif
         } else {
             //printf("Reusing graph with type = %d, n_kv = %d, n_tokens = %d\n", cparams.mtp_op_type, (int)prev->n_kv, (int)prev->n_tokens);
             gf = prev->graph;
@@ -11794,7 +11841,7 @@ struct llama_context * llama_init_from_model(
 
 void llama_free(struct llama_context * ctx) {
 #ifdef GGML_NUMA_SHARD
-    if (ggml_numa_tp_stats_enabled()) ggml_numa_tp_stats_print();
+    if (ctx) llama_numa_tp_stats_print(*ctx);
 #endif
     delete ctx;
 }
@@ -12791,7 +12838,7 @@ int llama_spec_ckpt_init(struct llama_context * ctx, llama_ckpt_data ckpt_type, 
     return resolved;
 }
 
-bool llama_spec_ckpt_save(struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id) {
+static bool llama_spec_ckpt_save_impl(struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id) {
     auto & kv = ctx->kv_self;
     auto & ckpt = kv.llama_get_ckpt(ckpt_type);
 
@@ -12829,6 +12876,19 @@ bool llama_spec_ckpt_save(struct llama_context * ctx, llama_ckpt_data ckpt_type,
         default:
             return false;
     }
+}
+
+bool llama_spec_ckpt_save(struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id) {
+    [[maybe_unused]] const int64_t t_start_us = ggml_time_us();
+    const bool saved = llama_spec_ckpt_save_impl(ctx, ckpt_type, seq_id);
+#ifdef GGML_NUMA_SHARD
+    if (auto * stats = llama_numa_tp_stats(*ctx)) {
+        stats->replay = false; // a new draft
+        stats->saves++;
+        stats->t_save_us += ggml_time_us() - t_start_us;
+    }
+#endif
+    return saved;
 }
 
 bool llama_rewind_ckpt_save(struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id, int max_tokens) {
@@ -12945,7 +13005,7 @@ static bool restore_conv_windows(llama_context & lctx, int step, llama_seq_id sl
     return true;
 }
 
-enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
+static enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_impl(
         struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id,
         llama_pos n_past, int accepted_step) {
     auto & kv = ctx->kv_self;
@@ -13026,6 +13086,21 @@ enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
         default:
             return LLAMA_SPEC_CKPT_RESTORE_FAILED;
     }
+}
+
+enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
+        struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id,
+        llama_pos n_past, int accepted_step) {
+    [[maybe_unused]] const int64_t t_start_us = ggml_time_us();
+    const auto result = llama_spec_ckpt_restore_impl(ctx, ckpt_type, seq_id, n_past, accepted_step);
+#ifdef GGML_NUMA_SHARD
+    if (auto * stats = llama_numa_tp_stats(*ctx)) {
+        stats->replay = result == LLAMA_SPEC_CKPT_RESTORE_BASE_REPLAY_REQUIRED;
+        stats->restores++;
+        stats->t_restore_us += ggml_time_us() - t_start_us;
+    }
+#endif
+    return result;
 }
 
 bool llama_spec_ckpt_restore(struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id,
@@ -16936,7 +17011,7 @@ void llama_print_timings(struct llama_context * ctx) {
             __func__, timings.t_eval_ms, timings.n_eval, timings.t_eval_ms / timings.n_eval, 1e3 / timings.t_eval_ms * timings.n_eval);
     LLAMA_LOG_INFO("%s:       total time = %10.2f ms / %5d tokens\n", __func__, (timings.t_end_ms - timings.t_start_ms), (timings.n_p_eval + timings.n_eval));
 #ifdef GGML_NUMA_SHARD
-    if (ggml_numa_tp_stats_enabled()) ggml_numa_tp_stats_print();
+    llama_numa_tp_stats_print(*ctx);
 #endif
 }
 
