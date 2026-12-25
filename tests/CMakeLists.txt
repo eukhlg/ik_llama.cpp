@@ -225,6 +225,7 @@ if (GGML_NUMA_SHARD AND GGML_OPENMP AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(test-numa-tp PRIVATE OpenMP::OpenMP_CXX)
     endif()
     llama_build(test-numa-tp-model.cpp) # needs a model file, see the usage in the source
+    target_include_directories(test-numa-tp-model PRIVATE ${PROJECT_SOURCE_DIR}/src)
 endif()
 if (GGML_NUMA_SHARD AND GGML_IQK_MUL_MAT AND GGML_EXPERT_CHUNKING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     llama_build_and_test(test-numa-barrier.cpp)

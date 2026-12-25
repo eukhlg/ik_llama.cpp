@@ -4,6 +4,9 @@
 //   test-numa-tp-model model.gguf tp  out.bin [threads] [limit]  same steps on two NUMA nodes, compares the logits
 //   test-numa-tp-model model.gguf plain out.bin [threads]        same steps without NUMA, but in small batches
 //
+// Options after the limit: `repack` (like -rtr), `mtprot` (like -mtprot iq4_xs; give it to `ref` as well).
+// The MTP layer is tested if the file has one.
+//
 // All runs evaluate the same tokens, so an early difference cannot send them down different texts. `limit` is the
 // largest mean KL divergence accepted over all rows (default 0.01). Quantized models never match exactly: the
 // partial sums are rounded in another order. `plain` shows how much rounding alone changes for this model: the
@@ -12,6 +15,7 @@
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "llama-spec-features.h"
 
 #include <algorithm>
 #include <cmath>
@@ -26,6 +30,8 @@ static bool g_tp = false;
 static bool g_compare = false;
 static double g_kl_sum = 0, g_kl_max = 0;
 static int g_rows = 0, g_same = 0;
+static double g_nll_ref = 0, g_nll = 0; // of the next token
+static int g_n_nll = 0;
 static bool g_ok = true;
 static double g_limit = 0.01;
 static FILE * g_file = nullptr;
@@ -66,6 +72,12 @@ static void step(llama_context * ctx, const char * name, int first, int n, int p
             const double la = ref[j] - ma - log(za), lb = l[j] - mb - log(zb);
             kl += exp(la)*(la - lb);
         }
+        if (i + 1 < n) {
+            const int next = batch.token[i + 1];
+            g_nll_ref -= ref[next] - ma - log(za);
+            g_nll     -= l[next]   - mb - log(zb);
+            ++g_n_nll;
+        }
         same += std::max_element(ref.begin(), ref.end()) - ref.begin() == std::max_element(l, l + g_vocab) - l;
         kl_sum += kl; kl_max = std::max(kl_max, kl); ++rows;
     }
@@ -105,9 +117,76 @@ static void check_weights(const char * path, llama_model * model) {
     gguf_free(gguf);
 }
 
+static bool has_mtp(const char * path) {
+    gguf_context * gguf = gguf_init_from_file(path, {true, nullptr});
+    bool found = false;
+    for (int i = 0; gguf && i < gguf_get_n_kv(gguf); ++i) {
+        found |= strstr(gguf_get_key(gguf, i), ".nextn_predict_layers") && gguf_get_kv_type(gguf, i) == GGUF_TYPE_UINT32 && gguf_get_val_u32(gguf, i) > 0;
+    }
+    if (gguf) gguf_free(gguf);
+    return found;
+}
+
+// The graphs of speculative decoding with MTP: the prompt, drafts of up to 3 tokens, their verification with
+// changing batch sizes, and the update of the MTP cache.
+static void test_mtp(llama_model * model, llama_context_params cparams) {
+    cparams.mtp        = true;
+    cparams.embeddings = true;
+    std::unique_ptr<llama_context, void (*)(llama_context *)> target(llama_init_from_model(model, cparams), llama_free);
+    cparams.mtp_op_type = MTP_OP_WARMUP;
+    std::unique_ptr<llama_context, void (*)(llama_context *)> mtp(llama_init_from_model(model, cparams), llama_free);
+    check(target && mtp, "create the contexts for MTP");
+    if (!target || !mtp) return;
+    const int n_embd = llama_model_n_embd(model);
+    auto hidden_of = [&](llama_context * ctx, int first, int n) {
+        std::vector<float> h;
+        for (int i = first; i < first + n; ++i) {
+            const float * row = llama_get_embeddings_ith(ctx, i);
+            if (!row) { check(false, "hidden states"); exit(1); }
+            h.insert(h.end(), row, row + n_embd);
+        }
+        return h;
+    };
+    auto run_mtp = [&](llama_mtp_op_type op, const std::vector<float> & hidden, const char * name, int first, int n, int pos, bool all) {
+        llama_set_mtp_op_type(mtp.get(), op);
+        check(llama_set_draft_input_hidden_state_copy(mtp.get(), hidden.data(), hidden.size()), "set the hidden states");
+        step(mtp.get(), name, first, n, pos, 0, all);
+    };
+    step(target.get(), "MTP: prompt of the target", 0, 40, 0);
+    std::vector<float> hidden = hidden_of(target.get(), 0, 40);
+    llama_set_mtp_op_type(mtp.get(), MTP_OP_WARMUP);
+    check(llama_set_draft_input_hidden_state_copy(mtp.get(), hidden.data(), hidden.size()), "set the hidden states");
+    llama_batch prompt = llama_batch_init(40, 0, 1); // no outputs, it only fills the cache
+    for (int i = 0; i < 40; ++i) {
+        prompt.token[i]     = token(i + 1);
+        prompt.pos[i]       = i;
+        prompt.n_seq_id[i]  = 1;
+        prompt.seq_id[i][0] = 0;
+        prompt.logits[i]    = false;
+    }
+    prompt.n_tokens = 40;
+    check(llama_decode(mtp.get(), prompt) == 0, "MTP over the prompt");
+    llama_batch_free(prompt);
+    int pos = 40;
+    hidden = hidden_of(target.get(), 39, 1);
+    for (int round = 0; round < 6; ++round) {
+        const int n_draft = 1 + round % 3; // the target verifies 2, 3, 4, 2, ... tokens
+        for (int i = 0; i < n_draft; ++i) {
+            run_mtp(MTP_OP_DRAFT_GEN, hidden, "MTP: draft", 1800 + pos + i, 1, pos + i, true);
+            hidden = hidden_of(mtp.get(), 0, 1);
+        }
+        llama_kv_cache_seq_rm(mtp.get(), 0, pos, -1);
+        step(target.get(), ("MTP: verify " + std::to_string(n_draft + 1)).c_str(), 1800 + pos, n_draft + 1, pos);
+        hidden = hidden_of(target.get(), 0, n_draft + 1);
+        run_mtp(MTP_OP_UPDATE_ACCEPTED, hidden, "MTP: update", 1801 + pos, n_draft + 1, pos, false);
+        hidden.erase(hidden.begin(), hidden.end() - n_embd);
+        pos += n_draft + 1;
+    }
+}
+
 int main(int argc, char ** argv) {
     if (argc < 4 || (strcmp(argv[2], "ref") && strcmp(argv[2], "tp") && strcmp(argv[2], "plain"))) {
-        printf("usage: %s model.gguf ref|tp|plain logits.bin [threads] [max mean KL]\n", argv[0]);
+        printf("usage: %s model.gguf ref|tp|plain logits.bin [threads] [max mean KL] [repack] [mtprot]\n", argv[0]);
         return 1;
     }
     g_tp = !strcmp(argv[2], "tp");
@@ -123,10 +202,16 @@ int main(int argc, char ** argv) {
 
     auto mparams = llama_model_default_params();
     mparams.use_mmap = false;
+    mparams.mtp      = has_mtp(argv[1]);
+    for (int i = 6; i < argc; ++i) {
+        if      (!strcmp(argv[i], "repack")) mparams.repack_tensors    = true;
+        else if (!strcmp(argv[i], "mtprot")) mparams.extra_output_type = GGML_TYPE_IQ4_XS;
+        else { printf("unknown option %s\n", argv[i]); return 1; }
+    }
     llama_model * model = llama_model_load_from_file(argv[1], mparams);
     if (!model) return 1;
     g_vocab = llama_n_vocab(model);
-    if (g_tp) check_weights(argv[1], model);
+    if (g_tp && !mparams.repack_tensors) check_weights(argv[1], model); // repacked weights cannot be read back
     g_file = fopen(argv[3], g_compare ? "rb" : "wb");
     if (!g_file) { printf("cannot open %s\n", argv[3]); return 1; }
 
@@ -184,17 +269,38 @@ int main(int argc, char ** argv) {
     check(llama_state_seq_set_data(x, state.data(), state.size(), 0, 0) == state.size(), "restore into a new context");
     step(x, "restored in a new context", 1500, 3, 50);
 
-    // cancel one evaluation, the next one must be right again
-    static int calls;
-    calls = 0;
-    llama_kv_cache_clear(x);
-    llama_set_abort_callback(x, [](void *) { return __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED) > 20; }, nullptr);
+    // Cancel evaluations at the start, in the middle and near the end. The next one must be right again.
+    // The callback is asked after every node, so a cancelled evaluation asks less often than a complete one.
+    static int calls, limit;
     std::vector<llama_token> tokens(64);
     for (int i = 0; i < 64; ++i) tokens[i] = token(i);
-    llama_decode(x, llama_batch_get_one(tokens.data(), 64, 0, 0));
-    llama_set_abort_callback(x, nullptr, nullptr);
-    llama_kv_cache_clear(x);
-    step(x, "after a cancelled evaluation", 0, 40, 0, 0, false);
+    auto count_calls = [&](int stop_after) {
+        calls = 0;
+        limit = stop_after;
+        llama_kv_cache_clear(x);
+        llama_set_abort_callback(x, [](void *) { return __atomic_add_fetch(&calls, 1, __ATOMIC_RELAXED) > limit; }, nullptr);
+        llama_decode(x, llama_batch_get_one(tokens.data(), 64, 0, 0));
+        llama_set_abort_callback(x, nullptr, nullptr);
+        llama_kv_cache_clear(x);
+        return calls;
+    };
+    const int all_calls = count_calls(1 << 30);
+    for (int stop_after : {0, all_calls/2, all_calls - all_calls/8}) {
+        const int n = count_calls(stop_after);
+        printf("cancelled after %d of %d nodes\n", n, all_calls);
+        check(n > stop_after && n < all_calls, "the evaluation was cancelled");
+        step(x, "after a cancelled evaluation", 0, 40, 0, 0, false);
+    }
+
+    // graphs of changing sizes, reused and rebuilt, in contexts that come and go
+    for (int round = 0; round < 3; ++round) {
+        ctx.reset();
+        ctx.reset(llama_init_from_model(model, cparams));
+        if (!ctx) return 1;
+        x = ctx.get();
+        pos = 0;
+        for (int n : {40, 1, 1, 4, 4, 2, 1, 3, 17, 1}) { step(x, "changing batch size", pos, n, pos); pos += n; }
+    }
 
     // speculative decoding: a draft of 4 is accepted in part, the recurrent state goes back to the accepted token
     if (llama_model_has_recurrent(model)) {
@@ -219,10 +325,12 @@ int main(int argc, char ** argv) {
     }
 
     ctx.reset();
+    if (mparams.mtp) test_mtp(model, cparams);
     llama_free_model(model);
     fclose(g_file);
     if (g_compare) {
         printf("all rows: mean KL %.2e, max %.2e, same top token %d/%d\n", g_kl_sum/g_rows, g_kl_max, g_same, g_rows);
+        printf("perplexity of the fixed tokens: %.6g, reference %.6g\n", exp(g_nll/g_n_nll), exp(g_nll_ref/g_n_nll));
         check(g_kl_sum/g_rows <= g_limit, "KL divergence is within the limit");
     }
     printf("test-numa-tp-model: %s\n", !g_compare ? "reference written" : g_ok ? "ok" : "FAILED");
