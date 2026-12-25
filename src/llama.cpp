@@ -3629,7 +3629,10 @@ static void llm_requantize_output_tensor(llama_model & model, ggml_type new_type
     new_output->nb[2] = new_output->nb[1] * new_output->ne[1];
     new_output->nb[3] = new_output->nb[2] * new_output->ne[2];
     GGML_ASSERT(ggml_nbytes(new_output.get()) == nbytes_new);
-    new_output->buffer = ggml_backend_buft_alloc_buffer(ggml_backend_buffer_get_type(model.output->buffer), nbytes_new);
+    new_output->extra = nullptr;
+    // --numa tp: the output layer is split, the copy for MTP is whole and belongs to the rank of the MTP layer
+    auto buft = model.output->extra ? model.buft_output.buft : ggml_backend_buffer_get_type(model.output->buffer);
+    new_output->buffer = ggml_backend_buft_alloc_buffer(buft, nbytes_new);
     if (new_output->buffer == nullptr) {
         LLAMA_LOG_WARN("%s: failed to allocate %zu bytes for the extra output tensor => not requantizing\n", __func__, nbytes_new);
         return;
@@ -9563,6 +9566,21 @@ static int llama_decode_internal(
                 GGML_ASSERT(lctx.logits != nullptr);
 
                 float * logits_out = lctx.logits + n_outputs_prev*n_vocab;
+                // --numa tp: every rank holds the logits of a part of the vocabulary
+                const bool by_rank = model.numa_tp && res->op == GGML_OP_REDUCE;
+                auto get_logits = [&](float * out, int64_t first, int64_t n) {
+                    if (!by_rank) {
+                        ggml_backend_tensor_get_async(backend_res, res, out, first*n_vocab*sizeof(float), n*n_vocab*sizeof(float));
+                        return;
+                    }
+                    for (int64_t i = 0; i < n; ++i) {
+                        for (int id = 0; id < res->op_params[1]; ++id) {
+                            const ggml_tensor * part = res->src[id];
+                            ggml_backend_tensor_get(part, out, (first + i)*part->nb[1], part->ne[0]*sizeof(float));
+                            out += part->ne[0];
+                        }
+                    }
+                };
                 const int32_t n_outputs_new = lctx.n_outputs;
 
                 if (n_outputs_new) {
@@ -9574,15 +9592,15 @@ static int llama_decode_internal(
                         if (u_batch.logits && !embd_pooled) {
                             for (uint32_t i = 0; i < n_tokens; i++) {
                                 if (u_batch.logits[i]) {
-                                    ggml_backend_tensor_get_async(backend_res, res, logits_out + i_out*n_vocab, i*n_vocab*sizeof(float), n_vocab*sizeof(float));
+                                    get_logits(logits_out + i_out*n_vocab, i, 1);
                                     i_out++;
                                 }
                             }
                         } else if (cur_token + n_tokens >= n_tokens_all) {
-                            ggml_backend_tensor_get_async(backend_res, res, logits_out, (n_tokens - 1)*n_vocab*sizeof(float), n_vocab*sizeof(float));
+                            get_logits(logits_out, n_tokens - 1, 1);
                         }
                     } else {
-                        ggml_backend_tensor_get_async(backend_res, res, logits_out, 0, n_outputs_new*n_vocab*sizeof(float));
+                        get_logits(logits_out, 0, n_outputs_new);
                     }
                 }
             }

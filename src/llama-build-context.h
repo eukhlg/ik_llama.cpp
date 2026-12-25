@@ -760,6 +760,9 @@ llm_expert_gating_func_type   gating_op,
     static ggml_tensor * build_output(llama_context & lctx, ggml_context * ctx, ggml_tensor * cur,
             ggml_tensor * output, ggml_tensor * output_norm, const llm_build_cb & cb, bool add_normed_name = true);
 
+    // --numa tp, target of an MTP model: like build_output, but the normalized activations of all tokens are kept
+    ggml_tensor * build_rank_output_mtp(ggml_tensor * cur, ggml_tensor * inp_out_ids);
+
     static ggml_tensor * do_split_norm(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * the_norm, const llama_hparams & hparams,
         const llm_build_cb & cb, int id, int il_cb, bool is_norm);
 

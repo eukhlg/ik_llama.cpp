@@ -987,7 +987,7 @@ bool llama_numa_tp_check_memory(const std::map<ggml_backend_buffer_type_t, ggml_
     size_t host = 0;                          // stays, on any node
     size_t largest_read = 0, sum_read = 0;    // tensors that are read through a buffer of their full size
     size_t largest_row  = 0;
-    int    output_rank  = -1;
+    int    output_rank  = output && output->extra ? GGML_NUMA_TP_RANKS - 1 : -1; // of the requantized copy
     bool   ok = true;
     for (const auto & [buft, ctx] : ctx_map) {
         if (!ggml_get_first_tensor(ctx)) continue;

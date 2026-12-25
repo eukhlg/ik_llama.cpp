@@ -69,8 +69,13 @@ ggml_cgraph * llm_build_context::build_qwen35moe() {
         }
 
         if (n_outputs == 0) {
-            cur = llm_build_norm(ctx0, inpL, hparams, model.output_norm, nullptr, LLM_NORM_RMS, cb, -1);
+            auto split_norm = (ggml_split_tensor_t *) model.output_norm->extra;
+            cur = llm_build_norm(ctx0, split_norm ? get_input_tensor_sm_graph(ctx0, inpL, 0) : inpL, hparams,
+                    split_norm ? split_norm->splits[0] : model.output_norm, nullptr, LLM_NORM_RMS, cb, -1);
             cb(cur, "result_norm", -1);
+        } else if (lctx.cparams.mtp && model.output->extra) {
+            cur = build_rank_output_mtp(inpL, inp_out_ids);
+            cb(cur, "result_output", -1);
         } else if (lctx.cparams.mtp) {
             auto hidden = llm_build_norm(ctx0, inpL, hparams, model.output_norm, nullptr, LLM_NORM_RMS, cb, -1);
             cb(hidden, "result_norm", -1);

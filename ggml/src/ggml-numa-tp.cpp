@@ -273,7 +273,6 @@ void ggml_numa_tp_stats_begin(ggml_backend_t rank0, ggml_numa_tp_phase phase, in
 }
 
 bool ggml_numa_tp_is_head(const ggml_tensor * node) {
-    if (node->op == GGML_OP_CONCAT) return !strcmp(node->name, "result_output");
     // a tied output layer keeps the name of the embeddings
     return node->op == GGML_OP_MUL_MAT && (!strncmp(node->src[0]->name, "output", 6) || !strncmp(node->src[0]->name, "token_embd", 10));
 }

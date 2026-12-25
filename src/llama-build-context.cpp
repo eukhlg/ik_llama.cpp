@@ -3611,6 +3611,44 @@ std::tuple<ggml_tensor*, ggml_tensor*, ggml_tensor*> llm_build_context::llm_buil
     return {Qcur, Kcur, Vcur};
 }
 
+// The logits of all devices: [first rows of the vocabulary, ...]
+static ggml_tensor * llm_join_outputs(const llama_model & model, ggml_context * ctx, std::vector<ggml_tensor *> & o) {
+    GGML_ASSERT(!o.empty());
+    if (o.size() == 1) return o.front();
+    if (model.numa_tp) {
+        // The parts stay where they are. llama_decode copies them next to each other into the logits of the context.
+        for (auto t : o) ggml_set_output(t);
+        auto cur = ggml_reduce(ctx, o.data(), int(o.size()), GGML_OP_ADD);
+        cur->op_params[3] = 1; // only a group, not a sum
+        return cur;
+    }
+    auto cur = ggml_concat(ctx, o[0], o[1], 0);
+    for (int id = 2; id < int(o.size()); ++id) {
+        cur = ggml_concat(ctx, cur, o[id], 0);
+    }
+    return cur;
+}
+
+ggml_tensor * llm_build_context::build_rank_output_mtp(ggml_tensor * cur, ggml_tensor * inp_out_ids) {
+    auto split_output = (ggml_split_tensor_t *) model.output->extra;
+    auto split_norm   = (ggml_split_tensor_t *) model.output_norm->extra;
+    std::vector<ggml_tensor *> o;
+    for (int id = 0; id < split_output->n_device; ++id) {
+        auto hidden = llm_build_norm(ctx0, get_input_tensor_sm_graph(ctx0, cur, id), hparams, split_norm->splits[id], nullptr, LLM_NORM_RMS, cb, -1);
+        cb(hidden, id == 0 ? "result_norm" : "result_norm_rank", id == 0 ? -1 : id);
+        if (id == 0) {
+            // MTP reads this after graph compute; do not recycle its buffer
+            ggml_set_output(hidden);
+        }
+        if (inp_out_ids && hidden->ne[1] > n_outputs) {
+            hidden = ggml_get_rows(ctx0, hidden, inp_out_ids);
+        }
+        o.push_back(llm_build_lora_mm(lctx, ctx0, split_output->splits[id], hidden));
+        cb(o.back(), "output", id);
+    }
+    return llm_join_outputs(model, ctx0, o);
+}
+
 ggml_tensor * llm_build_context::build_output(llama_context & lctx, ggml_context * ctx, ggml_tensor * cur,
         ggml_tensor * output, const llm_build_cb & cb) {
     // lm_head
@@ -3624,11 +3662,7 @@ ggml_tensor * llm_build_context::build_output(llama_context & lctx, ggml_context
             o.push_back(llm_build_context::llm_build_lora_mm(lctx, ctx, split, cur));
             cb(o.back(), "output", id);
         }
-        if (o.size() == 1) cur = o.front();
-        cur = ggml_concat(ctx, o[0], o[1], 0);
-        for (int id = 2; id < int(o.size()); ++id) {
-            cur = ggml_concat(ctx, cur, o[id], 0);
-        }
+        cur = llm_join_outputs(lctx.model, ctx, o);
     } else {
         cur = llm_build_context::llm_build_lora_mm(lctx, ctx, output, cur);
     }
@@ -3647,30 +3681,22 @@ ggml_tensor * llm_build_context::build_output(llama_context & lctx, ggml_context
         for (int id = 0; id < split_output->n_device; ++id) {
             auto split = split_output->splits[id];
             if (!split) continue;
+            auto inp = lctx.model.numa_tp ? get_input_tensor_sm_graph(ctx, cur, id) : cur;
             if (output_norm) {
                 auto the_norm = split_output_norm ? split_output_norm->splits[id] : output_norm;
-                auto cur_normed = llm_build_context::llm_build_norm(ctx, cur, lctx.model.hparams, the_norm, NULL, LLM_NORM_RMS, cb, -1);
+                auto cur_normed = llm_build_context::llm_build_norm(ctx, inp, lctx.model.hparams, the_norm, NULL, LLM_NORM_RMS, cb, -1);
                 last_norm = cur_normed;
                 cb(cur_normed, "result_norm", 1000*(id+1));
                 o.push_back(llm_build_context::llm_build_lora_mm(lctx, ctx, split, cur_normed));
             } else {
-                o.push_back(llm_build_context::llm_build_lora_mm(lctx, ctx, split, cur));
+                o.push_back(llm_build_context::llm_build_lora_mm(lctx, ctx, split, inp));
             }
             cb(o.back(), "output", id);
             if (add_normed_name && last_norm) {
                 cb(last_norm, "result_norm", -1);
             }
         }
-        GGML_ASSERT(!o.empty());
-        if (o.size() == 1) {
-            cur = o.front();
-        }
-        else {
-            cur = ggml_concat(ctx, o[0], o[1], 0);
-            for (int id = 2; id < int(o.size()); ++id) {
-                cur = ggml_concat(ctx, cur, o[id], 0);
-            }
-        }
+        cur = llm_join_outputs(lctx.model, ctx, o);
     } else {
         int idx = lctx.model.default_layer_device[lctx.model.hparams.n_layer];
         int idx_out = ggml_backend_sched_get_backend_idx(lctx.sched, lctx.model.output->buffer);
