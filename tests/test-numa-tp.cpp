@@ -25,7 +25,10 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <csignal>
 #include <sched.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 // Replaces the function of the C library, to make it fail and to count the calls.
@@ -174,6 +177,22 @@ static void test_cuts() {
 }
 
 // a rank tensor that was repacked cannot be joined again, but asking for it is harmless
+// does fn end the process with SIGABRT? Runs in a child process, before the worker teams exist.
+template <typename F> static bool aborts(F && fn) {
+    fflush(stdout);
+    const pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        freopen("/dev/null", "w", stderr);
+        prctl(PR_SET_DUMPABLE, 0); // no core file
+        fn();
+        _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+}
+
 static void test_repacked_readback() {
     printf("reading repacked tensors\n");
     for (int dim : {-1, 0, 1}) {
@@ -227,10 +246,13 @@ static void test_rank_memory() {
     ggml_backend_tensor_get(w, out.data(), 4*sizeof(float), 8*sizeof(float)); // a part of it
     assert(!memcmp(out.data(), in.data() + 4, 8*sizeof(float)));
     part[1]->type = GGML_TYPE_I32; // stands for a repacked rank tensor
-    bool thrown = false;
-    try { ggml_backend_tensor_get(w, out.data(), 0, sizeof(float)*640); } catch (const std::runtime_error &) { thrown = true; }
-    assert(thrown);
+    // neither an exception nor zeros: the process ends with a message. The calling code can ask before.
+    assert(!ggml_numa_tp_can_gather(w));
+    for (size_t size : {sizeof(float)*640, sizeof(float)*8}) assert(aborts([&] { ggml_backend_tensor_get(w, out.data(), 0, size); }));
     part[1]->type = GGML_TYPE_F32;
+    assert(ggml_numa_tp_can_gather(w));
+    ggml_backend_tensor_get(w, out.data(), 0, sizeof(float)*640);
+    assert(in == out);
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
 }

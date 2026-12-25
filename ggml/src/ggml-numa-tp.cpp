@@ -433,9 +433,7 @@ GGML_CALL static void split_buffer_set_tensor(ggml_backend_buffer_t, ggml_tensor
     ggml_numa_tp_load(t, [data](void * dst, size_t o, size_t n) { memcpy(dst, (const char *) data + o, n); }, 1u << 20);
 }
 GGML_CALL static void split_buffer_get_tensor(ggml_backend_buffer_t, const ggml_tensor * t, void * data, size_t offset, size_t size) {
-    if (!ggml_numa_tp_gather(t, data, offset, size)) {
-        throw std::runtime_error(std::string("NUMA TP: cannot read ") + t->name);
-    }
+    if (!ggml_numa_tp_gather(t, data, offset, size)) GGML_ABORT("NUMA TP: cannot read %s", t->name);
 }
 GGML_CALL static void split_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     for (auto b : ((split_buffer_context *) buffer->context)->rank) if (b) ggml_backend_buffer_clear(b, value);
@@ -691,6 +689,14 @@ size_t ggml_numa_tp_load(const ggml_tensor * parent, const ggml_numa_tp_read & r
         }
     }
     return staging.size();
+}
+
+bool ggml_numa_tp_can_gather(const ggml_tensor * parent) {
+    try {
+        return !make_cuts(parent).empty();
+    } catch (const std::exception &) {
+        return false;
+    }
 }
 
 bool ggml_numa_tp_gather(const ggml_tensor * parent, void * dst, size_t offset, size_t size) {

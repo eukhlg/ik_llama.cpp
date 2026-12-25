@@ -51,9 +51,11 @@ GGML_API size_t ggml_numa_tp_load(const ggml_tensor * parent, const ggml_numa_tp
 // The inverse: bytes [offset, offset + size) of the unsplit tensor, copied from the ranks without a buffer in between.
 // False (with a message, dst untouched) if the range is outside of the tensor, or if the ranks do not hold pieces of
 // the parent's type any more: run-time repacking interleaves the rows a rank holds, and there is no way back.
-// Reading such a tensor through its backend buffer throws std::runtime_error: that interface returns nothing, and
-// zeros would look like weights.
 GGML_API bool ggml_numa_tp_gather(const ggml_tensor * parent, void * dst, size_t offset, size_t size);
+// Can it be read back at all? ggml_backend_tensor_get() of a tensor that cannot aborts with a message, like it does for
+// a range outside of a tensor: it returns nothing, no exception may leave the backend interface, and zeros would look
+// like weights. Ask first when the weights may have been repacked.
+GGML_API bool ggml_numa_tp_can_gather(const ggml_tensor * parent);
 
 // Backend of one rank. All rank backends of a process share one worker team per node.
 GGML_API ggml_backend_t ggml_backend_numa_rank_init(int rank);
