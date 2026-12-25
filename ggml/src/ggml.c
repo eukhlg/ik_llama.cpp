@@ -3279,6 +3279,7 @@ struct ggml_compute_state_shared {
     atomic_int current_chunk; // currently processing chunk during mul_mat, shared between all the threads
 
     enum ggml_status ec;
+    atomic_int abort_node; // node after which all threads stop, -1: none
     bool owns_numa_barrier;
 
 #ifdef GGML_NUMA_SHARD
@@ -32276,11 +32277,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (state->ith == 0 && cplan->abort_callback && cplan->abort_callback(cplan->abort_callback_data)) {
             state->shared->ec = GGML_STATUS_ABORTED;
+            atomic_store_explicit(&state->shared->abort_node, node_n, memory_order_relaxed);
         }
 
         ggml_barrier(state->shared);
 
-        if (state->shared->ec != GGML_STATUS_SUCCESS) {
+        // Thread 0 may have finished the next node already: a plain flag would stop the others one node early
+        // and leave it alone in the next barrier.
+        if (atomic_load_explicit(&state->shared->abort_node, memory_order_relaxed) == node_n) {
             break;
         }
     }
@@ -32334,6 +32338,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.abort_callback_data     =*/ NULL,
         /*.current_chunk           =*/ 0,
         /*.ec                      =*/ GGML_STATUS_SUCCESS,
+        /*.abort_node              =*/ -1,
         /*.owns_numa_barrier       =*/ false,
 #ifdef GGML_NUMA_SHARD
         /*.node_chunk              =*/ {{ 0 }},
