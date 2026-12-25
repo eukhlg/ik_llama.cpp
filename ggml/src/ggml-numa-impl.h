@@ -45,7 +45,8 @@ bool ggml_numa_tp_requested(void);
 const int32_t * ggml_numa_rank_cpus(int rank, int * count);
 bool ggml_numa_is_rank_cpus(const int32_t * cpus);
 // Pin the calling thread. Costs a system call only if this thread is not pinned to the CPU yet. False (with one
-// message per process) if the system refused; the call is not repeated then.
+// message per process) if the system refused. The allowed CPUs can change, so it is tried again after 1, 2, 4, ...
+// 4096 more calls.
 bool ggml_numa_pin_worker(int cpu);
 // Free and reclaimable memory of a node in bytes (host-wide sysfs view), 0 if unreadable.
 size_t ggml_numa_node_available(int node);

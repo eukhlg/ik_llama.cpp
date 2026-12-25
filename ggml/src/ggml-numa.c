@@ -208,9 +208,14 @@ bool ggml_numa_is_rank_cpus(const int32_t * cpus) {
 }
 
 bool ggml_numa_pin_worker(int cpu) {
-    static _Thread_local int  pinned = -1;
-    static _Thread_local bool ok     = false;
-    if (pinned == cpu) return ok;
+    static _Thread_local int      pinned  = -1;           // the last call that succeeded
+    static _Thread_local int      refused = -1;           // the last call that failed
+    static _Thread_local unsigned skip = 0, interval = 0; // calls to skip, and after the next failure
+    if (cpu >= 0 && pinned == cpu) return true;
+    if (refused == cpu && skip > 0) {
+        --skip;
+        return false;
+    }
     int rv = EINVAL;
     if (cpu >= 0 && cpu < CPU_SETSIZE) {
         cpu_set_t mask;
@@ -218,15 +223,19 @@ bool ggml_numa_pin_worker(int cpu) {
         CPU_SET(cpu, &mask);
         rv = pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
     }
-    pinned = cpu;
-    ok     = rv == 0;
-    if (!ok) {
-        static atomic_flag warned = ATOMIC_FLAG_INIT;
-        if (!atomic_flag_test_and_set(&warned)) {
-            fprintf(stderr, "warning: --numa tp: cannot pin a worker to CPU %d: %s\n", cpu, strerror(rv));
-        }
+    if (rv == 0) {
+        pinned  = cpu;
+        refused = -1;
+        return true;
     }
-    return ok;
+    interval = refused == cpu ? MIN(2*interval, 4096) : 1;
+    refused  = cpu;
+    skip     = interval;
+    static atomic_flag warned = ATOMIC_FLAG_INIT;
+    if (!atomic_flag_test_and_set(&warned)) {
+        fprintf(stderr, "warning: --numa tp: cannot pin a worker to CPU %d: %s\n", cpu, strerror(rv));
+    }
+    return false;
 }
 #else
 const int32_t * ggml_numa_rank_cpus(int rank, int * count) { UNUSED(rank); *count = 0; return NULL; }

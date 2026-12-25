@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -22,8 +23,20 @@
 #include <thread>
 #include <vector>
 
+#include <dlfcn.h>
+#include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
+
+// Replaces the function of the C library, to make it fail and to count the calls.
+static std::atomic<int> g_affinity_calls{0};
+static std::atomic<bool> g_affinity_refused{false};
+extern "C" int pthread_setaffinity_np(pthread_t thread, size_t size, const cpu_set_t * mask) noexcept {
+    ++g_affinity_calls;
+    if (g_affinity_refused) return EINVAL;
+    static const auto next = (int (*)(pthread_t, size_t, const cpu_set_t *)) dlsym(RTLD_NEXT, "pthread_setaffinity_np");
+    return next(thread, size, mask);
+}
 
 using ranges_t = std::vector<std::vector<std::pair<int, int>>>;
 
@@ -372,6 +385,33 @@ static std::vector<int> pinned_threads(int rank) {
     return count;
 }
 
+// a refused CPU is tried again, less and less often, and success is remembered
+static void test_pin_worker() {
+    printf("refused affinity\n");
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    assert(sched_getaffinity(0, sizeof(mask), &mask) == 0);
+    int cpu = 0;
+    while (!CPU_ISSET(cpu, &mask)) ++cpu;
+    std::thread([cpu] {
+        auto calls = [cpu](int n, bool expected) {
+            const int before = g_affinity_calls;
+            for (int i = 0; i < n; ++i) assert(ggml_numa_pin_worker(cpu) == expected);
+            return g_affinity_calls - before;
+        };
+        g_affinity_refused = true;
+        assert(calls(1, false) == 1);
+        const int n = calls(100000, false);
+        assert(n > 10 && n < 50);
+        g_affinity_refused = false;
+        bool ok = false;
+        for (int i = 0; i < 5000 && !ok; ++i) ok = ggml_numa_pin_worker(cpu);
+        assert(ok && calls(1000, true) == 0);
+        assert(!ggml_numa_pin_worker(-1) && !ggml_numa_pin_worker(1 << 20)); // no such CPU
+        assert(calls(1, true) == 0);
+    }).join();
+}
+
 // every rank runs n_threads workers on n_threads different CPUs
 static void check_distribution(int n_threads, const char * when) {
     for (int r = 0; r < 2; ++r) {
@@ -622,6 +662,7 @@ int main() {
     test_teams(rank);
     test_prepared_graphs(rank);
     test_team_size(rank);
+    test_pin_worker();
     test_worker_cpus(rank);
     test_reduce(rank);
     test_failures(rank);
