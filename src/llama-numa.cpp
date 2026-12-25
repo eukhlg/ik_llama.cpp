@@ -979,6 +979,21 @@ static bool llama_add_size(size_t & total, size_t size, size_t align = 1) {
     return true;
 }
 
+// total += a*b, without alignment; false on overflow
+static bool llama_add_product(size_t & total, size_t a, size_t b) {
+    if (b != 0 && a > SIZE_MAX/b) return false;
+    return llama_add_size(total, a*b);
+}
+
+// bytes of n_rows rows with n elements; false on overflow
+static bool llama_rows_size(ggml_type type, int64_t n, int64_t n_rows, size_t & row, size_t & size) {
+    row = size = 0;
+    const size_t block = ggml_blck_size(type), bytes = ggml_type_size(type);
+    if (n < 0 || n_rows < 0 || bytes == 0 || (size_t) n/block > (SIZE_MAX/2)/bytes) return false; // room for the row header
+    row = ggml_row_size(type, n);
+    return llama_add_product(size, row, n_rows);
+}
+
 bool llama_numa_tp_check_memory(const std::map<ggml_backend_buffer_type_t, ggml_context *> & ctx_map,
         const ggml_tensor * output, ggml_type extra_output_type, bool repack) {
     const int n_load_threads = llama_load_threads();
@@ -992,7 +1007,12 @@ bool llama_numa_tp_check_memory(const std::map<ggml_backend_buffer_type_t, ggml_
     for (const auto & [buft, ctx] : ctx_map) {
         if (!ggml_get_first_tensor(ctx)) continue;
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
-            largest_row = std::max(largest_row, ggml_row_size(t->type, t->ne[0]));
+            size_t row = 0, size = 0;
+            if (!llama_rows_size(t->type, t->ne[0], ggml_nrows(t), row, size)) {
+                LLAMA_LOG_ERROR("%s: --numa tp: the size of %s overflows\n", __func__, t->name);
+                return false;
+            }
+            largest_row = std::max(largest_row, row);
         }
         if (buft == ggml_backend_numa_split_buffer_type()) {
             size_t size[GGML_NUMA_TP_RANKS];
@@ -1015,12 +1035,12 @@ bool llama_numa_tp_check_memory(const std::map<ggml_backend_buffer_type_t, ggml_
 
     // Needed for a while, on any node: reading, then the second output layer, then repacking.
     size_t loading = 0, requantizing = 0, repacking = 0;
-    for (int i = 0; i < n_load_threads; ++i) ok = llama_add_size(loading, std::max<size_t>(4u << 20, largest_row)) && ok;
+    ok = llama_add_product(loading, std::max<size_t>(4u << 20, largest_row), n_load_threads) && ok;
     // every loading thread keeps a buffer as large as the largest tensor it has read
     ok = llama_add_size(loading, largest_read > sum_read/n_load_threads ? sum_read : largest_read*n_load_threads) && ok;
     if (output && extra_output_type != GGML_TYPE_COUNT) {
-        const size_t row  = ggml_row_size(extra_output_type, output->ne[0]);
-        const size_t size = row*ggml_nrows(output);
+        size_t row = 0, size = 0;
+        ok = llama_rows_size(extra_output_type, output->ne[0], ggml_nrows(output), row, size) && ok;
         if (auto split = (const ggml_split_tensor_t *) output->extra) {
             for (int r = 0; r < GGML_NUMA_TP_RANKS; ++r) {
                 if (split->splits[r]) ok = llama_add_size(rank[r], row*ggml_nrows(split->splits[r]), huge) && ok;
@@ -1031,7 +1051,8 @@ bool llama_numa_tp_check_memory(const std::map<ggml_backend_buffer_type_t, ggml_
         ok = llama_add_size(requantizing, ggml_nbytes(output)) && llama_add_size(requantizing, size) && ok;
     }
     if (repack) { // up to 16 rows in every thread
-        for (unsigned i = 0; i < std::max(1u, std::thread::hardware_concurrency()/2); ++i) ok = llama_add_size(repacking, 16*largest_row) && ok;
+        size_t rows = 0;
+        ok = llama_add_product(rows, 16, std::max(1u, std::thread::hardware_concurrency()/2)) && llama_add_product(repacking, rows, largest_row) && ok;
     }
     const size_t temporary = std::max({loading, requantizing, repacking});
 
@@ -1050,7 +1071,7 @@ bool llama_numa_tp_check_memory(const std::map<ggml_backend_buffer_type_t, ggml_
         const size_t avail = ggml_numa_node_available(r);
         known = known && avail > 0;
         avail_total += avail;
-        if (avail && rank[r] + margin > avail) {
+        if (avail && (rank[r] > SIZE_MAX - margin || rank[r] + margin > avail)) {
             LLAMA_LOG_ERROR("%s: --numa tp: rank %d (node %d) needs %.2f GiB + 1 GiB margin for its weights, %.2f GiB available\n",
                     __func__, r, ggml_numa_node_id(r), rank[r]/1073741824.0, avail/1073741824.0);
             return false;
