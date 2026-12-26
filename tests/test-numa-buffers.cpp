@@ -1,7 +1,7 @@
 // Compare owned rows with the same graphs run before NUMA initialization.
 #undef NDEBUG
 #include "ggml-backend.h"
-#include "ggml-numa.h"
+#include "ggml-numa-impl.h"
 
 #include <cassert>
 #include <cstdio>
@@ -79,6 +79,39 @@ static std::vector<float> run(ggml_backend_t cpu, shape s, bool shard) {
     for (auto * t : outputs) {
         if (t) result.insert(result.end(), (float *)t->data, (float *)t->data + ggml_nelements(t));
     }
+    if (shard && s.cols == 1024 && s.type == GGML_TYPE_F32) {
+        auto plan = ggml_graph_plan(graph, s.threads);
+        assert(plan.numa_input_size >= GGML_NUMA_INPUT_MIN);
+        ggml_numa_inputs inputs = {};
+        std::vector<uint8_t> work(plan.work_size);
+        plan.work_data = work.data();
+        auto check = [&]() {
+            for (auto * t : outputs) memset(t->data, 0, ggml_nbytes(t));
+            assert(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS);
+            size_t offset = 0;
+            for (auto * t : outputs) {
+                assert(memcmp(result.data() + offset, t->data, ggml_nbytes(t)) == 0);
+                offset += ggml_nelements(t);
+            }
+        };
+
+        // Fail the last allocation and verify the shared fallback.
+        ggml_numa_inputs_prepare(&inputs, &plan, [](size_t size, int node) -> void * {
+            return node == ggml_numa_node_count() - 1 ? nullptr : ggml_numa_alloc(size, node);
+        });
+        assert(!plan.numa_inputs && !inputs.size);
+        for (auto * ptr : inputs.data) assert(!ptr);
+        check();
+
+        // Every node must produce exactly the bytes left by the shared run.
+        ggml_numa_inputs_prepare(&inputs, &plan, ggml_numa_alloc);
+        assert(plan.numa_inputs == &inputs && inputs.size == plan.numa_input_size);
+        assert(inputs.copy == (strcmp(getenv("GGML_NUMA_INPUT_MODE"), "copy") == 0));
+        for (int n = 0; n < nodes; ++n) memset(inputs.data[n], n + 1, inputs.size);
+        check();
+        for (int n = 0; n < nodes; ++n) assert(memcmp(inputs.data[n], work.data(), inputs.size) == 0);
+        ggml_numa_inputs_free(&inputs);
+    }
     if (shard) {
         for (auto * t : w) ggml_numa_tensor_clear_copies(t);
     }
@@ -106,12 +139,15 @@ int main() {
         puts("test-numa-buffers: skipped, needs at least two NUMA nodes");
         return 77;
     }
-    int i = 0;
-    for (auto s : cases) {
-        auto result = run(cpu, s, true);
-        const auto & expected = reference[i++];
-        assert(result.size() == expected.size());
-        assert(memcmp(result.data(), expected.data(), result.size()*sizeof(float)) == 0);
+    for (const char * mode : { "copy", "convert" }) {
+        assert(setenv("GGML_NUMA_INPUT_MODE", mode, 1) == 0);
+        int i = 0;
+        for (auto s : cases) {
+            auto result = run(cpu, s, true);
+            const auto & expected = reference[i++];
+            assert(result.size() == expected.size());
+            assert(memcmp(result.data(), expected.data(), result.size()*sizeof(float)) == 0);
+        }
     }
     ggml_backend_free(cpu);
     puts("test-numa-buffers: OK");

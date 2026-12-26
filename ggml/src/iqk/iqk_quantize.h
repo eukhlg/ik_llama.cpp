@@ -410,6 +410,10 @@ void dequantize_row_ms_i2s(const void * GGML_RESTRICT x, float * GGML_RESTRICT y
 
 typedef void (*to_float_t)  (const void * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 typedef void (*from_float_t)(const float * GGML_RESTRICT x, void  * GGML_RESTRICT y, int64_t k);
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+int iqk_quantize_group_size(int type);
+#endif
+
 void iqk_quantize_any(int from_type, int to_type,
                       int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
                       uint64_t nb0, uint64_t nb1, uint64_t nb2, uint64_t nb3,

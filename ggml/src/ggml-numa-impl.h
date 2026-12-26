@@ -15,6 +15,10 @@
 #ifdef GGML_NUMA_SHARD
 
 #include "ggml-numa.h"
+#ifndef GGML_USE_CUDA
+#include <stdlib.h>
+#include <string.h>
+#endif
 
 // Internal NUMA implementation details. Not part of the installed API.
 #ifdef __cplusplus
@@ -35,6 +39,56 @@ void ggml_numa_shard_omp_cpuset(cpu_set_t * cpuset);
 void ggml_numa_shard_init_placement(const cpu_set_t * allowed, uint32_t n_nodes, int * shard_nodes, uint32_t * n_shard_nodes);
 // Logical CPU for this worker, or -1 to use its node's allowed mask.
 int ggml_numa_shard_cpu(int node, int ith, int nth);
+#endif
+
+// Inverse boundary of ggml_numa_node_for_thread(), including odd teams.
+static inline int ggml_numa_first_thread(int node, int nth, int n_nodes) {
+    return (node * nth + n_nodes - 1) / n_nodes;
+}
+
+#ifndef GGML_USE_CUDA
+// Trial cutoff between the 6.25 MiB and 25 MiB prompt inputs.
+#ifndef GGML_NUMA_INPUT_MIN
+#define GGML_NUMA_INPUT_MIN (8u << 20)
+#endif
+
+struct ggml_numa_inputs {
+    void * data[GGML_NUMA_MAX_NODES];
+    size_t size;
+    bool copy;
+};
+
+static inline void ggml_numa_inputs_free(struct ggml_numa_inputs * inputs) {
+    for (int i = 0; i < GGML_NUMA_MAX_NODES; ++i) {
+        ggml_numa_free(inputs->data[i], inputs->size);
+        inputs->data[i] = NULL;
+    }
+    inputs->size = 0;
+}
+
+static inline void ggml_numa_inputs_prepare(struct ggml_numa_inputs * inputs, struct ggml_cplan * plan,
+        void * (*alloc)(size_t, int)) {
+    const size_t size = plan->numa_input_size;
+    plan->numa_inputs = NULL;
+    if (size < GGML_NUMA_INPUT_MIN || !ggml_numa_shard_active()) return;
+    const int nodes = ggml_numa_node_count();
+    if (plan->n_threads < nodes) return;
+    const char * mode = getenv("GGML_NUMA_INPUT_MODE");
+    if (!mode || (strcmp(mode, "copy") && strcmp(mode, "convert"))) return;
+    if (size > inputs->size) {
+        ggml_numa_inputs_free(inputs);
+        inputs->size = size;
+        for (int i = 0; i < nodes; ++i) {
+            inputs->data[i] = alloc(size, i);
+            if (!inputs->data[i]) {
+                ggml_numa_inputs_free(inputs);
+                return;
+            }
+        }
+    }
+    inputs->copy = strcmp(mode, "copy") == 0;
+    plan->numa_inputs = inputs;
+}
 #endif
 
 // Directly placed weights share the original storage across nodes.

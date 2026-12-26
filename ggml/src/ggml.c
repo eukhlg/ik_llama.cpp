@@ -19612,6 +19612,42 @@ static bool ggml_nt_aec_fold(const struct ggml_cgraph * cgraph, int node_n, cons
 
 #endif
 
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+static char * ggml_numa_local_input(const struct ggml_compute_params * params, size_t bytes, int * rank, int * count) {
+    const struct ggml_numa_inputs * inputs = params->shared->cplan->numa_inputs;
+    if (!inputs || bytes < GGML_NUMA_INPUT_MIN || bytes > inputs->size) return params->wdata;
+    const int nodes = ggml_numa_node_count();
+    if (params->nth < nodes) return params->wdata;
+    const int node = ggml_numa_node_for_thread(params->ith, params->nth);
+    if (!inputs->copy) {
+        const int first = ggml_numa_first_thread(node, params->nth, nodes);
+        *rank = params->ith - first;
+        *count = ggml_numa_first_thread(node + 1, params->nth, nodes) - first;
+    }
+    return inputs->data[node];
+}
+
+static void ggml_numa_copy_input(const struct ggml_compute_params * params, size_t rows, size_t stride) {
+    const struct ggml_numa_inputs * inputs = params->shared->cplan->numa_inputs;
+    const int nodes = ggml_numa_node_count();
+    const int node = ggml_numa_node_for_thread(params->ith, params->nth);
+    const int first = ggml_numa_first_thread(node, params->nth, nodes);
+    const int rank = params->ith - first;
+    const int count = ggml_numa_first_thread(node + 1, params->nth, nodes) - first;
+    // Both converters round up the number of row groups per worker.
+    const size_t per = (rows + params->nth - 1)/params->nth;
+    for (int src = 0; src < nodes; ++src) {
+        if (src == node) continue;
+        const size_t start = MIN(rows, per*ggml_numa_first_thread(src, params->nth, nodes));
+        const size_t n = MIN(rows, per*ggml_numa_first_thread(src + 1, params->nth, nodes)) - start;
+        const size_t lo = (start + n*rank/count)*stride;
+        const size_t hi = (start + n*(rank + 1)/count)*stride;
+        if (hi > lo) memcpy((char *)inputs->data[node] + lo, (char *)inputs->data[src] + lo, hi - lo);
+    }
+    ggml_barrier(params->shared);
+}
+#endif
+
 static int ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst,
@@ -19668,6 +19704,9 @@ static int ggml_compute_forward_mul_mat(
     }
 #endif
 
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+    struct ggml_compute_params local;
+#endif
     if (src1->type != vec_dot_type) {
         char * wdata = params->wdata;
 
@@ -19689,8 +19728,20 @@ static int ggml_compute_forward_mul_mat(
                 work_buffer += ne13*nbw3 + ith*ne10*sizeof(float);
                 GGML_ASSERT(params->wsize >= ne13*nbw3 + nth*ne10*sizeof(float));
             }
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+            int rank = ith, count = nth;
+            wdata = ggml_numa_local_input(params, ne13*nbw3, &rank, &count);
+            if (wdata != params->wdata) {
+                local = *params;
+                local.wdata = wdata;
+                params = &local;
+            }
+            iqk_quantize_any(src1->type, vec_dot_type, ne10, ne11, ne12, ne13, nb10, nb11, nb12, nb13,
+                    src1->data, wdata, work_buffer, type_traits[src1->type].to_float, from_float, rank, count);
+#else
             iqk_quantize_any(src1->type, vec_dot_type, ne10, ne11, ne12, ne13, nb10, nb11, nb12, nb13,
                     src1->data, wdata, work_buffer, type_traits[src1->type].to_float, from_float, ith, nth);
+#endif
         }
 #endif
         if (!done) {
@@ -19718,6 +19769,12 @@ static int ggml_compute_forward_mul_mat(
         }
 
         ggml_barrier(params->shared);
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA) && GGML_USE_IQK_MULMAT
+        if (params == &local && params->shared->cplan->numa_inputs->copy) {
+            const int group = iqk_quantize_group_size(vec_dot_type);
+            ggml_numa_copy_input(params, ne11*ne12*ne13/group, nbw1*group);
+        }
+#endif
 
 #if IK_PRINT_TIMING
         int64_t t2 = ggml_time_us();
@@ -20619,8 +20676,15 @@ static void ggml_compute_forward_mul_mat_up_gate(
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
     const int64_t nr1  = ne11*ne12*ne13;
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+    int rank = ith, count = nth;
+    wdata = ggml_numa_local_input(params, ne13*nbw3, &rank, &count);
+    const int64_t dr1  = (nr1 + count - 1)/count;
+    const int64_t ir10 = dr1*rank;
+#else
     const int64_t dr1  = (nr1 + nth - 1)/nth;
     const int64_t ir10 = dr1*ith;
+#endif
     const int64_t ir11 = MIN(ir10 + dr1, nr1);
 
     for (int64_t ir1 = ir10; ir1 < ir11; ++ir1) {
@@ -20633,6 +20697,11 @@ static void ggml_compute_forward_mul_mat_up_gate(
     }
 
     ggml_barrier(params->shared);
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+    if (wdata != params->wdata && params->shared->cplan->numa_inputs->copy) {
+        ggml_numa_copy_input(params, nr1, nbw1);
+    }
+#endif
 
     float limit = *(const float *)(dst->op_params + 1);
     const float situ_beta = *(const float *)(dst->op_params + 2);
@@ -32047,6 +32116,9 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
 
                     if (node->src[1]->type != vec_dot_type) {
                         cur = ggml_row_size(vec_dot_type, node->src[1]->ne[0]) * ggml_nrows(node->src[1]);
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+                        cplan.numa_input_size = MAX(cplan.numa_input_size, cur);
+#endif
                         if (node->src[1]->type != GGML_TYPE_F32) {
                             cur += n_tasks*node->src[1]->ne[0]*sizeof(float); // src1->type -> f32 -> vec_dot_type
                         }
@@ -32088,6 +32160,9 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
                     const enum ggml_type vec_dot_type = type_traits[src0->type].vec_dot_type;
                     if (src2->type != vec_dot_type) {
                         cur += ggml_row_size(vec_dot_type, src2->ne[0]) * ggml_nrows(src2);
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+                        cplan.numa_input_size = MAX(cplan.numa_input_size, cur);
+#endif
                     }
                 } break;
             case GGML_OP_OUT_PROD:

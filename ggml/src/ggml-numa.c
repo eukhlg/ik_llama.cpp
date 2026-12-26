@@ -61,11 +61,6 @@ void ggml_numa_order_cpus(struct ggml_numa_cpu * cpus, int count) {
 }
 
 #if defined(__gnu_linux__)
-// Inverse boundary of ggml_numa_node_for_thread(), including odd teams.
-static int ggml_numa_first_thread(int node, int nth, int n_nodes) {
-    return (node * nth + n_nodes - 1) / n_nodes;
-}
-
 // The first CPU in a sysfs list identifies the whole group, even when that
 // CPU itself is outside the inherited mask. Never use it as a pin target.
 static int read_cpu_id(int cpu, const char * file) {

@@ -807,6 +807,9 @@ ggml_backend_buffer_type_t ggml_backend_cpu_hbm_buffer_type(void) {
 #endif
 
 struct ggml_backend_cpu_context {
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+    ggml_numa_inputs inputs;
+#endif
     int n_threads;
     void * work_data;
     size_t work_size;
@@ -829,6 +832,9 @@ GGML_CALL static const char * ggml_backend_cpu_name(ggml_backend_t backend) {
 
 GGML_CALL static void ggml_backend_cpu_free(ggml_backend_t backend) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+    ggml_numa_inputs_free(&cpu_ctx->inputs);
+#endif
     free(cpu_ctx->work_data);
     free(cpu_ctx);
     free(backend);
@@ -841,6 +847,9 @@ GGML_CALL static ggml_backend_buffer_type_t ggml_backend_cpu_get_default_buffer_
 }
 
 struct ggml_backend_plan_cpu {
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+    ggml_numa_inputs inputs;
+#endif
     struct ggml_cplan cplan;
     struct ggml_cgraph cgraph;
 };
@@ -861,6 +870,10 @@ GGML_CALL static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(gg
         }
     }
 
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+    cpu_plan->inputs = {};
+    ggml_numa_inputs_prepare(&cpu_plan->inputs, &cpu_plan->cplan, ggml_numa_alloc);
+#endif
     cpu_plan->cplan.abort_callback      = cpu_ctx->abort_callback;
     cpu_plan->cplan.abort_callback_data = cpu_ctx->abort_callback_data;
     cpu_plan->cplan.moe_expert_prefetch = cpu_ctx->moe_expert_prefetch;
@@ -873,6 +886,9 @@ GGML_CALL static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(gg
 GGML_CALL static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backend_graph_plan_t plan) {
     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
 
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+    ggml_numa_inputs_free(&cpu_plan->inputs);
+#endif
     free(cpu_plan->cplan.work_data);
     free(cpu_plan);
 
@@ -902,6 +918,9 @@ GGML_CALL static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t 
         cpu_ctx->work_size = cplan.work_size;
     }
     cplan.work_data = (uint8_t *)cpu_ctx->work_data;
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+    ggml_numa_inputs_prepare(&cpu_ctx->inputs, &cplan, ggml_numa_alloc);
+#endif
 
     cplan.abort_callback      = cpu_ctx->abort_callback;
     cplan.abort_callback_data = cpu_ctx->abort_callback_data;
@@ -996,6 +1015,9 @@ ggml_backend_t ggml_backend_cpu_init(void) {
     }
 
     ctx->n_threads           = GGML_DEFAULT_N_THREADS;
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+    ctx->inputs = {};
+#endif
     ctx->work_data           = NULL;
     ctx->work_size           = 0;
     ctx->abort_callback      = NULL;

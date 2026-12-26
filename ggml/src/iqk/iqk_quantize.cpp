@@ -344,6 +344,12 @@ static inline int num_rows([[maybe_unused]] ggml_type type) {
 
 }
 
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+int iqk_quantize_group_size(int type) {
+    return num_rows(ggml_type(type));
+}
+#endif
+
 void iqk_quantize_any(int from_type, int to_type,
                       int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
                       uint64_t nb0, uint64_t nb1, uint64_t nb2, uint64_t nb3,

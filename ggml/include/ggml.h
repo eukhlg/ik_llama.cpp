@@ -908,6 +908,10 @@ extern "C" {
         // optional CPU affinity: pin worker ith to cpu_affinity[ith % n_cpu_affinity]
         const int32_t * cpu_affinity;
         int32_t         n_cpu_affinity;
+#if defined(GGML_NUMA_SHARD) && !defined(GGML_USE_CUDA)
+        size_t           numa_input_size;
+        struct ggml_numa_inputs * numa_inputs;
+#endif
     };
 
     enum ggml_cgraph_eval_order {
