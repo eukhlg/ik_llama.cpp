@@ -7,6 +7,7 @@
 
 #include "llama-context.h"
 #include "llama-decode-stats.h"
+#include "ggml-barrier-stats.h"
 
 static int env_int(const char * name) { const char * v = getenv(name); return v ? atoi(v) : 0; }
 
@@ -302,13 +303,14 @@ void llama_decode_stats::print() {
 }
 
 bool llama_decode_stats_reset(llama_context * ctx) {
-    if (!ctx->decode_stats) return false;
-    ctx->decode_stats->reset();
-    return true;
+    ggml_barrier_stats_reset();
+    if (ctx->decode_stats) ctx->decode_stats->reset();
+    return ctx->decode_stats || ggml_barrier_stats_per_request();
 }
 
 void llama_decode_stats_print(llama_context * ctx) {
     if (ctx->decode_stats) ctx->decode_stats->print();
+    ggml_barrier_stats_print();
 }
 
 void llama_decode_stats_set_replay(llama_context * ctx, bool on) {

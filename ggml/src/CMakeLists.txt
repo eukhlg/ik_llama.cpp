@@ -1396,7 +1396,7 @@ add_library(ggml
             )
 
 if (GGML_INSTRUMENTATION)
-    target_sources(ggml PRIVATE ggml-instrumentation.h ggml-instrumentation.c)
+    target_sources(ggml PRIVATE ggml-instrumentation.h ggml-instrumentation.c ggml-barrier-stats.h ggml-barrier-stats.c)
     # Public: llama_context and the server keep counters
     list(APPEND GGML_CDEF_PUBLIC GGML_INSTRUMENTATION)
 endif()

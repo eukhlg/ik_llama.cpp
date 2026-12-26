@@ -14,6 +14,7 @@
 #include "ggml-numa-impl.h"
 #include "ggml-moe-prefetch.h"
 #include "ggml-instrumentation.h"
+#include "ggml-barrier-stats.h"
 #include "iqk/iqk_quantize.h"
 #include "iqk/iqk_cpu_ops.h"
 #if GGML_USE_IQK_MULMAT
@@ -5275,6 +5276,15 @@ static void ggml_barrier(struct ggml_compute_state_shared * shared) {
     ggml_barrier_impl(shared);
 #endif
 }
+
+#ifdef GGML_INSTRUMENTATION
+static void ggml_barrier_timed(struct ggml_compute_state_shared * shared) {
+    const bool timed = ggml_barrier_stats_arrive();
+    ggml_barrier(shared);
+    if (timed) ggml_barrier_stats_leave();
+}
+#define ggml_barrier ggml_barrier_timed
+#endif
 
 // TODO: make this somehow automatically executed
 //       some sort of "sentry" mechanism
@@ -32296,6 +32306,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     int64_t t_eval  = 0;
 #endif
 
+    GGML_INSTR(ggml_barrier_stats_worker_begin(cgraph, state->ith,
+            state->shared->owns_numa_barrier ? ggml_numa_node_for_thread(state->ith, state->shared->n_threads) : -1);)
     GGML_INSTR(struct ggml_instr_worker instr; ggml_instr_worker_begin(&instr, cgraph, state->ith);)
 
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
@@ -32306,6 +32318,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #if IK_PRINT_TIMING
         int64_t tim1 = ggml_time_us();
 #endif
+        GGML_INSTR(ggml_barrier_stats_node(node_n);)
         GGML_INSTR(ggml_instr_node_begin(&instr, node_n);)
         node_n = ggml_compute_forward(&params, node, cgraph, node_n);
         GGML_INSTR(ggml_instr_node_computed(&instr);)
@@ -32325,6 +32338,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             break;
         }
     }
+    GGML_INSTR(ggml_barrier_stats_worker_end(state->ith);)
 #if IK_PRINT_TIMING
     int64_t t_end = ggml_time_us();
     if (state->ith == 0) printf("ggml_barrier(...): %d us\n", (int)(t_end - t_start - t_eval));
@@ -32371,6 +32385,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         /*.node_chunk              =*/ {{ 0 }},
 #endif
     };
+
+    GGML_INSTR(ggml_barrier_stats_graph_begin(cgraph);)
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
@@ -32448,6 +32464,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     if (state_shared.owns_numa_barrier) {
         ggml_numa_barrier_release();
     }
+    GGML_INSTR(ggml_barrier_stats_graph_end(cgraph, n_threads);)
 
 #if defined(__gnu_linux__)
     if (restore_affinity) {

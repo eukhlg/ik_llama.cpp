@@ -9,6 +9,8 @@
 #include "ggml-numa-impl.h"
 #include "ggml-impl.h"
 #include "ggml-backend.h"
+#include "ggml-instrumentation.h"
+#include "ggml-barrier-stats.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -822,6 +824,7 @@ void ggml_numa_barrier_wait(void) {
         }
     }
 
+    GGML_INSTR(ggml_barrier_stats_leader();)
     if (node_nth > 1) {
         atomic_fetch_add(&g_numa_barrier.node[node]->release, 1);
     }
