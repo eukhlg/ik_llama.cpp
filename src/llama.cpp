@@ -9104,6 +9104,7 @@ static int llama_decode_internal(
         const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch);
         ckpt.conv_offset = capture_conv ? (int) cur_token : -1;
         const uint64_t state_hash      = model_state_hash(lctx);
+        LLAMA_STATS(lctx, begin(lctx, n_tokens, cur_token + n_tokens >= n_tokens_all));
         if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash)) {
             lctx.reset_scheduler();
             ggml_backend_sched_set_eval_callback(lctx.sched, lctx.cparams.cb_eval, lctx.cparams.cb_eval_user_data);
@@ -9118,6 +9119,7 @@ static int llama_decode_internal(
 
             gf = llm_build_context::llama_build_graph(lctx, u_batch, false);
             ckpt.conv_offset = -1;
+            LLAMA_STATS(lctx, lap(llama_decode_stats::BUILD));
             if (gf == nullptr) {
                 return GGML_STATUS_FAILED;
             }
@@ -9162,6 +9164,8 @@ static int llama_decode_internal(
                     prev.reset();
                 }
             }
+            LLAMA_STATS(lctx, lap(llama_decode_stats::ALLOC));
+            LLAMA_STATS(lctx, built());
         } else {
             //printf("Reusing graph with type = %d, n_kv = %d, n_tokens = %d\n", cparams.mtp_op_type, (int)prev->n_kv, (int)prev->n_tokens);
             gf = prev->graph;
@@ -9254,7 +9258,9 @@ static int llama_decode_internal(
         tim1 = ggml_time_us();
 #endif
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);
+        LLAMA_STATS(lctx, lap(llama_decode_stats::INPUTS));
         try {
+            LLAMA_INSTR(llama_decode_stats::recording recording(lctx.decode_stats.get());)
             llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
         } catch (const std::exception & e) {
             LLAMA_LOG_ERROR("%s: graph compute failed: %s\n", __func__, e.what());
@@ -9368,6 +9374,7 @@ static int llama_decode_internal(
         }
 
         // extract logits
+        LLAMA_STATS(lctx, lap(llama_decode_stats::COMPUTE));
         {
             const bool dflash_skip_logits = (llm_arch_is_dflash_family(lctx.model.arch)
                 && !lctx.dflash.draft_tokens.empty()
@@ -9415,6 +9422,8 @@ static int llama_decode_internal(
             printf("get_result(...): %d us\n", int(tim2-tim1));
 #endif
         }
+
+        LLAMA_STATS(lctx, lap(llama_decode_stats::LOGITS));
 
         // extract embeddings
         //if (embd && (cparams.mtp_op_type == MTP_OP_NONE || cparams.mtp_op_type == MTP_OP_DRAFT_GEN)) {
@@ -9489,6 +9498,7 @@ static int llama_decode_internal(
             }
         }
 
+        LLAMA_STATS(lctx, lap(llama_decode_stats::HIDDEN));
         n_outputs_prev += lctx.n_outputs;
         n_outputs_prev_embd += (has_mtp && embd) ? embd->ne[1] : lctx.n_outputs;
         cur_token += n_tokens;
@@ -11613,6 +11623,7 @@ struct llama_context * llama_init_from_model(
 }
 
 void llama_free(struct llama_context * ctx) {
+    LLAMA_INSTR(if (ctx) llama_decode_stats_print(ctx);)
     delete ctx;
 }
 
@@ -12609,6 +12620,7 @@ int llama_spec_ckpt_init(struct llama_context * ctx, llama_ckpt_data ckpt_type, 
 }
 
 bool llama_spec_ckpt_save(struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id) {
+    LLAMA_INSTR(llama_decode_stats::save_timer timer(ctx->decode_stats.get());)
     auto & kv = ctx->kv_self;
     auto & ckpt = kv.llama_get_ckpt(ckpt_type);
 
@@ -12765,6 +12777,7 @@ static bool restore_conv_windows(llama_context & lctx, int step, llama_seq_id sl
 enum llama_spec_ckpt_restore_result llama_spec_ckpt_restore_ex(
         struct llama_context * ctx, llama_ckpt_data ckpt_type, llama_seq_id seq_id,
         llama_pos n_past, int accepted_step) {
+    LLAMA_INSTR(llama_decode_stats::restore_timer timer(ctx->decode_stats.get());)
     auto & kv = ctx->kv_self;
     auto & ckpt = kv.llama_get_ckpt(ckpt_type);
 
@@ -15428,7 +15441,9 @@ int32_t llama_encode(
 int32_t llama_decode(
         struct llama_context * ctx,
           struct llama_batch   batch) {
+    LLAMA_STATS(*ctx, enter());
     const int ret = llama_decode_internal(*ctx, batch);
+    LLAMA_STATS(*ctx, leave());
     if (ret < 0) {
         LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
     }
@@ -16906,6 +16921,7 @@ void llama_set_draft_input_hidden_state(struct llama_context * ctx, const float 
 
 void llama_set_mtp_target_context(struct llama_context * ctx, struct llama_context * target_ctx) {
     ctx->mtp_target_ctx = target_ctx;
+    LLAMA_INSTR(if (ctx->decode_stats && target_ctx && target_ctx->decode_stats) ctx->decode_stats->share_clock(*target_ctx->decode_stats);)
 }
 
 size_t llama_fill_from_utf8(void* utf8, void* cpts, void* scripts) {

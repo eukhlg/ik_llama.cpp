@@ -3,6 +3,7 @@
 #include "common.h"
 #include "ggml.h"
 #include "llama.h"
+#include "llama-decode-stats.h"
 #include "llama-spec-features-dflash.h"
 #include "log.h"
 #include "ngram-cache.h"
@@ -2729,6 +2730,7 @@ bool common_speculative_checkpoint_restore(
     const int step = (int) ids.size() - 1;
     const enum llama_spec_ckpt_restore_result restore_result = llama_spec_ckpt_restore_ex(
             ctx, spec_ckpt, seq_id, ckpt.n_past, ckpt.mode == LLAMA_SPEC_CKPT_PER_STEP ? step : 0);
+    LLAMA_INSTR(llama_decode_stats_set_replay(ctx, restore_result == LLAMA_SPEC_CKPT_RESTORE_BASE_REPLAY_REQUIRED);)
     if (restore_result == LLAMA_SPEC_CKPT_RESTORE_FAILED) {
         LOG_ERR("%s: seq_id=%d speculative checkpoint restore failed\n", __func__, (int) seq_id);
         common_speculative_checkpoint_discard(ckpt, ctx);

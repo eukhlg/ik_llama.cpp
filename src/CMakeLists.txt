@@ -157,6 +157,11 @@ add_library(llama
             graphs/build_spark2_5.cpp
             )
 
+if (GGML_INSTRUMENTATION)
+    target_sources(llama PRIVATE llama-decode-stats.h llama-decode-stats.cpp)
+    target_include_directories(llama PUBLIC ../ggml/src)
+endif()
+
 if (GGML_NUMA_SHARD)
     target_sources(llama PRIVATE llama-numa.h llama-numa.cpp)
 endif()

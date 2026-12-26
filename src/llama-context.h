@@ -3,6 +3,7 @@
 #include "llama-impl.h"
 #include "llama-cparams.h"
 #include "llama-sampling.h"
+#include "llama-decode-stats.h"
 
 #include "llama-spec-features.h"
 
@@ -882,6 +883,8 @@ struct llama_context {
     std::vector<uint8_t> swa_compact_buf;
 
     ggml_backend_t ggml_backend_by_name(const char * name);
+
+    LLAMA_INSTR(std::unique_ptr<llama_decode_stats> decode_stats = llama_decode_stats::create();) // NULL: off
 
     struct Prev;
     std::unique_ptr<Prev> prev;

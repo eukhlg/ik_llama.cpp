@@ -2,6 +2,7 @@
 #include "server-decision.h"
 #include "server-queue.h"
 #include "speculative.h"
+#include "llama-decode-stats.h"
 #include "json-schema-to-grammar.h"
 #include <nlohmann/json_fwd.hpp>
 
@@ -178,6 +179,20 @@ struct server_slot {
     int32_t n_draft_accepted = 0;   // Draft tokens actually accepted
     std::vector<int32_t> n_draft_by_depth;
     std::vector<int32_t> n_draft_accepted_by_depth;
+
+#ifdef GGML_INSTRUMENTATION
+    // LLAMA_DECODE_STATS=1. An iteration is one evaluation of the target with the last token and a draft, if there is one.
+    struct {
+        bool    on = false;
+        int32_t no_attempt = 0; // no room for a draft or no speculation
+        int32_t empty = 0;      // nothing proposed
+        int32_t discarded = 0;  // proposed less than the minimum, not verified
+        int32_t n_discarded = 0; // ... tokens
+        std::map<std::pair<int32_t, int32_t>, int32_t> verified; // {draft, accepted tokens} -> iterations
+    } iterations;
+    void reset_decode_stats();
+    void print_decode_stats() const; // the evaluations of all slots since the last request ended
+#endif
 
     int32_t n_past_se = 0; // self-extend
 

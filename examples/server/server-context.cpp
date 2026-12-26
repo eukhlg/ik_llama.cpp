@@ -937,7 +937,39 @@ size_t server_slot::find_stopping_strings(const std::string& text, const size_t 
     return stop_pos;
 }
 
+#ifdef GGML_INSTRUMENTATION
+void server_slot::reset_decode_stats() {
+    iterations = {};
+    iterations.on = llama_decode_stats_reset(ctx);
+    for (const auto * dft : common_speculative_get_draft_contexts(spec)) llama_decode_stats_reset(const_cast<llama_context *>(dft));
+}
+
+void server_slot::print_decode_stats() const {
+    if (!iterations.on) return;
+    fprintf(stderr, "DECODE STATS: request      prompt_tokens %d prompt_ms %.1f tokens %d gen_ms %.1f\n",
+            n_prompt_tokens_processed, t_prompt_processing, n_decoded, t_token_generation);
+    int32_t n = iterations.no_attempt + iterations.empty + iterations.discarded, drafted = 0, accepted = 0;
+    std::string outcomes;
+    for (const auto & [k, count] : iterations.verified) {
+        n        += count;
+        drafted  += k.first*count;
+        accepted += k.second*count;
+        outcomes += " " + std::to_string(k.first) + "/" + std::to_string(k.second) + ":" + std::to_string(count);
+    }
+    if (n > 0) {
+        // the first token comes from the prompt; tokens after the end of the answer are dropped
+        fprintf(stderr, "DECODE STATS: iterations   %d no_attempt %d empty %d discarded %d | tokens drafted %d verified %d accepted %d "
+                "sampled %d dropped %d | draft/accepted:iterations%s\n", n, iterations.no_attempt, iterations.empty, iterations.discarded,
+                drafted + iterations.n_discarded, drafted, accepted, 1 + n + accepted, 1 + n + accepted - n_decoded, outcomes.c_str());
+    }
+    llama_decode_stats_print(ctx);
+    for (const auto * dft : common_speculative_get_draft_contexts(spec)) llama_decode_stats_print(const_cast<llama_context *>(dft));
+    fprintf(stderr, "DECODE STATS: end of request\n");
+}
+#endif
+
 void server_slot::print_timings() const {
+    LLAMA_INSTR(print_decode_stats();)
     char buffer[512];
     double t_prompt = t_prompt_processing / n_prompt_tokens_processed;
     double n_prompt_second = 1e3 / t_prompt_processing * n_prompt_tokens_processed;
@@ -4282,6 +4314,8 @@ void server_context::add_sampled_tokens() {
             const int min_usable_draft = slot.params.speculative.get_min_usable_stage_n_min();
             if (!slot.spec_target_only && min_usable_draft > (int)draft.size()) {
                 SLT_DBG(slot, "ignoring small draft: %d < %d\n", (int)draft.size(), min_usable_draft);
+                LLAMA_INSTR((draft.empty() ? slot.iterations.empty : slot.iterations.discarded)++;)
+                LLAMA_INSTR(slot.iterations.n_discarded += draft.size();)
                 // fallback to normal decoding
                 slot.i_batch = slot.i_batch_dft[0];
                 slot.drafted.clear();
@@ -4312,6 +4346,7 @@ void server_context::add_sampled_tokens() {
         }
         else {
             // no speculative decoding
+            LLAMA_INSTR(slot.iterations.no_attempt++;)
             slot.i_batch = batch.n_tokens;
 
             common_batch_add(batch, slot.sampled, (llama_pos)system_tokens.size() + slot.cache_tokens.pos_next(), { slot.id }, true);
@@ -4774,6 +4809,7 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                         });
 
                     slot.t_start_process_prompt = ggml_time_us();
+                    LLAMA_INSTR(slot.reset_decode_stats();)
                     slot.t_start_generation = 0;
 
                     if (slot.infill) {
@@ -5287,6 +5323,7 @@ void server_context::speculative_decoding_accept() {
 
         // update how many tokens out of those tested were accepted
         const size_t n_draft_accepted = ids.size() - 1;
+        LLAMA_INSTR(slot.iterations.verified[{(int32_t) n_draft, (int32_t) n_draft_accepted}]++;)
         slot.n_draft_accepted += n_draft_accepted;
         if (slot.n_draft_accepted_by_depth.size() < n_draft_accepted) {
             slot.n_draft_accepted_by_depth.resize(n_draft_accepted, 0);
