@@ -100,6 +100,7 @@ option(GGML_NUMA_SHARD "ggml: enable NUMA weight sharding" OFF)
 
 option(GGML_USE_I32GATHER    "ggml: prefer ZMM gather instructions" OFF)
 option(GGML_CPU_INTEL_CLIENT "ggml: build for Intel Client CPUs"    OFF)
+option(GGML_INSTRUMENTATION "ggml: enable measurements for performance work (see src/ggml-instrumentation.h)" OFF)
 
 if (WIN32)
     # Default to Windows 10 (0x0A00). Windows 8 / 8.1 reached end of support in

@@ -13,6 +13,7 @@
 #include "ggml.h"
 #include "ggml-numa-impl.h"
 #include "ggml-moe-prefetch.h"
+#include "ggml-instrumentation.h"
 #include "iqk/iqk_quantize.h"
 #include "iqk/iqk_cpu_ops.h"
 #if GGML_USE_IQK_MULMAT
@@ -19748,6 +19749,7 @@ static int ggml_compute_forward_mul_mat(
 
         ggml_barrier(params->shared);
 
+        GGML_INSTR(ggml_instr_prepared(ith);)
 #if IK_PRINT_TIMING
         int64_t t2 = ggml_time_us();
         if (ith == 0) printf("quantize(%s): %d us\n", dst->name, (int)(t2 - t1));
@@ -20088,6 +20090,7 @@ static void ggml_compute_forward_mul_mat_id(
 
     ggml_barrier(params->shared);
 
+    GGML_INSTR(ggml_instr_prepared(ith);)
 #if GGML_USE_IQK_MULMAT
 #if defined GGML_EXPERT_CHUNKING
     if (ne13 == 1 && dst->type == GGML_TYPE_F32) {
@@ -20449,6 +20452,7 @@ static void ggml_compute_forward_mul_mat_id_up_gate(
 
     ggml_barrier(params->shared);
 
+    GGML_INSTR(ggml_instr_prepared(ith);)
     const float limit = *(const float *)(dst->op_params + 1);
     const float situ_beta = *(const float *)(dst->op_params + 2);
     const float situ_beta_linear = *(const float *)(dst->op_params + 3);
@@ -20653,6 +20657,7 @@ static void ggml_compute_forward_mul_mat_up_gate(
 
     ggml_barrier(params->shared);
 
+    GGML_INSTR(ggml_instr_prepared(ith);)
     float limit = *(const float *)(dst->op_params + 1);
     const float situ_beta = *(const float *)(dst->op_params + 2);
     const float situ_beta_linear = *(const float *)(dst->op_params + 3);
@@ -32291,6 +32296,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     int64_t t_eval  = 0;
 #endif
 
+    GGML_INSTR(struct ggml_instr_worker instr; ggml_instr_worker_begin(&instr, cgraph, state->ith);)
+
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
@@ -32299,7 +32306,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #if IK_PRINT_TIMING
         int64_t tim1 = ggml_time_us();
 #endif
+        GGML_INSTR(ggml_instr_node_begin(&instr, node_n);)
         node_n = ggml_compute_forward(&params, node, cgraph, node_n);
+        GGML_INSTR(ggml_instr_node_computed(&instr);)
 #if IK_PRINT_TIMING
         int64_t tim2 = ggml_time_us();
         t_eval += tim2 - tim1;
@@ -32310,6 +32319,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         }
 
         ggml_barrier(state->shared);
+        GGML_INSTR(ggml_instr_node_end(&instr, cgraph, node_n);)
 
         if (state->shared->ec != GGML_STATUS_SUCCESS) {
             break;

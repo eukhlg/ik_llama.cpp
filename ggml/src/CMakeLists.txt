@@ -1395,6 +1395,12 @@ add_library(ggml
             ${GGML_SOURCES_CANN}      ${GGML_HEADERS_CANN}
             )
 
+if (GGML_INSTRUMENTATION)
+    target_sources(ggml PRIVATE ggml-instrumentation.h ggml-instrumentation.c)
+    # Public: llama_context and the server keep counters
+    list(APPEND GGML_CDEF_PUBLIC GGML_INSTRUMENTATION)
+endif()
+
 if (GGML_NUMA_SHARD)
     target_sources(ggml PRIVATE ../include/ggml-numa.h ggml-numa-impl.h ggml-numa.c)
     # Public: ggml_tensor and internal llama structures must use the same layout in all consumers.
