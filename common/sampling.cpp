@@ -1,6 +1,7 @@
 #define LLAMA_API_INTERNAL
 #include "sampling.h"
 #include "llama-vocab.h"
+#include "llama-decode-stats.h"
 #include "common.h"
 #include "speculative.h"
 #include "reasoning-budget.cpp"
@@ -753,6 +754,7 @@ static llama_token_data_array llama_sampling_prepare_impl(
                   bool grammar_first,
                   std::vector<float> * original_logits,
                   bool for_sampling) {
+    LLAMA_INSTR(llama_sampling_timer timer(ctx_main, llama_decode_stats::CANDIDATES);)
     const common_params_sampling & params = ctx_sampling->params;
 
     const int n_vocab = llama_n_vocab(llama_get_model(ctx_main));
@@ -806,6 +808,7 @@ static llama_token_data_array llama_sampling_prepare_impl(
 
     llama_token_data_array & cur_p = ctx_sampling->cur_p;
 
+    LLAMA_INSTR(timer.next(llama_decode_stats::PENALTIES);)
     // apply penalties
     const auto& penalty_tokens = params.use_penalty_prompt_tokens ? params.penalty_prompt_tokens : prev;
     const int penalty_tokens_used_size = std::min((int)penalty_tokens.size(), penalty_last_n);
@@ -854,6 +857,7 @@ static llama_token_data_array llama_sampling_prepare_impl(
         }
     }
 
+    LLAMA_INSTR(timer.stop();)
     // apply grammar checks before sampling logic
     if (grammar_first && ctx_sampling->grammar != NULL) {
         const int32_t k = for_sampling && !ctx_sampling->grammar->awaiting_trigger ? sampling_leading_top_k(ctx_sampling) : 0;
@@ -881,6 +885,7 @@ llama_token common_sampler_sample(
     struct llama_context * ctx_main,
     const int idx,
     bool grammar_first) {
+    LLAMA_INSTR(llama_sampling_timer timer(ctx_main, llama_decode_stats::PICK);)
     // Call the implementation function with is_resampling set to false by default
     return llama_sampling_sample_impl(ctx_sampling, ctx_main, nullptr, idx, /* is_resampling= */ grammar_first);
 }
@@ -1531,6 +1536,7 @@ static float prob_scalar(int n, const float * logits, float max_val) {
 }
 
 llama_token common_sampler_sample_speculative(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, float * out_prob) {
+    LLAMA_INSTR(llama_sampling_timer timer(ctx, llama_decode_stats::DRAFT_PICK);)
     GGML_UNUSED(gsmpl);
 
     float * logits = llama_get_logits_ith(ctx, idx);

@@ -75,7 +75,10 @@ void llama_decode_stats::leave() {
 
 void llama_decode_stats::reset() {
     for (auto & c : phase) c = {};
-    saves = save_ns = restores = restore_ns = idle_us = 0;
+    saves = save_ns = restores = restore_ns = restore_laps = restore_bytes = idle_us = 0;
+    for (auto & ns : restore_part_ns) ns = 0;
+    for (auto & n  : sampling_n)      n  = 0;
+    for (auto & ns : sampling_ns)     ns = 0;
     *last_end = ggml_time_us();
 }
 
@@ -183,7 +186,7 @@ llama_decode_stats::recording::~recording() {
     stats->lap(PROFILE);
 }
 
-// ------------------------------------------------------------------------------------------------- recurrent state
+// ------------------------------------------------------------------------------------- recurrent state and sampling
 
 llama_decode_stats::save_timer::~save_timer() {
     if (!stats) return;
@@ -192,10 +195,45 @@ llama_decode_stats::save_timer::~save_timer() {
     stats->save_ns += ggml_time_ns() - t_start;
 }
 
+static thread_local llama_decode_stats::restore_timer * tl_restore = nullptr;
+
+llama_decode_stats::restore_timer::restore_timer(llama_decode_stats * stats) : stats(stats), t_start(ggml_time_ns()), t_last(t_start) {
+    if (stats) tl_restore = this;
+}
+
 llama_decode_stats::restore_timer::~restore_timer() {
     if (!stats) return;
+    tl_restore = nullptr;
     stats->restores++;
     stats->restore_ns += ggml_time_ns() - t_start;
+}
+
+void llama_decode_stats::restore_lap(restore_part p, int64_t bytes) {
+    if (!tl_restore) return;
+    const int64_t t = ggml_time_ns();
+    auto & s = *tl_restore->stats;
+    s.restore_part_ns[p] += t - tl_restore->t_last;
+    s.restore_bytes += bytes;
+    if (p == RESTORE_COPY) s.restore_laps++;
+    tl_restore->t_last = t;
+}
+
+llama_sampling_timer::llama_sampling_timer(const llama_context * ctx, llama_decode_stats::sampling_part p) : stats(ctx->decode_stats.get()), cur(p) {
+    t_start = stats ? ggml_time_ns() : 0;
+}
+
+void llama_sampling_timer::next(llama_decode_stats::sampling_part p) {
+    if (!stats) return;
+    const int64_t t = ggml_time_ns();
+    stats->sampling_n[cur]++;
+    stats->sampling_ns[cur] += t - t_start;
+    cur = p;
+    t_start = t;
+}
+
+void llama_sampling_timer::stop() {
+    next(cur);
+    stats = nullptr;
 }
 
 // ---------------------------------------------------------------------------------------------------------- printing
@@ -241,9 +279,23 @@ void llama_decode_stats::print() {
         }
         print_profile(phase_names[i], c);
     }
+    if (sampling_n[PICK]) {
+        auto ms = [&](sampling_part p) { return sampling_ns[p]/1e6/sampling_n[PICK]; };
+        fprintf(stderr, "DECODE STATS: sampling     picks %lld ms %.3f each: candidates %.3f penalties %.3f rest %.3f (inside `before`)\n",
+                (long long) sampling_n[PICK], ms(PICK), ms(CANDIDATES), ms(PENALTIES), ms(PICK) - ms(CANDIDATES) - ms(PENALTIES));
+    }
+    if (sampling_n[DRAFT_PICK]) {
+        fprintf(stderr, "DECODE STATS: draft_picks  picks %lld ms %.3f each (inside `before`)\n",
+                (long long) sampling_n[DRAFT_PICK], sampling_ns[DRAFT_PICK]/1e6/sampling_n[DRAFT_PICK]);
+    }
     if (saves || restores) {
         fprintf(stderr, "DECODE STATS: checkpoints  saved %lld, %.3f ms each; restored %lld, %.3f ms each (inside `before`)\n",
                 (long long) saves, saves ? save_ns/1e6/saves : 0.0, (long long) restores, restores ? restore_ns/1e6/restores : 0.0);
+    }
+    if (restore_laps) {
+        fprintf(stderr, "DECODE STATS: state_copy   n %lld ms each: setup %.3f sync %.3f copy %.3f, %.1f MB, %.1f GB/s\n", (long long) restore_laps,
+                restore_part_ns[RESTORE_SETUP]/1e6/restore_laps, restore_part_ns[RESTORE_SYNC]/1e6/restore_laps, restore_part_ns[RESTORE_COPY]/1e6/restore_laps,
+                restore_bytes/1e6/restore_laps, restore_part_ns[RESTORE_COPY] ? (double) restore_bytes/restore_part_ns[RESTORE_COPY] : 0.0);
     }
     if (idle_us) fprintf(stderr, "DECODE STATS: idle         %.1f ms in pauses of more than 100 ms\n", idle_us/1000.0);
     reset();

@@ -2,7 +2,7 @@
 
 // Where the time of llama_decode goes, by the purpose of the evaluation, in every NUMA mode. Built with
 // -DGGML_INSTRUMENTATION=ON, otherwise the hooks are empty.
-// LLAMA_DECODE_STATS=1: time of the steps of llama_decode.
+// LLAMA_DECODE_STATS=1: time of the steps of llama_decode, of the sampling and of the state restores.
 // LLAMA_DECODE_PROFILE=1: also the time inside the graphs, by kind of operation. 2: also every node of a layer by name.
 //
 // The counters belong to a context. They are printed when it is freed, and the server prints and resets them after every
@@ -72,6 +72,15 @@ struct llama_decode_stats {
         HIDDEN,  // copy to the context
         N_PARTS,
     };
+    // All of these are inside BEFORE
+    enum sampling_part {
+        PICK,       // the whole choice of a token, with the next two
+        CANDIDATES, // copy the logits, add biases, list all tokens
+        PENALTIES,
+        DRAFT_PICK, // a token of the draft
+        N_SAMPLING_PARTS,
+    };
+    enum restore_part { RESTORE_SETUP, RESTORE_SYNC, RESTORE_COPY, N_RESTORE_PARTS };
 
     struct op_time {
         int64_t n = 0, macs = 0, prep_ns = 0, work_ns = 0, wait_ns = 0;
@@ -113,16 +122,22 @@ struct llama_decode_stats {
         llama_decode_stats * stats;
         int64_t t_start;
     };
+    // restore_lap() counts for the restore_timer of this thread, if there is one
     struct restore_timer {
-        explicit restore_timer(llama_decode_stats * stats) : stats(stats), t_start(ggml_time_ns()) {}
+        explicit restore_timer(llama_decode_stats * stats);
         ~restore_timer();
         llama_decode_stats * stats;
-        int64_t t_start;
+        int64_t t_start, t_last;
     };
+    static void restore_lap(restore_part p, int64_t bytes = 0);
 
 private:
+    friend struct llama_sampling_timer;
+
     counters phase[LLAMA_PHASE_COUNT];
     int64_t saves = 0, save_ns = 0, restores = 0, restore_ns = 0; // checkpoints of the recurrent state
+    int64_t restore_part_ns[N_RESTORE_PARTS] = {0}, restore_laps = 0, restore_bytes = 0;
+    int64_t sampling_n[N_SAMPLING_PARTS] = {0}, sampling_ns[N_SAMPLING_PARTS] = {0};
     int64_t idle_us = 0; // pauses of more than 100 ms between two evaluations
     bool    replay = false;
 
@@ -135,6 +150,18 @@ private:
 
     void add(const ggml_node_time * path, size_t n, int64_t wall_ns);
     void print_profile(const char * name, const counters & c) const;
+};
+
+// Adds the time until next(), stop() or the end of the scope to a part of the sampling
+struct llama_sampling_timer {
+    llama_sampling_timer(const llama_context * ctx, llama_decode_stats::sampling_part p);
+    ~llama_sampling_timer() { stop(); }
+    void next(llama_decode_stats::sampling_part p);
+    void stop();
+private:
+    llama_decode_stats * stats;
+    llama_decode_stats::sampling_part cur;
+    int64_t t_start;
 };
 
 // Without statistics reset returns false and print does nothing. Printing also resets.

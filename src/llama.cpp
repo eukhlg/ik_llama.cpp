@@ -2949,10 +2949,12 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
         }
     }
 
+    LLAMA_INSTR(llama_decode_stats::restore_lap(llama_decode_stats::RESTORE_SETUP);)
     // TODO: do we need to synchronize here?
     for (auto backend : backends_to_sync) {
         ggml_backend_synchronize(backend);
     }
+    LLAMA_INSTR(llama_decode_stats::restore_lap(llama_decode_stats::RESTORE_SYNC);)
 
     size_t host_bytes = 0;
     for (const auto & c : host_copies) host_bytes += c.bytes;
@@ -2962,6 +2964,7 @@ bool llama_kv_cache::per_step_restore(ggml_backend_sched_t sched,llama_ckpt_data
     for (const auto & c : host_copies) {
         memcpy(c.dst, c.src, c.bytes);
     }
+    LLAMA_INSTR(llama_decode_stats::restore_lap(llama_decode_stats::RESTORE_COPY, host_bytes);)
 
     return true;
 }
