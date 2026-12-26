@@ -163,6 +163,7 @@ static inline bool ggml_numa_barrier_try_acquire(int n_threads, int n_batch) { (
 static inline void ggml_numa_barrier_release(void) {}
 static inline void ggml_numa_set_thread_node(int node) { (void) node; }
 static inline bool ggml_numa_shard_active(void) { return false; }
+static inline bool ggml_numa_node_local_active(void) { return false; }
 static inline int  ggml_numa_node_count(void) { return 1; }
 static inline int  ggml_numa_node_id(int node) { return node; }
 

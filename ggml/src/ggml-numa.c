@@ -167,7 +167,7 @@ void ggml_numa_shard_init_placement(const cpu_set_t * allowed, uint32_t n_nodes,
         }
     }
 
-    if (!ggml_numa_shard_active()) return;
+    if (!ggml_numa_node_local_active()) return;
     const int n = ggml_numa_node_count();
     for (int node = 0; node < n; ++node) {
         init_node_placement(node, &allowed[ggml_numa_node_id(node)]);
@@ -383,7 +383,7 @@ void ggml_numa_free(void * ptr, size_t size) {
 
 void ggml_numa_advise_huge_pages(void * ptr, size_t size, bool huge) {
 #if defined(__gnu_linux__) && defined(MADV_HUGEPAGE) && defined(MADV_NOHUGEPAGE)
-    if (!ptr || !ggml_numa_shard_active()) {
+    if (!ptr || !ggml_numa_node_local_active()) {
         return;
     }
     const uintptr_t unit = huge ? (uintptr_t) GGML_NUMA_HUGE_ALIGN : (uintptr_t) ggml_numa_page_size();
@@ -836,7 +836,7 @@ void ggml_numa_barrier_release(void) {
 }
 
 bool ggml_numa_barrier_try_acquire(int n_threads, int n_batch) {
-    if (n_threads <= 1 || n_batch > 32 || !ggml_numa_shard_active()) {
+    if (n_threads <= 1 || n_batch > 32 || !ggml_numa_node_local_active()) {
         return false;
     }
     // Reuse the node-local allocations exclusively. Overlapping graphs use their own flat barrier.

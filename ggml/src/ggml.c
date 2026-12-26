@@ -5298,6 +5298,11 @@ static uint32_t ggml_get_numa_affinity(void) {
 }
 #endif
 
+// strategies with node-local weights and KV cache, and one block of threads per node
+static inline bool ggml_numa_per_node(enum ggml_numa_strategy strategy) {
+    return strategy == GGML_NUMA_STRATEGY_SHARD;
+}
+
 void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
     if (g_state.numa.n_nodes > 0) {
         fprintf(stderr, "ggml_numa_init: NUMA already initialized\n");
@@ -5332,7 +5337,7 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
 #if defined(GGML_USE_OPENMP) && _OPENMP >= 201511
     // A bound OpenMP primary thread may see only its own place.
     g_state.numa.omp_bound = omp_get_proc_bind() != omp_proc_bind_false && omp_get_num_places() > 1;
-    if (numa_flag == GGML_NUMA_STRATEGY_SHARD && g_state.numa.omp_bound) {
+    if (ggml_numa_per_node(numa_flag) && g_state.numa.omp_bound) {
         ggml_numa_shard_omp_cpuset(&g_state.numa.cpuset);
     }
 #endif
@@ -5394,7 +5399,7 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
         }
     }
 
-    if (numa_flag == GGML_NUMA_STRATEGY_SHARD) {
+    if (ggml_numa_per_node(numa_flag)) {
         ggml_numa_shard_init_placement(g_state.numa.allowed, g_state.numa.n_nodes,
                                        g_state.numa.shard_nodes, &g_state.numa.n_shard_nodes);
     }
@@ -5421,8 +5426,8 @@ bool ggml_is_numa(void) {
 
 #ifdef GGML_NUMA_SHARD
 int ggml_numa_node_count(void) {
-    const uint32_t n = g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD ? g_state.numa.n_shard_nodes
-                                                                              : g_state.numa.n_nodes;
+    const uint32_t n = ggml_numa_per_node(g_state.numa.numa_strategy) ? g_state.numa.n_shard_nodes
+                                                                      : g_state.numa.n_nodes;
     return n > 0 ? (int) n : 1;
 }
 
@@ -5430,8 +5435,12 @@ bool ggml_numa_shard_active(void) {
     return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD && g_state.numa.n_shard_nodes == 2;
 }
 
+bool ggml_numa_node_local_active(void) {
+    return ggml_numa_shard_active();
+}
+
 int ggml_numa_node_id(int node) {
-    if (g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD && node >= 0 && node < (int) g_state.numa.n_shard_nodes) {
+    if (ggml_numa_per_node(g_state.numa.numa_strategy) && node >= 0 && node < (int) g_state.numa.n_shard_nodes) {
         return g_state.numa.shard_nodes[node];
     }
     return node;
@@ -26844,7 +26853,7 @@ static void ggml_compute_forward_delta_net_f32(
 
     iqk_fused_delta_net_fn * kernel = iqk_fused_delta_net;
 #if defined(GGML_NUMA_SHARD) && defined(__AVX512F__)
-    if (ggml_numa_shard_active()) {
+    if (ggml_numa_node_local_active()) {
         kernel = iqk_fused_delta_net_shard;
     }
 #endif
@@ -31691,7 +31700,7 @@ static void pin_cpu(int cpu) {
 }
 
 static void set_numa_thread_affinity(int thread_n, int n_threads) {
-    if (!ggml_is_numa() || (g_state.numa.omp_bound && g_state.numa.numa_strategy != GGML_NUMA_STRATEGY_SHARD) || !g_state.numa.n_allowed_nodes) {
+    if (!ggml_is_numa() || (g_state.numa.omp_bound && !ggml_numa_per_node(g_state.numa.numa_strategy)) || !g_state.numa.n_allowed_nodes) {
         return;
     }
 
@@ -32455,7 +32464,7 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
         return false;
     }
     // --numa shard: each node's threads copy that node's share of every range
-    const bool shard = ggml_numa_shard_active();
+    const bool per_node = ggml_numa_node_local_active();
 #if defined(__gnu_linux__)
     cpu_set_t saved_affinity;
     const bool restore_affinity = pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
@@ -32466,7 +32475,7 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
         const int nth = omp_get_num_threads();
         // OpenMP may give fewer workers than asked (one in a serialized nested region): split by node only
         // when the actual team covers both nodes, else the team copies every range itself
-        const bool split   = shard && nth > 1;
+        const bool split   = per_node && nth > 1;
         const int  n_nodes = split ? ggml_numa_node_count() : 1;
 #if defined(__gnu_linux__)
         if (g_hc_n_aff > 0) {

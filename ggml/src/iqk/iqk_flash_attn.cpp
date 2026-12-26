@@ -438,7 +438,7 @@ extern "C" IQK_API bool iqk_flash_attn_noalibi(int type_q, int type_mask, float 
             // and keep the original private scratch slot. Each head still visits the
             // same selected cells in order, with no cross-worker softmax reduction.
             if (neq1 >= 2 && neq1 <= 7 && nek2 > 1 && nek2 == nev2 && neq2 % nek2 == 0 && nek2 <= nth/neq1 &&
-                    !mask && !sinks && !rs && k != v && ggml_numa_shard_active()) {
+                    !mask && !sinks && !rs && k != v && ggml_numa_node_local_active()) {
                 // Spread jobs over the full team so both sockets use their local K/V.
                 const int jobs = neq1 * nek2;
                 const int job = int(int64_t(ith) * jobs / nth);

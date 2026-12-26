@@ -24,6 +24,7 @@ extern "C" {
 // Node arguments and per-node arrays use shard node indices; ggml_numa_node_id() maps one to its system node id.
 GGML_API int      ggml_numa_node_count(void);                  // SHARD: shard nodes; other strategies: nodes detected (>= 1)
 GGML_API bool     ggml_numa_shard_active(void);                // strategy SHARD on two shard nodes
+GGML_API bool     ggml_numa_node_local_active(void);           // each node reads its own memory: weights and KV per node (SHARD)
 GGML_API int      ggml_numa_node_id(int node);                 // system node id of a shard node (identity outside SHARD)
 GGML_API int      ggml_numa_node_for_thread(int ith, int nth); // block split of threads across nodes
 

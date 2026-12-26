@@ -6093,9 +6093,9 @@ static bool llm_load_tensors(
 #ifdef GGML_NUMA_SHARD
     // Plan plain CPU buffers together; other host backends retain their own placement.
     // Reading faults pages in, so shard must establish the policy before loading.
-    if (!dry_run && ggml_numa_shard_active()) {
+    if (!dry_run && ggml_numa_node_local_active()) {
         if (!llama_numa_prepare_weight_load(model)) {
-            throw std::runtime_error("NUMA shard: weight placement before loading failed");
+            throw std::runtime_error("NUMA: weight placement before loading failed");
         }
     }
 #endif
@@ -6324,13 +6324,13 @@ static int llama_model_load(const std::string & fname, llama_model & model, llam
     try {
 #ifdef GGML_NUMA_SHARD
         // --numa shard copies the weights from owned (non-mmap) buffers after repacking
-        if (params.use_mmap && ggml_numa_shard_active()) {
-            LLAMA_LOG_INFO("%s: NUMA shard: using --no-mmap\n", __func__);
+        if (params.use_mmap && ggml_numa_node_local_active()) {
+            LLAMA_LOG_INFO("%s: %s: using --no-mmap\n", __func__, llama_numa_mode_name());
             params.use_mmap = false;
         }
-        // the node copies that replace the sharded weights are not locked
-        if (params.use_mlock && ggml_numa_shard_active()) {
-            LLAMA_LOG_ERROR("%s: NUMA shard: --mlock is not supported\n", __func__);
+        // the node copies are not locked
+        if (params.use_mlock && ggml_numa_node_local_active()) {
+            LLAMA_LOG_ERROR("%s: %s: --mlock is not supported\n", __func__, llama_numa_mode_name());
             return -1;
         }
 #endif
@@ -10543,9 +10543,9 @@ static void llama_repack_up_gate_exps(llama_context & lctx) {
     }
     if (!needs_repack) return;
 #ifdef GGML_NUMA_SHARD
-    if (ggml_numa_shard_active() && !model.numa_copy_bufs.empty()) {
-        GGML_ABORT("--numa shard: up/gate expert repacking requested after the weights were sharded; "
-                   "create a single context per model");
+    if (ggml_numa_node_local_active() && !model.numa_copy_bufs.empty()) {
+        GGML_ABORT("%s: up/gate expert repacking requested after the weights were placed; "
+                   "create a single context per model", llama_numa_mode_name());
     }
 #endif
 
@@ -11448,7 +11448,7 @@ struct llama_context * llama_init_from_model(
 
             // --numa shard: place the (now final) weights before building graphs
             if (!llama_numa_place_weights(ctx->model)) {
-                LLAMA_LOG_ERROR("%s: NUMA shard placement of the model weights failed\n", __func__);
+                LLAMA_LOG_ERROR("%s: %s: placement of the model weights failed\n", __func__, llama_numa_mode_name());
                 llama_free(ctx);
                 return nullptr;
             }
