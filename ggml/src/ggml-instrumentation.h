@@ -56,6 +56,10 @@ void ggml_instr_node_end     (struct ggml_instr_worker * w, const struct ggml_cg
 // a matrix multiplication has converted the activations, all workers are here
 void ggml_instr_prepared(int ith);
 
+// GGML_GRAPH_STATS=1: once per graph size, the number of nodes per operation and the most frequent pairs of
+// consecutive operations
+void ggml_instr_graph_stats(const struct ggml_cgraph * cgraph);
+
 #ifdef __cplusplus
 }
 #endif

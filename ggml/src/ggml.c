@@ -32386,6 +32386,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 #endif
     };
 
+    GGML_INSTR(ggml_instr_graph_stats(cgraph);)
     GGML_INSTR(ggml_barrier_stats_graph_begin(cgraph);)
 
 #ifdef GGML_USE_OPENMP
