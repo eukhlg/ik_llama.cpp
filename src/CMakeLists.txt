@@ -161,6 +161,10 @@ if (GGML_NUMA_SHARD)
     target_sources(llama PRIVATE llama-numa.h llama-numa.cpp)
 endif()
 
+if (GGML_NUMA_MIRROR)
+    target_sources(llama PRIVATE llama-numa-mirror.cpp)
+endif()
+
 target_include_directories(llama PUBLIC . ../include)
 target_include_directories(llama PRIVATE ../ggml/src)
 target_compile_features   (llama PUBLIC cxx_std_17)

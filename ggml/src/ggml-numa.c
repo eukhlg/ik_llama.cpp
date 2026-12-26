@@ -7,6 +7,7 @@
 
 #ifdef GGML_NUMA_SHARD
 #include "ggml-numa-impl.h"
+#include "ggml-numa-mirror-impl.h"
 #include "ggml-impl.h"
 #include "ggml-backend.h"
 
@@ -676,7 +677,7 @@ int ggml_numa_mul_mat(struct ggml_tensor * dst, enum ggml_type input_type, const
         size_t input_nb1, size_t input_nb2, size_t input_nb3, int ith, int nth,
         const struct iqk_exact_cols * exact_cols) {
     if (!ggml_numa_shard_active()) {
-        return -1;
+        return ggml_numa_mirror_mul_mat(dst, input_type, input, input_nb1, input_nb2, input_nb3, ith, nth, exact_cols);
     }
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
@@ -702,7 +703,7 @@ int ggml_numa_mul_mat(struct ggml_tensor * dst, enum ggml_type input_type, const
 int ggml_numa_dense_up_gate(struct ggml_tensor * dst, enum ggml_type vec_dot_type,
         const void * wdata, int ith, int nth) {
     if (!ggml_numa_shard_active()) {
-        return -1;
+        return ggml_numa_mirror_dense_up_gate(dst, vec_dot_type, wdata, ith, nth);
     }
     const struct ggml_tensor * src0_1 = dst->src[0];
     const struct ggml_tensor * src0_2 = dst->src[1];

@@ -38,6 +38,8 @@ bool llama_numa_place_weights(const llama_model & model);
 void llama_numa_preplace_kv(struct llama_kv_cache & cache, const llama_hparams & hparams, ggml_backend_buffer_t buf);
 bool llama_numa_copy_kv_cache(struct llama_kv_cache & cache, const llama_hparams & hparams);
 
+// Shared by the weight placement of --numa shard and --numa mirror.
+
 // Outcome of the best-effort moves of one buffer, per destination node.
 struct llama_numa_move_report {
     size_t requested[2]    = { 0, 0 };   // bytes asked to move
@@ -52,7 +54,13 @@ size_t llama_numa_available_ram();          // 0 if unknown
 size_t llama_numa_node_available(int node); // Linux only, 0 if unknown
 
 static inline const char * llama_numa_mode_name() {
-    return "NUMA shard";
+    return ggml_numa_shard_active() ? "NUMA shard" : "NUMA mirror";
 }
+
+#ifdef GGML_NUMA_MIRROR
+// --numa mirror, called by llama_numa_prepare_weight_load and llama_numa_place_weights
+bool llama_numa_mirror_prepare_weight_load(const llama_model & model);
+bool llama_numa_mirror_place_weights(const llama_model & model);
+#endif
 
 #endif // GGML_NUMA_SHARD

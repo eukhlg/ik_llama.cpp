@@ -6092,7 +6092,7 @@ static bool llm_load_tensors(
 
 #ifdef GGML_NUMA_SHARD
     // Plan plain CPU buffers together; other host backends retain their own placement.
-    // Reading faults pages in, so shard must establish the policy before loading.
+    // Reading faults pages in, so shard and mirror must establish the policy before loading.
     if (!dry_run && ggml_numa_node_local_active()) {
         if (!llama_numa_prepare_weight_load(model)) {
             throw std::runtime_error("NUMA: weight placement before loading failed");
@@ -6323,7 +6323,7 @@ static bool llm_load_tensors(
 static int llama_model_load(const std::string & fname, llama_model & model, llama_model_params & params) {
     try {
 #ifdef GGML_NUMA_SHARD
-        // --numa shard copies the weights from owned (non-mmap) buffers after repacking
+        // --numa shard and mirror copy the weights from owned (non-mmap) buffers after repacking
         if (params.use_mmap && ggml_numa_node_local_active()) {
             LLAMA_LOG_INFO("%s: %s: using --no-mmap\n", __func__, llama_numa_mode_name());
             params.use_mmap = false;
@@ -11446,7 +11446,7 @@ struct llama_context * llama_init_from_model(
             llama_repack_up_gate_exps(*ctx);
 #ifdef GGML_NUMA_SHARD
 
-            // --numa shard: place the (now final) weights before building graphs
+            // --numa shard and mirror: place the (now final) weights before building graphs
             if (!llama_numa_place_weights(ctx->model)) {
                 LLAMA_LOG_ERROR("%s: %s: placement of the model weights failed\n", __func__, llama_numa_mode_name());
                 llama_free(ctx);

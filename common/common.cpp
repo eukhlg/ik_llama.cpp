@@ -2650,6 +2650,9 @@ bool gpt_params_find_arg(int argc, char ** argv, const std::string & arg, gpt_pa
 #ifdef GGML_NUMA_SHARD
         else if (value == "shard")  { params.numa = GGML_NUMA_STRATEGY_SHARD; }
 #endif
+#ifdef GGML_NUMA_MIRROR
+        else if (value == "mirror") { params.numa = GGML_NUMA_STRATEGY_MIRROR; }
+#endif
         else { invalid_param = true; }
         return true;
     }
@@ -3739,6 +3742,10 @@ void gpt_params_print_usage(int /*argc*/, char ** argv, const gpt_params & param
                                                                         "  - shard: split the large weights by rows between two NUMA nodes, each node computing its own\n"
                                                                         "           rows from local memory; small weights and the KV cache are copied to both. implies --no-mmap\n"
 #endif
+#ifdef GGML_NUMA_MIRROR
+                                                                        "  - mirror: copy all weights and the KV cache to every NUMA node, so each node reads only local memory.\n"
+                                                                        "            needs memory for one model per node. implies --no-mmap\n"
+#endif
                                                                         "if run without this previously, it is recommended to drop the system page cache before using this\n"
                                                                         "see https://github.com/ggerganov/llama.cpp/issues/1437" });
 
@@ -4544,6 +4551,12 @@ struct llama_init_result llama_init_from_gpt_params(gpt_params & params) {
         fprintf(stderr, "%s: --numa shard supports exactly 2 NUMA nodes (found %d with allowed CPUs and memory); "
                 "on a larger system, restrict the process to two nodes, e.g. numactl --cpunodebind=2,3\n",
                 __func__, ggml_numa_node_count());
+        return iparams;
+    }
+#endif
+#ifdef GGML_NUMA_MIRROR
+    if (params.numa == GGML_NUMA_STRATEGY_MIRROR && ggml_numa_node_count() < 2) {
+        fprintf(stderr, "%s: --numa mirror needs at least 2 NUMA nodes with allowed CPUs and memory\n", __func__);
         return iparams;
     }
 #endif

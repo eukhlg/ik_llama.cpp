@@ -1401,6 +1401,11 @@ if (GGML_NUMA_SHARD)
     list(APPEND GGML_CDEF_PUBLIC GGML_NUMA_SHARD)
 endif()
 
+if (GGML_NUMA_MIRROR)
+    target_sources(ggml PRIVATE ggml-numa-mirror-impl.h ggml-numa-mirror.c)
+    list(APPEND GGML_CDEF_PUBLIC GGML_NUMA_MIRROR)
+endif()
+
 if (EMSCRIPTEN)
     set_target_properties(ggml PROPERTIES COMPILE_FLAGS "-msimd128")
 endif()

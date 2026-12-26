@@ -1173,6 +1173,9 @@ static bool llama_numa_shard_model_weights(const llama_model & model, bool befor
 
 bool llama_numa_prepare_weight_load(const llama_model & model) {
     if (!ggml_numa_node_local_active()) return true;
+#ifdef GGML_NUMA_MIRROR
+    if (!ggml_numa_shard_active()) return llama_numa_mirror_prepare_weight_load(model);
+#endif
     return llama_numa_shard_model_weights(model, true);
 }
 
@@ -1182,6 +1185,9 @@ bool llama_numa_place_weights(const llama_model & model) {
     if (!ggml_numa_node_local_active() || !model.numa_copy_bufs.empty()) {
         return true;
     }
+#ifdef GGML_NUMA_MIRROR
+    if (!ggml_numa_shard_active()) return llama_numa_mirror_place_weights(model);
+#endif
     return llama_numa_shard_model_weights(model);
 }
 

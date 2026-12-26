@@ -12,6 +12,7 @@
 #include "ggml-quants.h"
 #include "ggml.h"
 #include "ggml-numa-impl.h"
+#include "ggml-numa-mirror-impl.h"
 #include "ggml-moe-prefetch.h"
 #include "iqk/iqk_quantize.h"
 #include "iqk/iqk_cpu_ops.h"
@@ -5300,7 +5301,7 @@ static uint32_t ggml_get_numa_affinity(void) {
 
 // strategies with node-local weights and KV cache, and one block of threads per node
 static inline bool ggml_numa_per_node(enum ggml_numa_strategy strategy) {
-    return strategy == GGML_NUMA_STRATEGY_SHARD;
+    return strategy == GGML_NUMA_STRATEGY_SHARD || strategy == GGML_NUMA_STRATEGY_MIRROR;
 }
 
 void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
@@ -5317,6 +5318,14 @@ void ggml_numa_init(enum ggml_numa_strategy numa_flag) {
         GGML_ABORT("--numa shard needs a build with the IQK kernels (GGML_USE_IQK_MULMAT)");
 #elif !defined(GGML_EXPERT_CHUNKING)
         GGML_ABORT("--numa shard requires expert chunking; rebuild with -DGGML_EXPERT_CHUNKING=ON");
+#endif
+    }
+    if (numa_flag == GGML_NUMA_STRATEGY_MIRROR) {
+#if !defined(GGML_NUMA_MIRROR)
+        GGML_ABORT("--numa mirror needs a build with -DGGML_NUMA_MIRROR=ON");
+#elif !GGML_USE_IQK_MULMAT
+        // only the IQK calls read the weights from the worker's node
+        GGML_ABORT("--numa mirror needs a build with the IQK kernels (GGML_USE_IQK_MULMAT)");
 #endif
     }
 
@@ -5435,8 +5444,14 @@ bool ggml_numa_shard_active(void) {
     return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_SHARD && g_state.numa.n_shard_nodes == 2;
 }
 
+#ifdef GGML_NUMA_MIRROR
+bool ggml_numa_mirror_active(void) {
+    return g_state.numa.numa_strategy == GGML_NUMA_STRATEGY_MIRROR && g_state.numa.n_shard_nodes >= 2;
+}
+#endif
+
 bool ggml_numa_node_local_active(void) {
-    return ggml_numa_shard_active();
+    return ggml_numa_shard_active() || ggml_numa_mirror_active();
 }
 
 int ggml_numa_node_id(int node) {
@@ -31713,6 +31728,7 @@ static void set_numa_thread_affinity(int thread_n, int n_threads) {
             // run thread on current_node
             node_num = g_state.numa.current_node;
             break;
+        case GGML_NUMA_STRATEGY_MIRROR:
         case GGML_NUMA_STRATEGY_SHARD: {
             const int node = ggml_numa_node_for_thread(thread_n, n_threads);
             const int cpu = ggml_numa_shard_cpu(node, thread_n, n_threads);
@@ -32463,7 +32479,7 @@ bool ggml_parallel_host_copy(const struct ggml_host_copy_range * items, int n_it
     if (nt <= 1 || n_items <= 0) {
         return false;
     }
-    // --numa shard: each node's threads copy that node's share of every range
+    // --numa shard and mirror: each node's threads copy that node's share of every range
     const bool per_node = ggml_numa_node_local_active();
 #if defined(__gnu_linux__)
     cpu_set_t saved_affinity;

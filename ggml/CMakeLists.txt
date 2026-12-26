@@ -97,6 +97,12 @@ option(GGML_SVE         "ggml: enable SVE"              OFF)
 option(GGML_NCCL        "ggml: enable NCCL"             ON)
 option(GGML_EXPERT_CHUNKING "ggml: enable expert chunking" ON)
 option(GGML_NUMA_SHARD "ggml: enable NUMA weight sharding" OFF)
+option(GGML_NUMA_MIRROR "ggml: enable a full weight copy per NUMA node (needs GGML_NUMA_SHARD, turns it on)" OFF)
+if (GGML_NUMA_MIRROR AND NOT GGML_NUMA_SHARD)
+    message(STATUS "GGML_NUMA_MIRROR: enabling GGML_NUMA_SHARD")
+    # in the cache: the parent directories read it too
+    set(GGML_NUMA_SHARD ON CACHE BOOL "ggml: enable NUMA weight sharding" FORCE)
+endif()
 
 option(GGML_USE_I32GATHER    "ggml: prefer ZMM gather instructions" OFF)
 option(GGML_CPU_INTEL_CLIENT "ggml: build for Intel Client CPUs"    OFF)
