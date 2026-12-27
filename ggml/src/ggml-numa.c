@@ -213,11 +213,16 @@ int64_t ggml_numa_pin_calls(void) {
     return atomic_load_explicit(&g_pin_calls, memory_order_relaxed);
 }
 
+static _Thread_local int g_pinned_cpu = -1; // of the last ggml_numa_pin_worker that succeeded
+
+void ggml_numa_forget_pin(void) {
+    g_pinned_cpu = -1;
+}
+
 bool ggml_numa_pin_worker(int cpu) {
-    static _Thread_local int      pinned  = -1;           // the last call that succeeded
     static _Thread_local int      refused = -1;           // the last call that failed
     static _Thread_local unsigned skip = 0, interval = 0; // calls to skip, and after the next failure
-    if (cpu >= 0 && pinned == cpu) return true;
+    if (cpu >= 0 && g_pinned_cpu == cpu) return true;
     if (refused == cpu && skip > 0) {
         --skip;
         return false;
@@ -231,7 +236,7 @@ bool ggml_numa_pin_worker(int cpu) {
         atomic_fetch_add_explicit(&g_pin_calls, 1, memory_order_relaxed);
     }
     if (rv == 0) {
-        pinned  = cpu;
+        g_pinned_cpu = cpu;
         refused = -1;
         return true;
     }
@@ -248,6 +253,7 @@ bool ggml_numa_pin_worker(int cpu) {
 const int32_t * ggml_numa_rank_cpus(int rank, int * count) { UNUSED(rank); *count = 0; return NULL; }
 bool ggml_numa_is_rank_cpus(const int32_t * cpus) { UNUSED(cpus); return false; }
 bool ggml_numa_pin_worker(int cpu) { UNUSED(cpu); return false; }
+void ggml_numa_forget_pin(void) {}
 int64_t ggml_numa_pin_calls(void) { return 0; }
 #endif
 

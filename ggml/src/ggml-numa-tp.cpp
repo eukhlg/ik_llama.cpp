@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -65,21 +66,72 @@ bool ggml_numa_tp_stats_enabled() {
 
 namespace {
 
-// One coordinator thread per rank. It is worker 0 of its team and stays pinned like the rest of the team, so
-// the graphs of a rank always run on the same CPUs. An idle coordinator sleeps.
+int env_int(const char * name, int value) {
+    const char * e = getenv(name);
+    return e && *e ? atoi(e) : value;
+}
+
+// Worker 0 of a team stays pinned like the others while a graph runs. For rank 1 it is a coordinator thread, which
+// sleeps when it has nothing to do. For rank 0 it is the thread that evaluates the graph, so only one thread has to be
+// woken (GGML_NUMA_TP_CALLER=0: rank 0 has a coordinator too).
 struct rank_team {
-    explicit rank_team(int rank) : rank(rank) {
-        cpus   = ggml_numa_rank_cpus(rank, &n_cpus);
-        thread = std::thread([this] { loop(); });
+    rank_team(int rank, bool coordinator) : rank(rank), coordinator(coordinator) {
+        cpus = ggml_numa_rank_cpus(rank, &n_cpus);
+        if (coordinator) thread = std::thread([this] { loop(); });
     }
     ~rank_team() {
-        {
+        if (coordinator) {
             std::lock_guard<std::mutex> lock(mutex);
             stop = true;
         }
-        cv.notify_all();
-        thread.join();
+        if (coordinator) {
+            cv.notify_all();
+            thread.join();
+        }
         free(work);
+    }
+
+    // The calling thread is worker 0 while this exists.
+    struct caller_scope {
+        explicit caller_scope(rank_team & team) {
+            GGML_ASSERT(!team.coordinator && !current());
+            // OpenMP keeps workers for every thread that starts parallel regions: another caller has other workers
+            if (team.owner != std::this_thread::get_id()) {
+                team.owner = std::this_thread::get_id();
+                team.size  = 0;
+            }
+            current() = &team;
+#ifdef __gnu_linux__
+            restore = pthread_getaffinity_np(pthread_self(), sizeof(affinity), &affinity) == 0;
+#endif
+            team.pin(0);
+        }
+        ~caller_scope() {
+            current() = nullptr;
+#ifdef __gnu_linux__
+            if (restore) pthread_setaffinity_np(pthread_self(), sizeof(affinity), &affinity);
+#endif
+            ggml_numa_forget_pin();
+        }
+        caller_scope(const caller_scope &) = delete;
+        caller_scope & operator=(const caller_scope &) = delete;
+#ifdef __gnu_linux__
+        cpu_set_t affinity;
+        bool restore = false;
+#endif
+    };
+
+    // on worker 0. False if the job threw
+    bool run(const std::function<void()> & f) const noexcept {
+        try {
+            f();
+            return true;
+        } catch (const std::exception & e) {
+            fprintf(stderr, "NUMA TP: rank %d failed: %s\n", rank, e.what());
+        } catch (...) {
+            fprintf(stderr, "NUMA TP: rank %d failed\n", rank);
+        }
+        return false;
     }
 
     // noexcept: after the first rank has started, nothing may stop the second one from starting
@@ -103,7 +155,7 @@ struct rank_team {
         if (n_cpus > 0) ggml_numa_pin_worker(cpus[ith % n_cpus]);
     }
 
-    // on the coordinator: fn(ith, nth) on n workers
+    // on worker 0: fn(ith, nth) on n workers
     template <typename F> void parallel(int n, F && fn) {
 #ifdef GGML_USE_OPENMP
         if (n > 1) {
@@ -119,7 +171,7 @@ struct rank_team {
         fn(0, 1);
     }
 
-    // on the coordinator: start the threads of a new team size
+    // on worker 0: start the threads of a new team size
     void set_size(int n) {
         if (n == size) return;
         parallel(n, [this](int ith, int nth) { if (ith == 0) started = nth; });
@@ -142,6 +194,7 @@ struct rank_team {
     }
 
     const int       rank;
+    const bool      coordinator;
     const int32_t * cpus    = nullptr;
     int             n_cpus  = 0;
     int             size    = 0; // threads asked for
@@ -160,15 +213,7 @@ private:
             cv.wait(lock, [this] { return busy || stop; });
             if (!busy) return;
             lock.unlock();
-            bool ok = false;
-            try {
-                job();
-                ok = true;
-            } catch (const std::exception & e) {
-                fprintf(stderr, "NUMA TP: rank %d failed: %s\n", rank, e.what());
-            } catch (...) {
-                fprintf(stderr, "NUMA TP: rank %d failed\n", rank);
-            }
+            const bool ok = run(job);
             lock.lock();
             job    = nullptr;
             failed = !ok;
@@ -184,9 +229,10 @@ private:
     std::function<void()> job;
     bool busy = false, stop = false, failed = false;
     std::thread thread;
+    std::thread::id owner; // the last caller, without a coordinator
 
 public:
-    // the team whose coordinator is the calling thread
+    // the team whose worker 0 is the calling thread
     static rank_team *& current() { static thread_local rank_team * t = nullptr; return t; }
 };
 
@@ -201,7 +247,10 @@ struct rank_teams {
     ticket     arrived[N_RANKS];
     std::atomic<bool> broken{false}; // a rank has left its job with an exception
     std::mutex run_mutex;   // one graph at a time: contexts share the CPUs
-    rank_teams() { for (int r = 0; r < N_RANKS; ++r) team[r].reset(new rank_team(r)); }
+    rank_teams() {
+        const bool caller = env_int("GGML_NUMA_TP_CALLER", 1) != 0;
+        for (int r = 0; r < N_RANKS; ++r) team[r].reset(new rank_team(r, r > 0 || !caller));
+    }
 };
 
 }
@@ -330,7 +379,7 @@ GGML_CALL static const char * rank_buffer_name(ggml_backend_buffer_t buffer) { r
 GGML_CALL static void rank_buffer_free(ggml_backend_buffer_t buffer) { ggml_numa_free(buffer->context, buffer->size); }
 GGML_CALL static void * rank_buffer_base(ggml_backend_buffer_t buffer) { return buffer->context; }
 
-// memcpy, on the whole team when a coordinator copies a large block
+// memcpy, on the whole team when its worker 0 copies a large block
 static void team_copy(void * dst, const void * src, size_t size) {
     rank_team * team = rank_team::current();
     if (!team || team->size < 2 || size < (256u << 10)) {
@@ -1200,6 +1249,10 @@ GGML_CALL static ggml_status rank_backend_compute(ggml_backend_t backend, ggml_c
         }
         status = compute_on_team(ctx, team, graph);
     };
+    if (!team->coordinator) {
+        rank_team::caller_scope scope(*team);
+        return team->run(job) ? status : GGML_STATUS_FAILED;
+    }
     team->submit(std::move(job));
     return team->wait() ? status : GGML_STATUS_FAILED;
 }
@@ -1283,13 +1336,16 @@ bool ggml_numa_tp_run(ggml_backend_t rank0, ggml_backend_t rank1, const std::fun
     for (int r = 0; r < N_RANKS; ++r) teams->arrived[r].value.store(0, std::memory_order_relaxed);
     teams->broken.store(false, std::memory_order_relaxed);
     auto * profile = ggml_numa_tp_stats_get(rank0).profile;
+    // The caller moves to its CPU before it wakes a coordinator: it may be on the CPU of that one.
+    std::optional<rank_team::caller_scope> scope;
+    if (!teams->team[0]->coordinator) scope.emplace(*teams->team[0]);
     for (int r = 0; r < N_RANKS; ++r) {
         if (profile) profile->submitted[r] = ggml_time_ns(); // the job may start before submit() returns
-        teams->team[r]->submit(std::move(jobs[r]));
+        if (teams->team[r]->coordinator) teams->team[r]->submit(std::move(jobs[r]));
     }
     // Always wait for both: the jobs use this frame and the buffers of the graph.
-    bool ok = true;
-    for (int r = 0; r < N_RANKS; ++r) ok = teams->team[r]->wait() && ok;
+    bool ok = !scope || teams->team[0]->run(jobs[0]);
+    for (auto & team : teams->team) ok = (!team->coordinator || team->wait()) && ok;
     return ok;
 }
 
