@@ -136,6 +136,8 @@ struct ggml_numa_tp_phase_stats {
     } rank[GGML_NUMA_TP_RANKS];
     int64_t graphs = 0, tokens = 0, segments = 0, reduces = 0, copies = 0;
     int64_t reduce_bytes = 0, copy_bytes = 0;
+    int64_t plans_reused = 0, plans_made = 0; // segments
+    int64_t pin_calls = 0;                    // system calls to pin a thread
     int64_t t_total_us = 0;
 };
 
@@ -143,9 +145,11 @@ struct ggml_numa_tp_phase_stats {
 // Between two synchronization points only the rank that arrives last decides how long it takes. `path` has the work of
 // that rank for every section, and with the entries of the kinds below it adds up to the wall time.
 struct ggml_numa_tp_profile {
-    enum kind { NODE, SUM, COPY, SYNC, DISPATCH, WAKE, FINISH };
-    // SYNC: from the arrival of the last rank until it continues. DISPATCH: preparing segments, starting and ending
-    // parallel regions. WAKE, FINISH: until the first coordinator runs, and from the last one to the caller.
+    // next to those of ggml_time_kind
+    enum kind { SUM = GGML_TIME_KINDS, COPY, SYNC, DISPATCH, PLAN, SUBMIT, WAKE, FINISH };
+    // SYNC: from the arrival of the last rank until it continues. PLAN: looking up or preparing a segment. SUBMIT: until
+    // the caller has handed over the job. WAKE: from there until the coordinator runs. FINISH: from the last
+    // coordinator to the caller. DISPATCH: what is left.
     std::vector<ggml_node_time> path;
     std::vector<ggml_node_time> rank[GGML_NUMA_TP_RANKS]; // all work of a rank: nodes, sums, copies ...
     int n[GGML_NUMA_TP_RANKS] = {0, 0};                   // ... of the last graph
@@ -154,7 +158,7 @@ struct ggml_numa_tp_profile {
 
     struct sync_point { int64_t before, after; int n_entries; };
     std::vector<sync_point> syncs[GGML_NUMA_TP_RANKS];
-    int64_t begin[GGML_NUMA_TP_RANKS] = {0, 0}, end[GGML_NUMA_TP_RANKS] = {0, 0};
+    int64_t submitted[GGML_NUMA_TP_RANKS] = {0, 0}, begin[GGML_NUMA_TP_RANKS] = {0, 0}, end[GGML_NUMA_TP_RANKS] = {0, 0};
 
     // times of the caller. False if a rank did not finish.
     GGML_API bool build_path(int64_t t_start, int64_t t_end);
@@ -183,7 +187,10 @@ GGML_API int ggml_backend_sched_n_early_inputs(ggml_backend_sched_t sched);
 
 // true for the nodes that compute logits
 bool ggml_numa_tp_is_head(const ggml_tensor * node);
-// Time the calling rank has spent preparing segments and the parallel regions it has started. Resets both.
-void ggml_numa_tp_take_plan(int64_t & t_us, int64_t & teams);
+// What the calling rank has done to compute segments since the last call. Resets it.
+struct ggml_numa_tp_segment_costs {
+    int64_t t_plan_us = 0, regions = 0, plans_reused = 0, plans_made = 0;
+};
+ggml_numa_tp_segment_costs ggml_numa_tp_take_costs();
 
 #endif

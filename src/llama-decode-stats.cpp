@@ -133,11 +133,15 @@ static std::string node_key(const ggml_tensor * node) {
 
 static int family_of(const ggml_node_time & e) {
     if (e.node) return llama_family_of(e.node);
+    if (e.kind == GGML_TIME_ENTER) return LLAMA_FAMILY_ENTER;
+    if (e.kind == GGML_TIME_EXIT)  return LLAMA_FAMILY_EXIT;
 #ifdef GGML_NUMA_SHARD
     switch (e.kind) {
         case ggml_numa_tp_profile::SUM:  return LLAMA_FAMILY_SUM;
         case ggml_numa_tp_profile::COPY: return LLAMA_FAMILY_COPY;
         case ggml_numa_tp_profile::SYNC: return LLAMA_FAMILY_SYNC;
+        case ggml_numa_tp_profile::PLAN: return LLAMA_FAMILY_PLAN;
+        case ggml_numa_tp_profile::SUBMIT: return LLAMA_FAMILY_SUBMIT;
         case ggml_numa_tp_profile::WAKE: return LLAMA_FAMILY_WAKE;
         case ggml_numa_tp_profile::FINISH: return LLAMA_FAMILY_FINISH;
         default: break;
@@ -159,13 +163,16 @@ void llama_decode_stats::add(const ggml_node_time * path, size_t n, int64_t wall
     for (size_t i = 0; i < n; ++i) {
         const auto & e = path[i];
         rest -= e.work_ns + e.wait_ns;
-        auto & f = c.family[family_of(e)];
+        const int family = family_of(e);
+        auto & f = c.family[family];
         add_to(f, e);
+        c.width_ns[cur_width][family] += e.work_ns + e.wait_ns;
         if (ranks) f.macs -= e.macs; // counted below, for both ranks
         if (profile > 1 && e.node) add_to(c.nodes[node_key(e.node)], e);
     }
     c.graph_ns += wall_ns;
     c.family[LLAMA_FAMILY_DISPATCH].work_ns += rest;
+    c.width_ns[cur_width][LLAMA_FAMILY_DISPATCH] += rest;
 #ifdef GGML_NUMA_SHARD
     if (ranks) {
         for (int r = 0; r < GGML_NUMA_TP_RANKS; ++r) {
@@ -194,7 +201,7 @@ llama_decode_stats::recording::recording(llama_decode_stats * s, ggml_numa_tp_st
 #endif
     if (!tp) {
         if (stats->nodes.empty()) stats->nodes.resize(65536);
-        entries = {stats->nodes.data(), 0, (int) stats->nodes.size(), 0};
+        entries = {stats->nodes.data(), 0, (int) stats->nodes.size(), 0, 0};
         ggml_set_compute_profile(&entries);
     }
     t_start = ggml_time_ns();
@@ -222,7 +229,8 @@ llama_decode_stats::recording::~recording() {
 static const char * phase_names[LLAMA_PHASE_COUNT] = { "prefill", "decode", "verification", "replay", "MTP_warmup", "MTP_update", "MTP_draft" };
 static const char * family_names[LLAMA_FAMILY_COUNT] = {
     "embeddings", "mtp_in", "attn_in", "attn_out", "attention", "delta_net", "recurrent", "moe_routing", "experts_up", "experts_down",
-    "experts_sum", "ffn_up", "ffn_down", "norm", "output", "elementwise", "tp_reduce", "tp_copy", "tp_sync", "tp_wake", "tp_finish", "dispatch" };
+    "experts_sum", "ffn_up", "ffn_down", "norm", "output", "elementwise", "tp_reduce", "tp_copy", "tp_sync", "tp_plan", "tp_submit",
+    "tp_wake", "tp_finish", "region_enter", "region_exit", "dispatch" };
 
 void llama_decode_stats::print_profile(const char * name, const counters & c) const {
     if (!c.graph_ns) return;
@@ -238,6 +246,16 @@ void llama_decode_stats::print_profile(const char * name, const counters & c) co
     for (int f = 0; f < LLAMA_FAMILY_COUNT; ++f) {
         const auto & t = c.family[f];
         if (t.n || t.work_ns || t.rank_ns[0] || t.rank_ns[1]) line("family", family_names[f], t);
+    }
+    if (&c == &phase[LLAMA_PHASE_VERIFY]) {
+        for (int w = 1; w < 9; ++w) {
+            if (!c.width[w]) continue;
+            int64_t total = 0;
+            for (auto ns : c.width_ns[w]) total += ns;
+            fprintf(stderr, "DECODE WIDTH: %-12s %d tokens, evals %lld, ms per eval: graph %.3f |", name, w, (long long) c.width[w], total/1e6/c.width[w]);
+            for (int f = 0; f < LLAMA_FAMILY_COUNT; ++f) if (c.width_ns[w][f]) fprintf(stderr, " %s %.4f", family_names[f], c.width_ns[w][f]/1e6/c.width[w]);
+            fprintf(stderr, "\n");
+        }
     }
     for (const auto & [key, t] : c.nodes) line("node", ("\"" + key + "\"").c_str(), t);
 }

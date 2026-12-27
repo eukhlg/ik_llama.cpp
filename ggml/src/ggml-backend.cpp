@@ -2547,6 +2547,8 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
     int64_t t_done[GGML_NUMA_TP_RANKS] = {t_start, t_start};
     auto * profile = all_stats.profile;
     const int64_t t_profile = profile ? ggml_time_ns() : 0;
+    const int64_t pin_calls = timed ? ggml_numa_pin_calls() : 0;
+    std::atomic<int64_t> plans_reused{0}, plans_made{0};
 
     const bool ok = ggml_numa_tp_run(sched->backends[0], sched->backends[1], [&](int rank) {
         std::vector<int32_t> ids;
@@ -2559,14 +2561,14 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
         struct recorder {
             ggml_numa_tp_profile * p;
             int rank;
-            ggml_compute_profile entries = {nullptr, 0, 0, 0};
+            ggml_compute_profile entries = {};
             recorder(ggml_numa_tp_profile * p, int rank, int capacity) : p(p), rank(rank) {
                 if (!p) return;
                 p->begin[rank] = ggml_time_ns();
                 p->end[rank]   = 0;
                 p->syncs[rank].clear();
                 if ((int) p->rank[rank].size() < capacity) p->rank[rank].resize(capacity);
-                entries = {p->rank[rank].data(), 0, capacity, 0};
+                entries = {p->rank[rank].data(), 0, capacity, 0, 0};
                 ggml_set_compute_profile(&entries);
             }
             ~recorder() {
@@ -2577,7 +2579,7 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
             void add(int kind, int64_t t) {
                 if (p && entries.n < entries.capacity) entries.entries[entries.n++] = {nullptr, kind, 0, 0, ggml_time_ns() - t, 0};
             }
-        } record(profile, rank, profile ? 2*sched->graph.n_nodes + 4*sched->n_splits + 64 : 0);
+        } record(profile, rank, profile ? 2*sched->graph.n_nodes + 8*sched->n_splits + 64 : 0);
 
         auto sync = [&](int64_t & t_wait) {
             const int64_t t = now(), t_before = profile ? ggml_time_ns() : 0;
@@ -2587,13 +2589,15 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
             return both;
         };
         auto compute = [&](ggml_backend_t backend, ggml_cgraph * graph, int64_t & t_compute) {
-            int64_t t = now(), t_plan = 0, teams = 0;
+            const int64_t t = now();
             const ggml_status ec = ggml_backend_graph_compute_async(backend, graph);
             if (timed) {
-                ggml_numa_tp_take_plan(t_plan, teams);
-                t_compute   += now() - t - t_plan;
-                times.plan  += t_plan;
-                times.teams += teams;
+                const auto costs = ggml_numa_tp_take_costs();
+                t_compute    += now() - t - costs.t_plan_us;
+                times.plan   += costs.t_plan_us;
+                times.teams  += costs.regions;
+                plans_reused += costs.plans_reused;
+                plans_made   += costs.plans_made;
             }
             return ec;
         };
@@ -2667,6 +2671,9 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
         stats.graphs++;
         stats.segments   += sched->n_splits;
         stats.t_total_us += t_end - t_start;
+        stats.pin_calls    += ggml_numa_pin_calls() - pin_calls;
+        stats.plans_reused += plans_reused;
+        stats.plans_made   += plans_made;
         for (int r = 0; r < GGML_NUMA_TP_RANKS; ++r) stats.rank[r].tail += t_end - t_done[r];
         all_stats.next = GGML_NUMA_TP_OTHER;
     }

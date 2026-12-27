@@ -207,6 +207,12 @@ bool ggml_numa_is_rank_cpus(const int32_t * cpus) {
     return cpus && ggml_numa_tp_enabled() && (cpus == g_placement[0].ids || cpus == g_placement[1].ids);
 }
 
+static atomic_llong g_pin_calls = 0;
+
+int64_t ggml_numa_pin_calls(void) {
+    return atomic_load_explicit(&g_pin_calls, memory_order_relaxed);
+}
+
 bool ggml_numa_pin_worker(int cpu) {
     static _Thread_local int      pinned  = -1;           // the last call that succeeded
     static _Thread_local int      refused = -1;           // the last call that failed
@@ -222,6 +228,7 @@ bool ggml_numa_pin_worker(int cpu) {
         CPU_ZERO(&mask);
         CPU_SET(cpu, &mask);
         rv = pthread_setaffinity_np(pthread_self(), sizeof(mask), &mask);
+        atomic_fetch_add_explicit(&g_pin_calls, 1, memory_order_relaxed);
     }
     if (rv == 0) {
         pinned  = cpu;
@@ -241,6 +248,7 @@ bool ggml_numa_pin_worker(int cpu) {
 const int32_t * ggml_numa_rank_cpus(int rank, int * count) { UNUSED(rank); *count = 0; return NULL; }
 bool ggml_numa_is_rank_cpus(const int32_t * cpus) { UNUSED(cpus); return false; }
 bool ggml_numa_pin_worker(int cpu) { UNUSED(cpu); return false; }
+int64_t ggml_numa_pin_calls(void) { return 0; }
 #endif
 
 // rows of one ownership unit of a sharded weight, resolved through views (0 = not sharded)

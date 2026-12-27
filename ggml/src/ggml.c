@@ -3315,6 +3315,10 @@ void ggml_set_compute_profile(struct ggml_compute_profile * profile) {
     g_compute_profile = profile;
 }
 
+bool ggml_compute_profile_on(void) {
+    return g_compute_profile != NULL;
+}
+
 int64_t ggml_time_ns(void) {
 #if defined(__linux__)
     struct timespec ts;
@@ -3323,6 +3327,12 @@ int64_t ggml_time_ns(void) {
 #else
     return ggml_time_us()*1000;
 #endif
+}
+
+void ggml_compute_profile_add(int kind, int64_t t_start) {
+    struct ggml_compute_profile * p = g_compute_profile;
+    if (!p || p->n >= p->capacity) return;
+    p->entries[p->n++] = (struct ggml_node_time) { NULL, kind, 0, 0, ggml_time_ns() - t_start, 0 };
 }
 
 // worker 0 of a matrix multiplication: the activations are converted, all workers are here
@@ -32325,7 +32335,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
     struct ggml_compute_profile * profile = state->ith == 0 ? g_compute_profile : NULL;
-    int64_t t_node = profile ? ggml_time_ns() : 0;
+    int64_t t_node = 0;
+    if (profile) {
+        if (state->shared->n_threads > 1) ggml_compute_profile_add(GGML_TIME_ENTER, profile->t_done);
+        t_node = profile->t_done = ggml_time_ns();
+    }
 
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
@@ -32359,7 +32373,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
                 for (int i = node_first; i <= node_n; ++i) entry.macs += ggml_profile_macs(cgraph->nodes[i]);
                 profile->entries[profile->n++] = entry;
             }
-            t_node = t_done;
+            t_node = profile->t_done = t_done;
         }
 
         // Thread 0 may have finished the next node already: a plain flag would stop the others one node early
@@ -32430,6 +32444,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 #endif
     };
 
+    struct ggml_compute_profile * profile = g_compute_profile;
+    if (profile) profile->t_done = ggml_time_ns();
+
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
 //#if IK_PRINT_TIMING
@@ -32496,6 +32513,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         }
     }
 #endif
+
+    if (profile && n_threads > 1) ggml_compute_profile_add(GGML_TIME_EXIT, profile->t_done);
 
     if (state_shared.owns_numa_barrier) {
         ggml_numa_barrier_release();

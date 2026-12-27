@@ -27,6 +27,7 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef GGML_USE_OPENMP
@@ -147,7 +148,7 @@ struct rank_team {
     int             started = 0; // threads OpenMP gave
 
     // GGML_NUMA_TP_STATS=1
-    int64_t t_plan_us = 0, n_regions = 0;
+    ggml_numa_tp_segment_costs costs;
     double  region_us = 0; // an empty parallel region of the current size
 
 private:
@@ -223,6 +224,8 @@ static void print_phase(const char * name, const ggml_numa_tp_phase_stats & p, c
     fprintf(stderr, "NUMA TP: %s: %lld graphs, %.2f tokens each, %.3f ms each; per graph %.1f segments, %.1f sums (%.1f KiB), %.1f copies (%.1f KiB)\n",
             name, (long long) p.graphs, (double) p.tokens/p.graphs, p.t_total_us/g, (double) p.segments/p.graphs, (double) p.reduces/p.graphs,
             p.reduce_bytes/1024.0/p.graphs, (double) p.copies/p.graphs, p.copy_bytes/1024.0/p.graphs);
+    fprintf(stderr, "NUMA TP:   segments reused %lld, prepared %lld; %lld calls to pin a thread\n",
+            (long long) p.plans_reused, (long long) p.plans_made, (long long) p.pin_calls);
     for (int r = 0; r < N_RANKS; ++r) {
         const auto & t = p.rank[r];
         const int64_t known = t.start + t.layers + t.head + t.plan + t.reduce + t.copy + t.arrive + t.leave + t.tail;
@@ -263,7 +266,7 @@ void ggml_numa_tp_stats_reset(ggml_backend_t rank0) {
 bool ggml_numa_tp_profile::build_path(int64_t t_start, int64_t t_end) {
     path.clear();
     wall_ns = t_end - t_start;
-    if (syncs[0].size() != syncs[1].size() || end[0] == 0 || end[1] == 0) return false;
+    if (syncs[0].size() != syncs[1].size() || end[0] == 0 || end[1] == 0 || !submitted[0] || !submitted[1]) return false;
     const size_t n_sync = syncs[0].size();
     for (int r = 0; r < N_RANKS; ++r) {
         wait_ns[r] = 0;
@@ -277,6 +280,10 @@ bool ggml_numa_tp_profile::build_path(int64_t t_start, int64_t t_end) {
         const int     first = i ? syncs[r][i - 1].n_entries : 0;
         const int     last  = i < n_sync ? syncs[r][i].n_entries : n[r];
         int64_t rest = arrival(r, i) - start;
+        if (i == 0) {
+            path.push_back({nullptr, SUBMIT, 0, 0, submitted[r] - released, 0});
+            released = submitted[r];
+        }
         path.push_back({nullptr, i ? SYNC : WAKE, 0, 0, start - released, 0});
         for (int j = first; j < last; ++j) {
             path.push_back(rank[r][j]);
@@ -300,11 +307,8 @@ bool ggml_numa_tp_is_head(const ggml_tensor * node) {
     return node->op == GGML_OP_MUL_MAT && (!strncmp(node->src[0]->name, "output", 6) || !strncmp(node->src[0]->name, "token_embd", 10));
 }
 
-void ggml_numa_tp_take_plan(int64_t & t_us, int64_t & teams) {
-    rank_team * team = rank_team::current();
-    t_us  = team->t_plan_us;
-    teams = team->n_regions;
-    team->t_plan_us = team->n_regions = 0;
+ggml_numa_tp_segment_costs ggml_numa_tp_take_costs() {
+    return std::exchange(rank_team::current()->costs, {});
 }
 
 // ----------------------------------------------------------------------------------------------- rank memory
@@ -865,7 +869,7 @@ static bool plan_segment(const ggml_cgraph * graph, int n_threads, segment_plan 
 
 static ggml_status compute_on_team(rank_backend_context * ctx, rank_team * team, ggml_cgraph * graph) {
     const bool timed = ggml_numa_tp_stats_enabled();
-    const int64_t t_start = timed ? ggml_time_us() : 0;
+    const int64_t t_start = timed ? ggml_time_us() : 0, t_profile = ggml_compute_profile_on() ? ggml_time_ns() : 0;
 
     segment_plan once; // graphs without an id
     segment_plan * plan = &once;
@@ -877,7 +881,8 @@ static ggml_status compute_on_team(rank_backend_context * ctx, rank_team * team,
         }
         plan = &it->second;
     }
-    if (plan->n_threads != ctx->n_threads || plan->n_nodes != graph->n_nodes) {
+    const bool reused = plan->n_threads == ctx->n_threads && plan->n_nodes == graph->n_nodes;
+    if (!reused) {
         if (!plan_segment(graph, ctx->n_threads, *plan)) {
             plan->n_threads = 0;
             return GGML_STATUS_FAILED;
@@ -903,9 +908,11 @@ static ggml_status compute_on_team(rank_backend_context * ctx, rank_team * team,
     cplan.abort_callback      = ctx->abort_callback;
     cplan.abort_callback_data = ctx->abort_callback_data;
     if (timed) {
-        team->t_plan_us += ggml_time_us() - t_start;
-        team->n_regions += cplan.n_threads > 1;
+        team->costs.t_plan_us += ggml_time_us() - t_start;
+        team->costs.regions   += cplan.n_threads > 1;
+        (reused ? team->costs.plans_reused : team->costs.plans_made)++;
     }
+    if (t_profile) ggml_compute_profile_add(ggml_numa_tp_profile::PLAN, t_profile);
     return ggml_graph_compute(&local, &cplan);
 }
 
@@ -1264,7 +1271,7 @@ bool ggml_numa_tp_run(ggml_backend_t rank0, ggml_backend_t rank1, const std::fun
                     auto & stats = ggml_numa_tp_stats_get(backend[0]);
                     stats.n_threads[r] = rank_team::current()->started;
                     stats.region_us[r] = rank_team::current()->region_us;
-                    rank_team::current()->t_plan_us = rank_team::current()->n_regions = 0;
+                    rank_team::current()->costs = {};
                 }
                 fn(r);
             } catch (...) {
@@ -1275,7 +1282,11 @@ bool ggml_numa_tp_run(ggml_backend_t rank0, ggml_backend_t rank1, const std::fun
     }
     for (int r = 0; r < N_RANKS; ++r) teams->arrived[r].value.store(0, std::memory_order_relaxed);
     teams->broken.store(false, std::memory_order_relaxed);
-    for (int r = 0; r < N_RANKS; ++r) teams->team[r]->submit(std::move(jobs[r]));
+    auto * profile = ggml_numa_tp_stats_get(rank0).profile;
+    for (int r = 0; r < N_RANKS; ++r) {
+        if (profile) profile->submitted[r] = ggml_time_ns(); // the job may start before submit() returns
+        teams->team[r]->submit(std::move(jobs[r]));
+    }
     // Always wait for both: the jobs use this frame and the buffers of the graph.
     bool ok = true;
     for (int r = 0; r < N_RANKS; ++r) ok = teams->team[r]->wait() && ok;

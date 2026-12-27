@@ -52,9 +52,13 @@ enum llama_op_family {
     LLAMA_FAMILY_SUM,          // --numa tp: all-reduce
     LLAMA_FAMILY_COPY,         // --numa tp: inputs of a segment
     LLAMA_FAMILY_SYNC,         // --numa tp: the last rank has arrived, until it continues
-    LLAMA_FAMILY_WAKE,         // --numa tp: until the last rank runs
+    LLAMA_FAMILY_PLAN,         // --numa tp: look up or prepare a segment
+    LLAMA_FAMILY_SUBMIT,       // --numa tp: the caller hands over the work
+    LLAMA_FAMILY_WAKE,         // --numa tp: from there until the last rank runs
     LLAMA_FAMILY_FINISH,       // --numa tp: the last rank is done, until the caller continues
-    LLAMA_FAMILY_DISPATCH,     // everything else between the nodes: scheduler, parallel regions, plans
+    LLAMA_FAMILY_ENTER,        // start of parallel regions until all workers are there
+    LLAMA_FAMILY_EXIT,         // end of parallel regions
+    LLAMA_FAMILY_DISPATCH,     // everything else between the nodes
     LLAMA_FAMILY_COUNT,
 };
 llama_op_family llama_family_of(const ggml_tensor * node);
@@ -83,6 +87,7 @@ struct llama_decode_stats {
         int64_t us[N_PARTS] = {0};
         int64_t graph_ns = 0, rank_wait_ns[2] = {0, 0};
         std::array<op_time, LLAMA_FAMILY_COUNT> family;
+        std::array<int64_t, LLAMA_FAMILY_COUNT> width_ns[9] = {}; // the time of `family` by number of tokens
         std::map<std::string, op_time> nodes;
     };
     counters phase[LLAMA_PHASE_COUNT];
@@ -108,7 +113,7 @@ struct llama_decode_stats {
         ~recording();
         llama_decode_stats * stats;
         ggml_numa_tp_stats * tp;
-        ggml_compute_profile entries = {nullptr, 0, 0, 0};
+        ggml_compute_profile entries = {};
         int64_t t_start = 0;
     };
 

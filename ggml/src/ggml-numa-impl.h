@@ -48,6 +48,8 @@ bool ggml_numa_is_rank_cpus(const int32_t * cpus);
 // message per process) if the system refused. The allowed CPUs can change, so it is tried again after 1, 2, 4, ...
 // 4096 more calls.
 bool ggml_numa_pin_worker(int cpu);
+// System calls made by ggml_numa_pin_worker so far
+int64_t ggml_numa_pin_calls(void);
 // Free and reclaimable memory of a node in bytes (host-wide sysfs view), 0 if unreadable.
 size_t ggml_numa_node_available(int node);
 
