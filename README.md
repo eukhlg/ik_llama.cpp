@@ -1,5 +1,8 @@
 # ik_llama.cpp with extra NUMA modes and faster decoding
 
+> [!IMPORTANT]
+> This branch is no longer updated. Use [`production`](https://github.com/eukhlg/ik_llama.cpp/tree/production) instead: `--numa shard` and most of the changes below are now in upstream `main`. `--numa mirror` is in [`feature/numa-mirror`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/numa-mirror), the diagnostics are in [`feature/instrumentation`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/instrumentation).
+
 This is a fork of [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp) — itself a
 performance-focused fork of [llama.cpp](https://github.com/ggerganov/llama.cpp) (see the
 original README below) — that adds two NUMA modes for fast CPU inference on multi-socket /
