@@ -94,6 +94,8 @@ struct ggml_numa_tp_worker {
     // Only worker 0 calls fn. The others help if it has a large block to copy. False if fn threw: leave.
     bool leader(const std::function<void()> & fn);
     ggml_status compute(ggml_numa_tp_prepared * segment);
+    // Like ggml_numa_tp_reduce, on all workers. A sync has to follow.
+    void reduce(ggml_tensor * node);
 
     uint64_t ticket = 0;
     uint32_t n_posts = 0;

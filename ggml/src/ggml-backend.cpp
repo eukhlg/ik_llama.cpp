@@ -2638,12 +2638,14 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
                     // the sources must be complete, and must stay alive until they are copied and summed
                     if (!sync(times.arrive)) return;
                     if (rank == owner && inputs && worker.ok && !worker.leader([&] { copy_inputs(split); })) return;
-                    if (reduce && worker.ok && !worker.leader([&] {
+                    if (reduce && worker.ok) {
                         const int64_t t = now(), t_ns = now_ns();
-                        ggml_numa_tp_reduce(rank, first);
-                        times.reduce += now() - t;
-                        record.add(ggml_numa_tp_profile::SUM, t_ns);
-                    })) return;
+                        worker.reduce(first);
+                        if (first_worker) {
+                            times.reduce += now() - t;
+                            record.add(ggml_numa_tp_profile::SUM, t_ns);
+                        }
+                    }
                     if (!sync(times.leave)) return;
                 }
                 if (i + 1 < sched->n_splits && sched->splits[i + 1].early_inputs == 1) {

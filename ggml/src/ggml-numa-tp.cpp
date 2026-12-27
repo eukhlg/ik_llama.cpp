@@ -1602,25 +1602,45 @@ void ggml_numa_tp_walk(bool shared_team, const std::function<void(ggml_numa_tp_w
     if (team->error) std::rethrow_exception(std::exchange(team->error, nullptr));
 }
 
+namespace {
+// Each rank sums one half, in whole cache lines, and writes the sum to both operands.
+struct reduce_part {
+    static constexpr int64_t line = ALIGN / sizeof(float);
+    int64_t i0, i1;
+    reduce_part(int rank, const ggml_tensor * node) {
+        const int64_t n = ggml_nelements(node), half = n / 2 / line * line;
+        i0 = rank == 0 ? 0 : half;
+        i1 = rank == 0 ? half : n;
+    }
+    bool one_thread(int nth) const { return std::min<int64_t>(nth, (i1 - i0) / 4096) <= 1; }
+    void sum(ggml_tensor * node, int ith, int nth) const {
+        const int64_t lines = (i1 - i0 + line - 1) / line;
+        const int64_t a = i0 + lines * ith / nth * line, b = std::min(i1, i0 + lines * (ith + 1) / nth * line);
+        if (a < b) sum_range(node, a, b);
+    }
+};
+}
+
 void ggml_numa_tp_reduce(int rank, ggml_tensor * node) {
     rank_team * team = rank_team::current();
     GGML_ASSERT(team && team->rank == rank);
-    // Each rank sums one half, in whole cache lines, and writes the sum to both operands.
-    const int64_t line = ALIGN / sizeof(float);
-    const int64_t n    = ggml_nelements(node);
-    const int64_t half = n / 2 / line * line;
-    const int64_t i0   = rank == 0 ? 0 : half, i1 = rank == 0 ? half : n;
-    const int nth = std::max<int64_t>(1, std::min<int64_t>(team->size, (i1 - i0) / 4096));
-    if (nth == 1) {
-        sum_range(node, i0, i1);
+    const reduce_part part(rank, node);
+    if (part.one_thread(team->size)) return part.sum(node, 0, 1);
+    // same team size as the graphs: another size would restart the OpenMP workers
+    team->parallel(team->size, [&](int ith, int nth) { part.sum(node, ith, nth); });
+}
+
+void ggml_numa_tp_worker::reduce(ggml_tensor * node) {
+    if (nth == 1) return ggml_numa_tp_reduce(rank, node);
+    const reduce_part part(rank, node);
+    if (part.one_thread(nth)) { // the sync waits for worker 0
+        if (ith == 0) part.sum(node, 0, 1);
         return;
     }
-    // same team size as the graphs: another size would restart the OpenMP workers
-    team->parallel(team->size, [=](int ith, int nt) {
-        const int64_t lines = (i1 - i0 + line - 1) / line;
-        const int64_t a = i0 + lines * ith / nt * line, b = std::min(i1, i0 + lines * (ith + 1) / nt * line);
-        if (a < b) sum_range(node, a, b);
-    });
+    part.sum(node, ith, nth);
+#ifdef GGML_USE_OPENMP
+    #pragma omp barrier
+#endif
 }
 
 #endif
