@@ -76,8 +76,44 @@ int env_int(const char * name, int value) {
     return e && *e ? atoi(e) : value;
 }
 
+// How long a coordinator waits for the next graph before it sleeps, and the caller for the last rank. Waking a thread can
+// take longer than the MTP layer. OpenMP workers spin as well between two graphs, by default for longer than this.
+int64_t spin_us() {
+    static const int64_t us = env_int("GGML_NUMA_TP_SPIN_US", 5000);
+    return us;
+}
+
+// Lets one thread wait for a condition that others change with sequentially consistent stores, followed by notify().
+struct event {
+    template <typename F> void wait(F && done, int64_t spin) {
+        if (spin > 0) {
+            const int64_t end = ggml_time_us() + spin;
+            do {
+                for (int i = 0; i < 32; ++i) {
+                    if (done()) return;
+                    cpu_relax();
+                }
+            } while (ggml_time_us() < end);
+        }
+        std::unique_lock<std::mutex> lock(mutex);
+        sleeping = true;
+        cv.wait(lock, done);
+        sleeping = false;
+    }
+    void notify() {
+        if (!sleeping) return; // it has not looked at the condition yet, or it is spinning
+        { std::lock_guard<std::mutex> lock(mutex); }
+        cv.notify_all();
+    }
+
+private:
+    std::atomic<bool> sleeping{false};
+    std::mutex mutex;
+    std::condition_variable cv;
+};
+
 // Worker 0 of a team stays pinned like the others while a graph runs. For rank 1 it is a coordinator thread, which
-// sleeps when it has nothing to do. For rank 0 it is the thread that evaluates the graph, so only one thread has to be
+// sleeps when it has nothing to do for some time. For rank 0 it is the thread that evaluates the graph, so only one thread has to be
 // woken (GGML_NUMA_TP_CALLER=0: rank 0 has a coordinator too).
 struct rank_team {
     rank_team(int rank, bool coordinator) : rank(rank), coordinator(coordinator) {
@@ -86,11 +122,8 @@ struct rank_team {
     }
     ~rank_team() {
         if (coordinator) {
-            std::lock_guard<std::mutex> lock(mutex);
             stop = true;
-        }
-        if (coordinator) {
-            cv.notify_all();
+            start.notify();
             thread.join();
         }
         free(work);
@@ -141,17 +174,13 @@ struct rank_team {
 
     // noexcept: after the first rank has started, nothing may stop the second one from starting
     void submit(std::function<void()> && f) noexcept {
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            job  = std::move(f);
-            busy = true;
-        }
-        cv.notify_all();
+        job  = std::move(f);
+        busy = true;
+        start.notify();
     }
     // false if the job threw
     bool wait() {
-        std::unique_lock<std::mutex> lock(mutex);
-        cv.wait(lock, [this] { return !busy; });
+        finish.wait([this] { return !busy; }, spin_time());
         return !failed;
     }
 
@@ -254,7 +283,7 @@ struct rank_team {
     const bool      coordinator;
     const int32_t * cpus    = nullptr;
     int             n_cpus  = 0;
-    int             size    = 0; // threads asked for
+    std::atomic<int> size{0};   // threads asked for, also read by the thread that waits for the team
     int             started = 0; // threads OpenMP gave
 
     // GGML_NUMA_TP_STATS=1
@@ -262,20 +291,19 @@ struct rank_team {
     double  region_us = 0; // an empty parallel region of the current size
 
 private:
+    // Do not take a CPU away from others if the team has more threads than CPUs.
+    int64_t spin_time() const { return size <= n_cpus ? spin_us() : 0; }
+
     void loop() {
         current() = this;
         pin(0);
-        std::unique_lock<std::mutex> lock(mutex);
         for (;;) {
-            cv.wait(lock, [this] { return busy || stop; });
+            start.wait([this] { return busy || stop; }, spin_time());
             if (!busy) return;
-            lock.unlock();
-            const bool ok = run(job);
-            lock.lock();
+            failed = !run(job);
             job    = nullptr;
-            failed = !ok;
             busy   = false;
-            cv.notify_all();
+            finish.notify();
         }
     }
 
@@ -286,10 +314,10 @@ private:
 
     alignas(ALIGN) void * work = nullptr;
     size_t work_size = 0;
-    std::mutex mutex;
-    std::condition_variable cv;
+    event start, finish;
     std::function<void()> job;
-    bool busy = false, stop = false, failed = false;
+    std::atomic<bool> busy{false}, stop{false};
+    bool failed = false;
     std::thread thread;
     std::thread::id owner; // the last caller, without a coordinator
 
@@ -1011,7 +1039,7 @@ static ggml_cplan make_cplan(const rank_backend_context * ctx, const rank_team *
     ggml_cplan cplan = {};
     // Keep the team at its size: OpenMP ends the workers a smaller team does not need, and new ones cost time.
     // They would also inherit the single CPU of worker 0, so every worker checks its CPU in each graph.
-    cplan.n_threads           = plan.n_tasks > 1 ? team->size : plan.n_tasks;
+    cplan.n_threads           = plan.n_tasks > 1 ? team->size.load() : plan.n_tasks;
     cplan.cpu_affinity        = team->cpus;
     cplan.n_cpu_affinity      = team->n_cpus;
     cplan.work_size           = plan.work_size;
