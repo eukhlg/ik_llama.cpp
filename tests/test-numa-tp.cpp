@@ -416,8 +416,22 @@ static void test_team_size(ggml_backend_t rank[2]) {
     assert(thread_ids() == before);
 }
 
-// Threads of this process pinned to each CPU of a rank, in the order of the rank's list. The main thread is not
-// pinned; any other thread that can run on several CPUs is an error.
+// worker 0 of rank 0 is the thread that evaluates the graph, see GGML_NUMA_TP_CALLER
+static bool caller_is_worker() {
+    const char * e = getenv("GGML_NUMA_TP_CALLER");
+    return !e || atoi(e) != 0;
+}
+
+static cpu_set_t own_affinity() {
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    assert(sched_getaffinity(0, sizeof(mask), &mask) == 0);
+    return mask;
+}
+static cpu_set_t g_affinity; // of the main thread at the start
+
+// Threads of this process pinned to each CPU of a rank, in the order of the rank's list. The main thread is only
+// pinned during an evaluation; any other thread that can run on several CPUs is an error.
 static std::vector<int> pinned_threads(int rank) {
     int n_cpus = 0;
     const int32_t * cpus = ggml_numa_rank_cpus(rank, &n_cpus);
@@ -469,7 +483,7 @@ static void check_distribution(int n_threads, const char * when) {
             if (wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
             count = pinned_threads(r);
             ok = true;
-            for (int i = 0; i < (int) count.size(); ++i) ok = ok && count[i] == (i < n_threads);
+            for (int i = 0; i < (int) count.size(); ++i) ok = ok && count[i] == (i < n_threads && !(caller_is_worker() && r == 0 && i == 0));
         }
         if (ok) continue;
         printf("%s: rank %d, threads per CPU:", when, r);
@@ -505,7 +519,8 @@ static void test_worker_cpus(ggml_backend_t rank[2]) {
         run(many); check_distribution(many, "many");
         run(3);    check_distribution(3,    "few");
     }
-    run(many);
+    run(1); // no parallel region, the workers stay
+    run(many); check_distribution(many, "many after one");
 #ifdef _OPENMP
     // not started by the team, so its size does not tell that the workers have changed
     for (int round = 0; round < 5; ++round) {
@@ -550,6 +565,82 @@ static void test_reduce(ggml_backend_t rank[2]) {
         }
         for (int r = 0; r < 2; ++r) ggml_backend_buffer_free(buf[r]);
         ggml_free(ctx);
+    }
+}
+
+// Workers that go through a list of steps together, like the splits of a graph. Rank `bad` fails at step `at`: it reports
+// it, or its worker 0 throws. All workers of both ranks have to notice it at the same step.
+enum failure { NONE, REPORT, THROW };
+static void test_walk(ggml_backend_t rank[2]) {
+    printf("workers of a shared region\n");
+    const int n_steps = 40;
+    std::vector<char> from(3 << 20), to(from.size());
+    for (size_t i = 0; i < from.size(); ++i) from[i] = (char) (i*7 + i/251);
+    for (auto n_threads : std::vector<std::pair<int, int>>{{1, 1}, {2, 2}, {2, 1}, {3, 2}, {5, 4}, {12, 12}}) {
+        ggml_backend_numa_rank_set_n_threads(rank[0], n_threads.first);
+        ggml_backend_numa_rank_set_n_threads(rank[1], n_threads.second);
+        for (failure kind : {NONE, REPORT, THROW, NONE}) for (int bad = 0; bad < 2; ++bad) for (int at : {0, 1, n_steps - 1}) {
+            std::atomic<int> serial[2] = {{0}, {0}}, alone[2] = {{0}, {0}}; // steps that worker 0 has done, with and without `leader`
+            std::vector<int> failed_at[2], left_at[2], cpu[2];
+            for (int r = 0; r < 2; ++r) {
+                const int n = r ? n_threads.second : n_threads.first;
+                failed_at[r].assign(n, -1); left_at[r].assign(n, -1); cpu[r].assign(n, -1);
+            }
+            const bool ok = ggml_numa_tp_run(rank[0], rank[1], [&](int r) {
+                const bool shared = ggml_numa_tp_shares_team();
+                ggml_numa_tp_walk(shared, [&](ggml_numa_tp_worker & w) {
+                    assert(w.rank == r && w.nth == (shared ? (int) cpu[r].size() : 1));
+                    const cpu_set_t mask = own_affinity();
+                    for (int c = 0; c < CPU_SETSIZE && CPU_COUNT(&mask) == 1; ++c) if (CPU_ISSET(c, &mask)) cpu[r][w.ith] = c;
+                    for (int i = 0; i < n_steps; ++i) {
+                        if (!w.sync()) { left_at[r][w.ith] = i; return; }
+                        if (!w.ok && failed_at[r][w.ith] < 0) failed_at[r][w.ith] = i;
+                        const bool stay = w.leader([&] {
+                            if (kind == THROW && r == bad && i == at) throw std::runtime_error("test");
+                            serial[r].fetch_add(1, std::memory_order_relaxed);
+                            if (i != 5) return;
+                            // a large block, with the help of the others
+                            ggml_tensor dst = {}, src = {};
+                            dst.type = src.type = GGML_TYPE_I8;
+                            dst.ne[0] = src.ne[0] = (int64_t) from.size()/2;
+                            for (int d = 1; d < GGML_MAX_DIMS; ++d) dst.ne[d] = src.ne[d] = 1;
+                            for (int d = 0; d < GGML_MAX_DIMS; ++d) dst.nb[d] = src.nb[d] = d ? from.size()/2 : 1;
+                            static ggml_backend_buffer_t buffer[2] = { ggml_backend_buft_alloc_buffer(ggml_backend_numa_rank_buffer_type(0), 64),
+                                                                       ggml_backend_buft_alloc_buffer(ggml_backend_numa_rank_buffer_type(1), 64) };
+                            dst.buffer = src.buffer = buffer[r];
+                            dst.data = to.data() + r*(from.size()/2);
+                            src.data = from.data() + r*(from.size()/2);
+                            ggml_backend_tensor_copy(&src, &dst);
+                        });
+                        if (!stay) { left_at[r][w.ith] = i; return; }
+                        if (w.ith == 0) {
+                            if (i == 7) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                            alone[r].fetch_add(1, std::memory_order_relaxed);
+                        }
+                        if (!w.sync()) { left_at[r][w.ith] = i; return; }
+                        // both ranks have finished the step, worker 0 may be further already
+                        for (auto * done : {serial, alone}) for (int k = 0; k < 2; ++k) assert(done[k].load(std::memory_order_relaxed) > i);
+                        if (kind == REPORT && r == bad && i == at) w.ok = false;
+                    }
+                });
+            });
+            assert(ok == (kind != THROW));
+            for (int r = 0; r < 2; ++r) {
+                const bool shared = cpu[r].size() > 1 && cpu[r][1] >= 0;
+                int n_cpus = 0;
+                const int32_t * cpus = ggml_numa_rank_cpus(r, &n_cpus);
+                for (int i = 0; i < (shared ? (int) cpu[r].size() : 1); ++i) {
+                    assert(cpu[r][i] == cpus[i % n_cpus]);
+                    if (shared || r != bad) assert(left_at[r][i] == (kind == THROW ? at : -1)); // else thrown right through
+                    assert(failed_at[r][i] == (kind == REPORT && at + 1 < n_steps && r != bad ? at + 1 : failed_at[r][0]));
+                    if (kind == NONE) assert(failed_at[r][i] == -1);
+                }
+            }
+            if (kind == NONE) assert(from == to);
+            std::fill(to.begin(), to.end(), 0);
+            const cpu_set_t now = own_affinity();
+            assert(CPU_EQUAL(&now, &g_affinity)); // the caller gets its CPUs back
+        }
     }
 }
 
@@ -649,6 +740,54 @@ static int check_graph(ggml_backend_t rank[2], const build_t & build) {
     return n_early;
 }
 
+// A rank arrives and leaves at once: the workers of the other one must all have seen it, or none.
+static void test_leaving_at_once(ggml_backend_t rank[2]) {
+    for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_n_threads(rank[r], 3);
+    for (int i = 0; i < 3000; ++i) {
+        const int bad = i % 2;
+        assert(!ggml_numa_tp_run(rank[0], rank[1], [&](int r) {
+            ggml_numa_tp_walk(ggml_numa_tp_shares_team(), [&](ggml_numa_tp_worker & w) {
+                if (!w.sync()) return;
+#ifdef _OPENMP
+                #pragma omp barrier
+#endif
+                if (r == bad && !w.leader([&] { throw 0; })) return;
+                w.sync();
+            });
+        }));
+    }
+}
+
+// Every caller has its own OpenMP workers, and evaluations from several threads take turns.
+static void test_callers() {
+    printf("evaluations from several threads\n");
+    auto evaluate = [&](int n_threads, int n_rounds) {
+        ggml_backend_t own[2] = { ggml_backend_numa_rank_init(0), ggml_backend_numa_rank_init(1) };
+        assert(own[0] && own[1]);
+        for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_n_threads(own[r], n_threads);
+        for (int i = 0; i < n_rounds; ++i) {
+            check_graph(own, [&](rank_graph & g) {
+                ggml_tensor * x = g.input(5000), * y = g.input(5000);
+                ggml_tensor * a = g.on(0, ggml_add(g.ctx, x, y)), * b = g.on(1, ggml_mul(g.ctx, x, y));
+                for (int k = 0; k < 6; ++k) {
+                    ggml_tensor * c = g.on(0, ggml_add(g.ctx, a, b));
+                    b = g.on(1, ggml_scale(g.ctx, ggml_mul(g.ctx, a, b), 0.5f));
+                    a = c;
+                }
+                return g.on(0, ggml_add(g.ctx, a, b));
+            });
+        }
+        for (auto backend : own) ggml_backend_free(backend);
+        const cpu_set_t now = own_affinity();
+        assert(CPU_EQUAL(&now, &g_affinity));
+    };
+    for (int i = 0; i < 4; ++i) std::thread(evaluate, 1 + i, 3).join(); // one after the other
+    std::vector<std::thread> callers;                                  // at the same time, with different team sizes
+    for (int i = 0; i < 3; ++i) callers.emplace_back(evaluate, 1 + i, 20);
+    for (auto & t : callers) t.join();
+    evaluate(3, 3);
+}
+
 static void test_early_inputs(ggml_backend_t rank[2]) {
     printf("inputs copied early\n");
     const int64_t n = 4096;
@@ -725,7 +864,8 @@ static void test_early_inputs(ggml_backend_t rank[2]) {
         const auto expected = values(out);
         std::atomic<int> left{0};
         auto cancel = [](void * data) { return ((std::atomic<int> *) data)->fetch_sub(1) == 0; };
-        for (int at = 0; at < 6; ++at) {
+        for (int n_threads : {1, 2, 3, 5}) for (int at = 0; at < 6; ++at) {
+            for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_n_threads(rank[r], n_threads - (n_threads > 2 ? r : 0));
             left = at;
             for (int r = 0; r < 2; ++r) ggml_backend_numa_rank_set_abort_callback(rank[r], cancel, &left);
             g.fill_inputs();
@@ -904,6 +1044,7 @@ static void test_routing_check() {
 }
 
 int main() {
+    g_affinity = own_affinity();
     ggml_free(ggml_init({0, nullptr, false}));
     test_cuts();
     test_routing_check();
@@ -926,6 +1067,9 @@ int main() {
     test_worker_cpus(rank);
     test_reduce(rank);
     test_failures(rank);
+    test_walk(rank);
+    test_leaving_at_once(rank);
+    test_callers();
     test_early_inputs(rank);
     test_attention(rank);
     test_validate();
