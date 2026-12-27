@@ -132,7 +132,7 @@ int main() {
     auto cpu = ggml_backend_cpu_init();
     assert(cpu);
     std::vector<std::vector<float>> reference;
-    for (auto s : cases) reference.push_back(run(cpu, s, false));
+    for (auto s : cases) reference.push_back(run(cpu, { s.width, s.cols, 1, s.type }, false));
     ggml_numa_init(GGML_NUMA_STRATEGY_SHARD);
     if (!ggml_numa_shard_active()) {
         ggml_backend_free(cpu);
