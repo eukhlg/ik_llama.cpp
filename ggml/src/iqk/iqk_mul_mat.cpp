@@ -699,6 +699,10 @@ static void convert_f8_q80(ggml_type type, int typeA, int n, const void * vx, si
     }
 }
 
+#ifdef HAVE_FANCY_SIMD
+extern const std::array<mul_mat_t, IQK_MAX_NY> iqk_q8_k_r16_accumulate;
+#endif
+
 static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
@@ -713,6 +717,41 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
     size_t row_size_qx = strideA; //*ggml_type_size(ggml_type(typeA));
     size_t row_size_qy = strideB; //*ggml_type_size(ggml_type(typeB));
 
+#ifdef HAVE_FANCY_SIMD
+    auto try_blocked = [&](ggml_type dequant_type, const auto& for_each_tile) {
+        constexpr int k_step = 50*QK_K;
+        if (dequant_type != GGML_TYPE_Q8_K_R16 || ne00 <= k_step || Ny < 512 || ne00%QK_K || aec) return false;
+
+        // Each source block spans all interleaved rows.
+        size_t block_size;
+        switch (typeA) {
+            case GGML_TYPE_Q4_K_R4:   block_size = sizeof(block_q4_k_r4);   break;
+            case GGML_TYPE_Q6_K_R4:   block_size = sizeof(block_q6_k_r4);   break;
+            case GGML_TYPE_IQ4_XS_R8: block_size = sizeof(block_iq4_xs_r8); break;
+            default: return false;
+        }
+
+        auto& f = thread_local_work_buffer();
+        for (long k = 0; k < ne00; k += k_step) {
+            // Resume the same FMA chain on every pass after the first.
+            if (k == k_step) mm.funcs = iqk_q8_k_r16_accumulate;
+            const int nk = std::min<long>(k_step, ne00 - k);
+            const size_t bx = ggml_row_size(dequant_type, nk);
+            const char * a = (const char *)A + k/QK_K*block_size;
+            const char * b = (const char *)B + k/QK_K*sizeof(block_q8_K);
+            for_each_tile([&](int ix, int nrc_x, int first_y, int last_y) {
+                if (f.size() < bx*nrc_x) f.resize(bx*nrc_x);
+                if (!iqk_convert_repack(typeA, nk, a + ix*strideA, strideA, f.data(), nk, nrc_x)) {
+                    GGML_ABORT("Fatal error");
+                }
+                DataInfo info{C + ix, b, (size_t)stride_C, row_size_qy, first_y, 1, nullptr, 0};
+                mm.mul_mat_NxM(nk, f.data(), bx, info, nrc_x, last_y);
+            });
+        }
+        return true;
+    };
+#endif
+
     const bool f8_q80 = is_f8_q80(typeA, typeB);
     if (Nx/nth < k_min_step && !f8_q80) {
         if (auto dequant_type = MulMat::is_dequant_better(ggml_type(typeA), Ny); Ny >= 64 && dequant_type != ggml_type(typeA) &&
@@ -726,6 +765,19 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
             const int npt     = (ntile + nth - 1)/nth;
             const int first   = ith*npt;
             const int last    = std::min(ntile, first + npt);
+#ifdef HAVE_FANCY_SIMD
+            if (try_blocked(dequant_type, [&](const auto& work) {
+                // Adjacent token tiles of the same rows share one repack.
+                for (int t = first; t < last; ) {
+                    const int x = t/ntile_y;
+                    const int end = std::min(last, (x + 1)*ntile_y);
+                    const int first_y = (t%ntile_y)*k_y_step;
+                    const int last_y = std::min<int>(Ny, (end - x*ntile_y)*k_y_step);
+                    work(x*x_step, x_step, first_y, last_y);
+                    t = end;
+                }
+            })) return true;
+#endif
             size_t row_size_dq = ggml_row_size(dequant_type, ne00);
             auto& f = thread_local_work_buffer();
             int converted_ix = -1;
@@ -809,6 +861,11 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
 
         auto num_rows = MulMat::num_rows(ggml_type(dequant_type));
         GGML_ASSERT(Nx%num_rows == 0);
+#ifdef HAVE_FANCY_SIMD
+        if (try_blocked(dequant_type, [&](const auto& work) {
+            split_units_and_columns(Nx/num_rows, num_rows, Ny, k_x_step/num_rows, true, ith, nth, work);
+        })) return true;
+#endif
         size_t row_size_qx = ggml_row_size(dequant_type, ne00);
         size_t row_size_qy = strideB;
 

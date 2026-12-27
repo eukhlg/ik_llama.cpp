@@ -1856,7 +1856,7 @@ static void mul_mat_q8_k_r8_q8_k(int n, const void * vx, size_t bx, const DataIn
   typedef __m512i dpbusd_acc_t;
   #endif
 #endif
-template <bool has_tail, int nrc_y>
+template <bool has_tail, int nrc_y, bool accumulate = false>
 static void mul_mat_q8_k_r16_q8_k(int n, const void * vx, size_t bx, const DataInfo& info, int nrc_x) {
     GGML_ASSERT(nrc_x%16 == 0);
     Q8<nrc_y, block_q8_K> q8(info);
@@ -1868,6 +1868,12 @@ static void mul_mat_q8_k_r16_q8_k(int n, const void * vx, size_t bx, const DataI
         const block_q8_k_r16 * iqb = (const block_q8_k_r16 *)((const char *)vx + (ix + 16)*bx);
         __m512  acca[nrc_y] = {};
         __m512  accb[nrc_y] = {};
+        if constexpr (accumulate) {
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                acca[iy] = _mm512_loadu_ps(info.dst_row(iy) + ix);
+                accb[iy] = _mm512_loadu_ps(info.dst_row(iy) + ix + 16);
+            }
+        }
         dpbusd_acc_t suma[nrc_y] = {};
         dpbusd_acc_t sumb[nrc_y] = {};
         __m512i qa[4], qb[4];
@@ -1948,6 +1954,11 @@ static void mul_mat_q8_k_r16_q8_k(int n, const void * vx, size_t bx, const DataI
     __m512i qx[4];
     for (; ix < nrc_x; ix += 16) {
         const block_q8_k_r16 * iq16 = (const block_q8_k_r16 *)((const char *)vx + ix*bx);
+        if constexpr (accumulate) {
+            for (int iy = 0; iy < nrc_y; ++iy) {
+                acc[iy] = _mm512_loadu_ps(info.dst_row(iy) + ix);
+            }
+        }
         for (int ibl = 0; ibl < nbl; ++ibl) { // Block of 256
             auto d4 = _mm512_loadu_ps(iq16[ibl].d);
             _Pragma("GCC unroll 2")
@@ -3165,6 +3176,14 @@ void iqk_convert_iq4_xs_q8_k_r8(int n, const void * vx, size_t bx, void * vy, in
 
 
 } // namespace
+
+#ifdef HAVE_FANCY_SIMD
+extern constexpr std::array<mul_mat_t, IQK_MAX_NY> iqk_q8_k_r16_accumulate = [] {
+    std::array<mul_mat_t, IQK_MAX_NY> kernels{};
+    IQK_SET_MUL_MAT_FUNCTIONS_T2(mul_mat_q8_k_r16_q8_k, false, true, kernels)
+    return kernels;
+}();
+#endif
 
 bool iqk_set_kernels_kquants([[maybe_unused]] int ne00, int typeA, int typeB, std::array<mul_mat_t, IQK_MAX_NY>& kernels, mul_mat_t& func16) {
 
