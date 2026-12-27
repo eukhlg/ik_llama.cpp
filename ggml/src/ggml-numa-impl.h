@@ -55,6 +55,16 @@ int64_t ggml_numa_pin_calls(void);
 // Free and reclaimable memory of a node in bytes (host-wide sysfs view), 0 if unreadable.
 size_t ggml_numa_node_available(int node);
 
+// Compute a graph with threads that are already running, for example several graphs in one parallel region. One thread
+// calls init, then each of the n_threads workers calls compute once. They leave it after the last barrier of the graph,
+// all with the same status, so the next graph can follow without another barrier. graph and plan must stay alive. The
+// barriers are those of OpenMP: n_threads has to be the size of the parallel region, or 1.
+struct ggml_graph_run;
+struct ggml_cplan;
+size_t ggml_graph_run_size(void);
+void ggml_graph_run_init(struct ggml_graph_run * run, const struct ggml_cgraph * graph, const struct ggml_cplan * plan, int n_threads);
+enum ggml_status ggml_graph_run_compute(struct ggml_graph_run * run, int ith);
+
 // Directly placed weights share the original storage across nodes.
 struct ggml_numa_copies {
     void *  data[GGML_NUMA_MAX_NODES];

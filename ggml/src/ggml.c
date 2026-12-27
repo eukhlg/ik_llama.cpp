@@ -32308,18 +32308,10 @@ struct ggml_cplan ggml_graph_plan(const struct ggml_cgraph * cgraph, int n_threa
     return cplan;
 }
 
-static thread_ret_t ggml_graph_compute_thread(void * data) {
-    struct ggml_compute_state * state = (struct ggml_compute_state *) data;
-
+// The nodes of a graph on one worker. All workers of state->shared have to call it.
+static void ggml_graph_compute_nodes(struct ggml_compute_state * state) {
     const struct ggml_cgraph * cgraph = state->shared->cgraph;
     const struct ggml_cplan  * cplan  = state->shared->cplan;
-
-    if (!set_cpu_thread_affinity(cplan, state->ith)) {
-        set_numa_thread_affinity(state->ith, state->shared->n_threads);
-    }
-    if (state->shared->owns_numa_barrier) {
-        ggml_numa_set_thread_node(ggml_numa_node_for_thread(state->ith, state->shared->n_threads));
-    }
 
     struct ggml_compute_params params = {
         /*.ith   =*/ state->ith,
@@ -32336,10 +32328,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
     struct ggml_compute_profile * profile = state->ith == 0 ? g_compute_profile : NULL;
     int64_t t_node = 0;
-    if (profile) {
-        if (state->shared->n_threads > 1) ggml_compute_profile_add(GGML_TIME_ENTER, profile->t_done);
-        t_node = profile->t_done = ggml_time_ns();
-    }
+    if (profile) t_node = profile->t_done = ggml_time_ns();
 
     for (int node_n = 0; node_n < cgraph->n_nodes; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
@@ -32386,9 +32375,66 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     int64_t t_end = ggml_time_us();
     if (state->ith == 0) printf("ggml_barrier(...): %d us\n", (int)(t_end - t_start - t_eval));
 #endif
+}
+
+static thread_ret_t ggml_graph_compute_thread(void * data) {
+    struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+
+    if (!set_cpu_thread_affinity(state->shared->cplan, state->ith)) {
+        set_numa_thread_affinity(state->ith, state->shared->n_threads);
+    }
+    if (state->shared->owns_numa_barrier) {
+        ggml_numa_set_thread_node(ggml_numa_node_for_thread(state->ith, state->shared->n_threads));
+    }
+    if (state->ith == 0 && g_compute_profile && state->shared->n_threads > 1) {
+        ggml_compute_profile_add(GGML_TIME_ENTER, g_compute_profile->t_done);
+    }
+    ggml_graph_compute_nodes(state);
 
     return 0;
 }
+
+static void ggml_compute_state_init(struct ggml_compute_state_shared * shared, const struct ggml_cgraph * cgraph,
+        const struct ggml_cplan * cplan, int n_threads) {
+    *shared = (struct ggml_compute_state_shared) {
+        /*.cgraph                  =*/ cgraph,
+        /*.cgraph_plan             =*/ cplan,
+        /*.n_threads               =*/ n_threads,
+        /*.n_batch                 =*/ cgraph->n_batch,
+        /*.n_barrier               =*/ 0,
+        /*.n_barrier_passed        =*/ 0,
+        /*.abort_callback          =*/ NULL,
+        /*.abort_callback_data     =*/ NULL,
+        /*.current_chunk           =*/ 0,
+        /*.ec                      =*/ GGML_STATUS_SUCCESS,
+        /*.abort_node              =*/ -1,
+        /*.owns_numa_barrier       =*/ false,
+#ifdef GGML_NUMA_SHARD
+        /*.node_chunk              =*/ {{ 0 }},
+#endif
+    };
+}
+
+#ifdef GGML_NUMA_SHARD
+size_t ggml_graph_run_size(void) {
+    return sizeof(struct ggml_compute_state_shared);
+}
+
+void ggml_graph_run_init(struct ggml_graph_run * run, const struct ggml_cgraph * cgraph, const struct ggml_cplan * cplan, int n_threads) {
+    GGML_ASSERT(cplan->work_size == 0 || cplan->work_data != NULL);
+    ggml_compute_state_init((struct ggml_compute_state_shared *) run, cgraph, cplan, n_threads);
+}
+
+enum ggml_status ggml_graph_run_compute(struct ggml_graph_run * run, int ith) {
+    struct ggml_compute_state worker = {
+        .thrd   = 0,
+        .ith    = ith,
+        .shared = (struct ggml_compute_state_shared *) run,
+    };
+    ggml_graph_compute_nodes(&worker);
+    return worker.shared->ec;
+}
+#endif
 
 #ifdef GGML_USE_OPENMP
 // Compatibility for callers that run and copy on the same thread. The plan
@@ -32426,23 +32472,8 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         pthread_getaffinity_np(pthread_self(), sizeof(saved_affinity), &saved_affinity) == 0;
 #endif
 
-    struct ggml_compute_state_shared state_shared = {
-        /*.cgraph                  =*/ cgraph,
-        /*.cgraph_plan             =*/ cplan,
-        /*.n_threads               =*/ n_threads,
-        /*.n_batch                 =*/ cgraph->n_batch,
-        /*.n_barrier               =*/ 0,
-        /*.n_barrier_passed        =*/ 0,
-        /*.abort_callback          =*/ NULL,
-        /*.abort_callback_data     =*/ NULL,
-        /*.current_chunk           =*/ 0,
-        /*.ec                      =*/ GGML_STATUS_SUCCESS,
-        /*.abort_node              =*/ -1,
-        /*.owns_numa_barrier       =*/ false,
-#ifdef GGML_NUMA_SHARD
-        /*.node_chunk              =*/ {{ 0 }},
-#endif
-    };
+    struct ggml_compute_state_shared state_shared;
+    ggml_compute_state_init(&state_shared, cgraph, cplan, n_threads);
 
     struct ggml_compute_profile * profile = g_compute_profile;
     if (profile) profile->t_done = ggml_time_ns();
