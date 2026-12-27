@@ -1,60 +1,46 @@
 # ik_llama.cpp with extra NUMA modes
 
-This is a fork of [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp), itself a performance-focused fork of [llama.cpp](https://github.com/ggerganov/llama.cpp) (see the original README below). It adds extra NUMA modes for faster CPU inference on multi-socket and multi-NUMA-node servers, tools for collecting detailed generation statistics, and general bug fixes and performance improvements.
+This is a fork of [ik_llama.cpp](https://github.com/ikawrakow/ik_llama.cpp), itself a performance-focused fork of [llama.cpp](https://github.com/ggerganov/llama.cpp) (see the [original README](../README.md)). It adds extra NUMA modes for faster CPU inference on multi-socket and multi-NUMA-node servers, tools for collecting detailed generation statistics, and general bug fixes and performance improvements.
 The most useful features and improvements are being contributed back to upstream.
 
 ## Background
 
 On a multi-socket machine, plain CPU inference scales poorly: model weights often live on one NUMA node, so threads on another socket read them remotely over the inter-socket link (**UPI / Infinity Fabric**). Cross-socket traffic, uneven workloads and synchronization overhead prevent both sockets from fully utilizing their memory bandwidth and compute power. Adding a second socket can even **make token generation slower**. The extra NUMA modes address these problems by keeping as much data as possible node-local and distributing computation efficiently across sockets.
 
+## Where to find it
+
+| Feature | Branch | Build option |
+|---|---|---|
+| `--numa shard` | upstream `main` and `production` (this branch) | `-DGGML_NUMA_SHARD=ON` |
+| `--numa mirror` | [`feature/numa-mirror`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/numa-mirror) | `-DGGML_NUMA_MIRROR=ON` |
+| `--numa tp` (experimental) | [`feature/numa-tp`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/numa-tp) | `-DGGML_NUMA_SHARD=ON` |
+| Diagnostics | [`feature/instrumentation`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/instrumentation) | `-DGGML_INSTRUMENTATION=ON` |
+
 <details>
 <summary><h3>NUMA mirroring</h3></summary>
 
-The NUMA mirroring code is borrowed from the upstream
-[mikechambers84/ik_llama.cpp](https://github.com/mikechambers84/ik_llama.cpp/tree/numa-mirror)
-`numa-mirror` branch by Mike Chambers. This fork merges it into current ik_llama.cpp `main`,
-keeps it up to date (last sync: acb18b1d, 2026-12-07), and adds the changes below.
+The idea and the first implementation come from the `numa-mirror` branch of [mikechambers84/ik_llama.cpp](https://github.com/mikechambers84/ik_llama.cpp/tree/numa-mirror) by Mike Chambers. The current version in [`feature/numa-mirror`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/numa-mirror) is built on the code of `--numa shard` in upstream `main`: thread placement, barrier, KV cache and recurrent state are shared between both modes. It generates the same text as the older version in `cpu-opt`, at the same speed (−1.0% to +0.1%).
 
 ## Features
-- **Coverage of newer ik_llama.cpp code paths:** the expert-chunking MoE kernels and fused
-  up/gate ops read the node-local weight copies; the `-mtprot` requantized MTP output head
-  is mirrored too.
-- **Parallel KV/state replication:** writes to the mirrored KV cache and recurrent state are
-  split across all threads by bytes instead of by rows.
-- **Node-local recurrent state:** each slot's delta-net state is placed on the NUMA node that
-  processes its heads, and a rollback after rejected MTP drafts copies each node's part on
-  that node.
-- **Node-local MTP checkpoints:** the per-step snapshots of the recurrent state, written in
-  every verification pass and read back on rollback, are placed by the same head ranges
-  before their first touch (they used to land wherever they were first cleared). Delta-net
-  time per request −20%, rollback 2.2 → 1.7 ms, generation +3.7% .
-- **Faster, stricter mirror setup:** the per-node weight and KV copies are made in parallel by
-  each node's own CPUs (mirror copy 3.8 s instead of 20.7 s), and a mirror that does not fit
-  in free RAM now fails at startup instead of silently running unmirrored.
-- **Residency report (mirror and shard):** every start logs where the weight copies (per class:
-  experts, dense, output, tables, small), the one-copy tables, the KV copies and the delta-net
-  state actually are; the KV copies are checked again once the first 512 cells are written.
-  Uses `move_pages`; where it is refused (Docker's default seccomp profile, even with
-  `SYS_NICE`), a best-effort `mincore` + `get_mempolicy` sample.
-
+- **All weights on every node:** also the experts, merged up/gate tensors and the MTP output layer requantized with `-mtprot`. The work is split between all threads as without NUMA, and each thread reads the copy of its own node.
+- **Parallel KV/state replication:** writes to the KV cache are copied to the other nodes by all threads, split by bytes instead of by rows.
+- **Node-local recurrent state:** the delta-net state is placed on the NUMA node that processes its heads. A rollback after rejected MTP drafts copies each node's part on that node.
+- **Node-local MTP checkpoints:** the snapshots of the recurrent state, written in every verification pass, are placed the same way before their first use.
+- **Memory check before loading:** a model that does not fit stops at startup and shows the needed and the available memory, in total or per node, instead of running without mirroring.
 
 ## How to use it
-- Needs Linux, two or more NUMA nodes, and RAM for one copy of the model per node. Implies
-  `--no-mmap`.
-- `--numa-mirror weights|kv|all|none` chooses what to mirror (default `all`). `llama-bench`
-  accepts `--numa mirror` only.
+- Needs Linux, two or more NUMA nodes, and RAM for one copy of the model per node. Implies `--no-mmap`.
+- Works in `llama-server`, `llama-cli` and the other tools with the common arguments, not in `llama-bench`.
+- Not supported: `--mlock`. Not tested: expert prefetch and the MoE cache.
 
 ```bash
-./build/bin/llama-server -m model.gguf --numa mirror -t <all cores> -cr <cpus>
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_NUMA_MIRROR=ON
+cmake --build build --config Release -j$(nproc)
+
+./build/bin/llama-server -m model.gguf --numa mirror -t <all cores>
 ```
 
-- `-cr <cpus>` pins thread *i* to the *i*-th listed CPU. List node 0's CPUs first, then node
-  1's (e.g. `-cr 0-23`).
-- Try a few `-t` values: generation can be fastest below the full core count.
-- Turn off kernel NUMA balancing: `echo 0 | sudo tee /proc/sys/kernel/numa_balancing`.
-- For Qwen3.5 / Qwen3.6 MoE with MTP, add
-  `-rtr -mtprot iq4_xs -ub 1024 --spec-type mtp:n_max=3,p_min=0.75`.
-  `-ub 1024` makes prompt processing 8–9% faster at 4k–8k tokens.
+See [Tips](#tips-for-all-numa-modes) for more options.
 
 </details>
 
@@ -69,23 +55,43 @@ node**:
 - A **NUMA-aware hierarchical barrier** keeps per-op thread synchronization (otherwise a
   major cross-socket cost during token generation) from becoming the new bottleneck.
 
-With one model copy per node, token generation is 1.5–1.8× as fast as --numa isolate and 1.8–2.2× as fast as --numa distribute, with smaller gains in prompt processing (PP). //correct
+With one model copy per node:
+
+| `--numa mirror` compared with | Token generation | Prompt processing (PP) | Memory |
+|---|---|---|---|
+| `--numa isolate` (one node) | 1.5–1.8× | 1.4–1.9× | 1.71–1.98× |
+| `--numa distribute` (both nodes, one copy) | 1.8–2.2× | 1.00–1.08× | 1.71–1.97× |
+
+PP is limited by compute more than by memory bandwidth, so it gains from the cores of the second socket, but little from the second copy.
 
 The trade-off is memory: mirroring uses **N× RAM** (`N` = number of NUMA nodes), so the
 model must fit that many times. Because of this, `--numa mirror` implies `--no-mmap`. To
 avoid this memory overhead, use **`--numa shard`**.
 
 <details>
-<summary><h3>NUMA sharding - Merged Upstream</h3></summary>
+<summary><h3>NUMA sharding (merged upstream)</h3></summary>
 
 ## Features
-- **Fixed row ownership:** Each tensor has one fixed split boundary (`B = rows / 2` rounded down to 16; per half for merged gate/up experts) regardless of thread count. Dense matmuls split rows by node first and then across threads, while MoE experts pull row chunks from a per-node queue. Shard mode always uses this dispatch for every batch size and batched shapes; `--numa mirror` can opt in via `GGML_NUMA_OWNER_SPLIT`.
+- **Fixed row ownership:** Each tensor has one fixed split boundary (`B = rows / 2` rounded down to 16; per half for merged gate/up experts) regardless of thread count. Dense matmuls split rows by node first and then across threads, while MoE experts pull row chunks from a per-node queue.
 - **Dense gate/up sharded:** the fused dense up/gate op computes node-owned rows too, so dense gate/up and shared-expert projections are sharded like other weights (Qwen3.5 2B: 1.34 of 1.86 GiB sharded; gemma4 26B: 15.11 of 15.89 GiB).
 - **One copy of token lookup tables:** `token_embd` and per-layer token embeddings are kept once, first half on node 0 and second half on node 1 (in whole 2 MiB pages); each token reads only a few rows. A table tied to the output head stays mirrored.
 - **Fail-fast holes:** Pages a node doesn't own are never backed and can't be read, so a read outside a node's rows stops the server instead of returning zeros. Kernels and a graph check name the op and tensor when a sharded weight would be read outside its owned rows.
 - **Bounded setup peak:** Node copies are populated in 512 MiB windows and the source pages are freed right after each window, keeping peak loading RAM near the final footprint (Qwen3.6-35B-A3B: 22.7 GiB) instead of the original model plus all copies (41.8 GiB).
-- **Interleaved loading and a per-node check:** large weight buffers are interleaved over both nodes before the model is read, so node 0 is not nearly full when its copy is placed (Qwen3.5-122B now loads on the 64 GB test VM). Before placement, the peak on each node is estimated; if it does not fit, the server stops with "insufficient free RAM on node N" instead of being killed by the OOM killer.
+- **Placed before loading, with a check per node:** the pages of the weights are bound to their nodes before the model is read, so one node does not fill up first. The peak on each node is estimated before; if it does not fit, the server stops with "insufficient RAM on node N" instead of being killed by the OOM killer.
 - **Reserved, not committed:** node copies are reserved without access and only the owned pages are made writable, window by window, so the commit charge follows the populated pages (`Committed_AS` 101 → 58 GB in the test); strict overcommit (`vm.overcommit_memory=2`) works.
+- **Balanced threads:** the AVX-512 delta-net and the attention of 2–7 tokens are split so that all threads of both nodes have work, also when there are fewer heads or tokens than threads.
+- **Respects the CPUs of the process:** threads are pinned only to CPUs that the process may use (`taskset`, `--cpuset-cpus`, cgroups), and each thread is placed on the node whose rows it computes. SMT siblings are used last.
+
+## Pull requests
+
+| Pull request | Status | What it does |
+|---|---|---|
+| [#3134](https://github.com/ikawrakow/ik_llama.cpp/pull/3134) | merged | `--numa shard` |
+| [#3194](https://github.com/ikawrakow/ik_llama.cpp/pull/3194) | merged | fixes after the first version |
+| [#3216](https://github.com/ikawrakow/ik_llama.cpp/pull/3216) | merged | NUMA pinning fix: keep the CPU affinity of the process, better placement of the threads |
+| [#3224](https://github.com/ikawrakow/ik_llama.cpp/pull/3224) | merged | balanced AVX-512 delta-net, checkpoints placed to match it |
+| [#3279](https://github.com/ikawrakow/ik_llama.cpp/pull/3279) | merged | attention of 2–7 tokens with a shared index split by query and head |
+| [#3313](https://github.com/ikawrakow/ik_llama.cpp/pull/3313) | in review | new loader: loads the weights directly to their node, without sparse copies. Fixes for CUDA and `-muge`, and row ownership for more than two nodes ([#3296](https://github.com/ikawrakow/ik_llama.cpp/pull/3296) by Nicolas Dreno) |
 
 ## How to use it
 
@@ -93,13 +99,17 @@ avoid this memory overhead, use **`--numa shard`**.
 - Raise the memory-mapping limit (about 128,000 mappings on Qwen3.6-35B-A3B; the server checks
   it at startup): `echo 1048576 | sudo tee /proc/sys/vm/max_map_count`.
 - Works in `llama-cli`, `llama-server` and the other tools with the common arguments, not in
-  `llama-bench`. `--numa-mirror` must include `weights`.
-- Not supported: expert prefetch, the MoE cache, the guard audit, and a second context on the
-  same model that needs the up/gate expert merge again.
+  `llama-bench`. Implies `--no-mmap`.
+- Not supported: `--mlock`, expert prefetch and the MoE cache.
 
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_NUMA_SHARD=ON
+cmake --build build --config Release -j$(nproc)
+
+./build/bin/llama-server -m model.gguf --numa shard -t <all cores>
 ```
-./build/bin/llama-server -m model.gguf --numa shard -t <all cores> -cr <cpus>
-```
+
+See [Tips](#tips-for-all-numa-modes) for more options.
 
 </details>
 
@@ -121,59 +131,106 @@ half.
 - **Uses the same NUMA-aware barrier** as mirror mode to keep per-op thread synchronization
   fast across sockets.
 
-![Memory per NUMA node with --numa shard](docs/images/numa-shard-memory.svg)
+![Memory per NUMA node with --numa shard](images/numa-shard-memory.svg)
 
 *Qwen3.6-35B-A3B Q4_K_M on two nodes, `-c 16384`, steady state after the benchmark requests:
 process pages per node, including the KV cache and, on node 0, the compute buffers.*
 
-`--numa shard` generates at mirror speed (−2.5% to +1.7%) and processes prompts as fast or
-faster, with one model copy in total: 1.03–1.06× the memory of `distribute` on large MoE models,
-where mirror needs 1.85–1.97×. It also runs models too large to mirror, 1.5–1.9× as fast as
-`distribute` (see [Benchmarks](#benchmarks), 11 models).
+| `--numa shard` compared with | Token generation | Prompt processing (PP) | Memory |
+|---|---|---|---|
+| `--numa isolate` (one node) | 1.5–1.8× | 1.4–1.9× | 1.06–1.37× |
+| `--numa distribute` (both nodes, one copy) | 1.5–2.2× | 1.01–1.19× | 1.03–1.06× on large MoE models, up to 1.37× on small ones |
+| `--numa mirror` | 0.97–1.02× | 1.00–1.10× | 0.54–0.62×, small models up to 0.79× |
+
+It also runs models that are too large to mirror: 1.5–1.9× as fast as `distribute` in generation and 1.11–1.19× in PP (see [Benchmarks](#benchmarks), 11 models).
+
+<a name="numa-tp"></a>
 
 <details>
-<summary><h3>NUMA tensor parallelelism </h3></summary>
+<summary><h3>NUMA tensor parallelism (experimental)</h3></summary>
+
+Only in [`feature/numa-tp`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/numa-tp), which is based on an older `main`.
+
+## Features
+- **Two ranks:** each node has half of the threads, a part of every large weight, its own attention heads and its own half of the KV cache.
+- **Sums in shared memory:** after every attention and FFN block the partial results of both nodes are added directly in shared memory, by the threads that own the rows.
+- **MTP and the recurrent layers are split too,** also the output layers. The choice of the experts is computed on both nodes.
+
+## How to use it
+- Needs Linux, OpenMP, exactly two NUMA nodes and flash attention (`-fa on`).
+- Supported models: Qwen3, Qwen3-MoE and Qwen3.5/3.6-MoE.
+- Not supported: GPUs and RPC, `--mlock`, tensor overrides, `-muge`, and files with interleaved types (`_R4`, `_R8`, ...). Use `-rtr` with the plain types instead.
+- The numbers are added in a different order than in the other modes, so the text can differ from them after long prompts. This is rounding, not an error.
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_NUMA_SHARD=ON
+cmake --build build --config Release -j$(nproc)
+
+./build/bin/llama-server -m model.gguf --numa tp -fa on -rtr -t <all cores>
+```
 
 </details>
 
---numa tp` <> description
+`--numa tp` runs the model as two halves, one per node, instead of splitting every matrix multiplication:
 
+- **Each node computes its own attention heads and its own slices of the FFN,** with its own work buffers, so the activations are node-local too. In `shard` both nodes read one shared copy of them.
+- **The KV cache is split instead of copied:** each node keeps only the part of its own heads.
+- **The price is a sum after every block,** and waking the threads of both nodes for every graph (0.4–0.6 ms).
 
-<details>
-<summary><h3>General Improovments</h3></summary>
-Several general changes have since been merged upstream; they are marked with their pull request.
+| `--numa tp` compared with `--numa shard` | Token generation | PP, 7.5k tokens | Memory |
+|---|---|---|---|
+| Qwen3 32B (dense) | +1.9%, +5.6% after 7.5k tokens | +12.1% | −8.1 GiB (37.7 → 29.6) |
+| Qwen3.5-122B-A10B (MoE), no MTP | about the same (+0.7%, +0.9% after 7.8k tokens) | +6.6% | −0.6 GiB |
+| Qwen3.5-122B-A10B (MoE), MTP | −2% to −3% | +6.0% | −0.4 GiB |
+| Qwen3.6-35B-A3B (MoE), no MTP | −0.8% | −1.4% (older build) | −0.4 GiB |
+| Qwen3.6-35B-A3B (MoE), MTP | −3.1% | +3.9% (1.2k tokens) | −0.4 GiB |
 
-- **Faster delta-net (Qwen3-Next / Qwen3.5 / Qwen3.6 linear attention):** Splits work evenly across CPU threads with a faster AVX-512 path.
-- **Shared small-batch activation quantization:** For small 1–3 token batches (token generation and MTP), spreads activation quantization across all threads instead of limiting it to one thread per row.
-- **Split-K attention for multi-token decode** (merged upstream: [#3005](https://github.com/ikawrakow/ik_llama.cpp/pull/3005)): Splits the KV cache across all threads when verifying 2–7 tokens (previously only for 1) and sizes chunks to fit in L2 cache—making flash attention 7–22% faster at 0.5k–14k context.
-- **Cheaper rollback after rejected MTP drafts** (merged upstream: [#3006](https://github.com/ikawrakow/ik_llama.cpp/pull/3006)): Uses all pinned compute threads in parallel to restore the ~66 MB recurrent state instead of a single thread (cutting restore time from 5.1 to 2.2 ms).
-- **Sampling fast path:** Skips building a huge 248k-entry candidate array when only the top token or top-k logits matter, falling back safely whenever grammar, biases, or ties require the full path (638 → 59 µs greedy; 493 → 124 µs at temp 0.7). Incorporates upstream shortcuts ([#3001](https://github.com/ikawrakow/ik_llama.cpp/pull/3001), [#3022](https://github.com/ikawrakow/ik_llama.cpp/pull/3022)), with the remaining cases open in [#3007](https://github.com/ikawrakow/ik_llama.cpp/pull/3007).
-- **Position-independent activations in fused up/gate** (open upstream: [#3127](https://github.com/ikawrakow/ik_llama.cpp/pull/3127)): SiLU, GELU and SITU computed the last partial vector of each call with narrower vectors or scalar `expf`, which round differently, so a value depended on the thread partition of the row range. Every element now goes through the widest vector path, with the tail zero-padded (no measurable speed change).
-- **Transparent huge pages** are requested for large CPU buffers (weights, KV cache), which would otherwise get 4 KB pages with the common THP `madvise` setting; `GGML_THP` sets this per allocation class.
-- **Fix: SSM_CONV layout dispatch** now checks `src[3]` instead of `src[4]` (merged upstream: [#3003](https://github.com/ikawrakow/ik_llama.cpp/pull/3003)).
+So `tp` is worth it for dense models, and `shard` stays the better choice for MoE models.
 
-Together, the rollback and sampling changes made generation +5.7% faster (greedy) and +4.2% (temperature 0.7)—or +2.3% / +2.6% with repetition penalties on—with byte-identical output.
-</details>
+**Why `tp` is slower on MoE models?** 
 
+The multiplications are not the reason: with `tp`, weights, recurrent layers and small operations are faster. But every graph has extra costs that do not depend on its size. With `Qwen3.6-35B-A3B and MTP`, one step (draft, verification and update, 4 graphs) takes 53 ms with `shard` and about 1.5 ms more with `tp`. Measured with the [diagnostics](#diagnostics), in two runs, so the parts do not add up exactly:
+
+| Per step, compared with `shard` | ms |
+|---|---:|
+| Waking the threads of both nodes, 0.4–0.6 ms for each graph | +1.9 |
+| Building and allocating the graphs | +0.6 |
+| Choosing the experts, which both nodes compute | +0.6 |
+| Sums, copies and waiting for the other node | +0.5 |
+| All other operations | about −1.8 |
+
+- **Waking is the largest part.** In `shard`, the thread that starts the graph is itself one of the workers. In `tp` it wakes one sleeping thread per node, and these wake it at the end. Without this cost, `tp` would be about as fast as `shard` on this model, not faster.
+- **MTP makes it worse,** because it runs several small graphs per step. Without MTP there is one graph per token, and the waking costs only 0.5 ms.
+- **Prompts and dense models gain,** because their graphs are large: the fixed costs hardly count. In dense models the node-local activations help too, mainly in the large FFN layers.
+
+### Tips for all NUMA modes
+
+- In Docker, add `--cap-add SYS_NICE`. Without it, memory can't be bound to a node.
+- Turn off kernel NUMA balancing: `echo 0 | sudo tee /proc/sys/kernel/numa_balancing`.
+- Try a few `-t` values: generation can be fastest below the full core count.
+- The threads are placed on the nodes automatically. To choose the CPUs yourself, use `-cr <cpus>`: it pins thread *i* to the *i*-th listed CPU. List node 0's CPUs first, then node 1's (e.g. `-cr 0-23`).
+- For Qwen3.5 / Qwen3.6 MoE with MTP, add `-rtr -mtprot iq4_xs -ub 1024 --spec-type mtp:n_max=3,p_min=0.75`. `-ub 1024` makes prompt processing 8–9% faster at 4k–8k tokens.
 
 ---
 
-
 ## Diagnostics
 
-Opt-in tools used to find and verify the changes above; all are off unless the variable is set.
+Opt-in tools used to find and verify the changes above. They are in [`feature/instrumentation`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/instrumentation), which is upstream `main` plus the tools, and need a build with `-DGGML_INSTRUMENTATION=ON`. Without this option the code is the same as in `main`. To measure `mirror` or another branch, merge it with `feature/instrumentation`. `feature/numa-tp` has its own copy of the first two.
 
-| Tool | Scope | What it reports |
-|---|---|---|
-| `GGML_NUMA_BARRIER_STATS=<N>` | NUMA mirror | every N graphs: how thread time splits into compute, imbalance and barrier handoff, per op and per thread |
-| `GGML_NUMA_GUARD_AUDIT=<N>` | NUMA mirror | every N graphs: reads of each node's weight copy outside the rows that node owns, sampled by tensor, node, token bucket and op (unowned pages made inaccessible; `GGML_NUMA_GUARD_AUDIT_TENSORS=all` adds MoE experts). Not with `--numa shard` |
-| `GGML_NUMA_BARRIER_TRACE=<N>` | NUMA mirror | with barrier stats: every N-th graph traced per barrier, keyed by op, shape, K, weight type and fused matmul call; completion time, exit and arrival spread, mean / max work, and the exact latest worker |
-| `LLAMA_PHASE_STATS=<N>` | general | every N decodes: wall time per decode cycle split into graph build, compute, thread wake-up, sampling, state restore and MTP draft, with sub-phases for restore and sampling; `=req` reports one window per server request, aligned with the server's own token and decode counts |
-| `GGML_OP_BYTES=<N>` | general | every N graphs: time per op category and logical weight throughput (GB/s), separately for main, MTP and prompt-processing graphs |
-| `GGML_GRAPH_STATS=1` | general | once per graph size: op counts and the most frequent consecutive op pairs (fusion candidates) |
-| `llama-kbench` | general | the model's matmul shapes and quant types with weights in DRAM or in cache, 1–4 tokens per op; `--numa-mirror` runs it as the server does (per-node copies, placement checked), `--model` takes the shapes and types from a GGUF, `--cpu-orders` repeats each case with other worker-to-CPU orders on the same buffers |
+| Tool | What it reports |
+|---|---|
+| `LLAMA_DECODE_STATS=1` | Per server request: time of the steps of `llama_decode` (building and allocating the graph, inputs, computing, copying the outputs), separately for prompt, single tokens, verification of drafts and the MTP graphs. Also sampling (candidates, penalties, rest), draft tokens, restore of the recurrent state, and drafted and accepted tokens |
+| `LLAMA_DECODE_PROFILE=1` | The same, and the time inside the graphs by kind of operation: attention, delta-net, experts, FFN, output and others, with multiplications per second. `2` also lists every node of a layer |
+| `GGML_NUMA_BARRIER_STATS=<N>` | Every N graphs: how the time of the threads splits into compute, waiting for slower threads and the barrier itself, by operation and by thread. `req` reports after every server request. Works in every NUMA mode, for graphs of up to 32 tokens |
+| `GGML_NUMA_BARRIER_TRACE=<N>` | With the barrier statistics: every N-th graph by operation, shape and weight type, with the thread that arrives last, and how much of the time the nodes wait for each other |
+| `GGML_GRAPH_STATS=1` | Once per graph size: number of nodes per operation and the most frequent pairs of consecutive operations (fusion candidates) |
+| `llama-kbench` | Speed of the matrix multiplications alone, with the shapes and types of a model and the weights in memory or in L3. `--numa shard` runs it as the server does, `--model` takes the shapes and types from a GGUF, `--cpu-orders` repeats each case with other orders of the CPUs |
+
+Use one tool per run: the profile and the barrier statistics would measure each other. For speed comparisons, use a build without the option.
 
 ## Benchmarks
+
+Measured with `cpu-opt` in December 2026. The merged code is as fast: on Qwen3.6-35B-A3B, generation of `shard` in upstream `main` and of `mirror` in `feature/numa-mirror` is within 1.5% of `cpu-opt`. Results of `--numa tp` are in its [section](#numa-tp) above.
 
 **Setup:** Dell PowerEdge R650xs, 2× Xeon Gold 6326, VMware ESXi VM with 24 vCPU / 64 GB in
 2 vNUMA nodes (12 vCPU each), kernel NUMA balancing off, THP `madvise`; `llama-server -np 1` in a
