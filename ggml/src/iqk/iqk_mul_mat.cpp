@@ -863,9 +863,13 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
 
         auto num_rows = MulMat::num_rows(ggml_type(dequant_type));
         GGML_ASSERT(Nx%num_rows == 0);
+        int unit_rows = num_rows;
 #ifdef HAVE_FANCY_SIMD
+        // q8_k_r16 is much slower with 16 than with 32 rows, so do not leave single groups of 16 to the threads.
+        // Fewer than 256 tokens were not measured.
+        if (dequant_type == GGML_TYPE_Q8_K_R16 && Nx%k_x_step == 0 && Ny >= 256) unit_rows = k_x_step;
         if (try_blocked(dequant_type, [&](const auto& work) {
-            split_units_and_columns(Nx/num_rows, num_rows, Ny, k_x_step/num_rows, true, ith, nth, work);
+            split_units_and_columns(Nx/unit_rows, unit_rows, Ny, k_x_step/unit_rows, true, ith, nth, work);
         })) return true;
 #endif
         size_t row_size_qx = ggml_row_size(dequant_type, ne00);
@@ -873,7 +877,7 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
 
         auto& f = thread_local_work_buffer();
 
-        split_units_and_columns(Nx/num_rows, num_rows, Ny, std::max(1, k_x_step/num_rows), true, ith, nth,
+        split_units_and_columns(Nx/unit_rows, unit_rows, Ny, std::max(1, k_x_step/unit_rows), true, ith, nth,
                 [&](int ix, int nrc_x, int first_y, int last_y) {
             if (f.size() < row_size_qx*nrc_x) f.resize(row_size_qx*nrc_x);
             if (f8_q80) {
