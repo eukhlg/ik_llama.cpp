@@ -19,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -27,6 +29,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -63,6 +66,8 @@ bool ggml_numa_tp_stats_enabled() {
     static const bool on = [] { const char * e = getenv("GGML_NUMA_TP_STATS"); return e && atoi(e) != 0; }();
     return on || ggml_numa_tp_check_enabled();
 }
+
+struct ggml_numa_tp_teams;
 
 namespace {
 
@@ -157,6 +162,16 @@ struct rank_team {
 
     // on worker 0: fn(ith, nth) on n workers
     template <typename F> void parallel(int n, F && fn) {
+        if (region) { // all workers are waiting in `help`
+            post([](void * f, int ith, int nth) { (*(std::remove_reference_t<F> *) f)(ith, nth); }, (void *) &fn);
+            fn(0, region);
+            wait_until([&] { return n_done.load(std::memory_order_acquire) == region - 1; });
+            return;
+        }
+        start_region(n, fn);
+    }
+
+    template <typename F> void start_region(int n, F && fn) {
 #ifdef GGML_USE_OPENMP
         if (n > 1) {
             #pragma omp parallel num_threads(n)
@@ -183,6 +198,48 @@ struct rank_team {
         for (int i = 0; i < n_test; ++i) parallel(n, [](int, int) {});
         region_us = n > 1 ? (double) (ggml_time_us() - t)/n_test : 0.0;
     }
+
+    // ---- inside a region that all segments share. Worker 0 posts a job, or the end of its serial part, and the others
+    // take every post once. A post waits until all of them have taken the last one.
+    using job_t = void (*)(void *, int, int);
+    void post(job_t f, void * data) {
+        wait_until([&] { return n_done.load(std::memory_order_acquire) == region - 1; });
+        n_done.store(0, std::memory_order_relaxed);
+        job_f    = f;
+        job_data = data;
+        n_posts.store(n_posts.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    }
+    // until worker 0 posts the end, returns what it has posted with it
+    void * help(int ith, uint32_t & seen) {
+        for (;;) {
+            wait_until([&] { return n_posts.load(std::memory_order_acquire) != seen; });
+            ++seen;
+            const job_t f = job_f;
+            void * data = job_data;
+            if (f) f(data, ith, region);
+            n_done.fetch_add(1, std::memory_order_release);
+            if (!f) return data;
+        }
+    }
+    // Spin, but not for long if the workers do not have a CPU each.
+    template <typename F> void wait_until(F && done) const {
+        const int n_spin = size <= n_cpus ? 100000 : 200;
+        for (int i = 0; !done(); ++i) {
+            if (i < n_spin) cpu_relax();
+            else std::this_thread::yield();
+        }
+    }
+
+    // worker 0, before all workers start
+    void open_shared_region() {
+        region = size;
+        n_posts.store(0, std::memory_order_relaxed);
+        n_done.store(size - 1, std::memory_order_relaxed);
+    }
+
+    ggml_numa_tp_teams * teams = nullptr;
+    int region = 0; // workers in the shared region, 0: there is none
+    std::exception_ptr error; // of the serial part
 
     void * work_data(size_t n) {
         if (n > work_size) {
@@ -222,7 +279,12 @@ private:
         }
     }
 
-    void * work      = nullptr;
+    alignas(ALIGN) std::atomic<uint32_t> n_posts{0};
+    job_t  job_f    = nullptr;
+    void * job_data = nullptr;
+    alignas(ALIGN) std::atomic<int> n_done{0};
+
+    alignas(ALIGN) void * work = nullptr;
     size_t work_size = 0;
     std::mutex mutex;
     std::condition_variable cv;
@@ -242,27 +304,32 @@ struct alignas(ALIGN) ticket {
     char pad[ALIGN - sizeof(std::atomic<uint64_t>)];
 };
 
-struct rank_teams {
+}
+
+struct ggml_numa_tp_teams {
     std::unique_ptr<rank_team> team[N_RANKS];
     ticket     arrived[N_RANKS];
+    ticket     failed[N_RANKS]; // ticket from which on a rank does not compute any more, set before it arrives there
     std::atomic<bool> broken{false}; // a rank has left its job with an exception
     std::mutex run_mutex;   // one graph at a time: contexts share the CPUs
-    rank_teams() {
+    ggml_numa_tp_teams() {
         const bool caller = env_int("GGML_NUMA_TP_CALLER", 1) != 0;
-        for (int r = 0; r < N_RANKS; ++r) team[r].reset(new rank_team(r, r > 0 || !caller));
+        for (int r = 0; r < N_RANKS; ++r) {
+            team[r].reset(new rank_team(r, r > 0 || !caller));
+            team[r]->teams = this;
+        }
     }
 };
 
-}
 
 static std::mutex g_teams_mutex;
-static std::weak_ptr<rank_teams> g_teams;
+static std::weak_ptr<ggml_numa_tp_teams> g_teams;
 
-static std::shared_ptr<rank_teams> get_teams() {
+static std::shared_ptr<ggml_numa_tp_teams> get_teams() {
     std::lock_guard<std::mutex> lock(g_teams_mutex);
     auto teams = g_teams.lock();
     if (!teams) {
-        teams   = std::make_shared<rank_teams>();
+        teams   = std::make_shared<ggml_numa_tp_teams>();
         g_teams = teams;
     }
     return teams;
@@ -279,9 +346,9 @@ static void print_phase(const char * name, const ggml_numa_tp_phase_stats & p, c
         const auto & t = p.rank[r];
         const int64_t known = t.start + t.layers + t.head + t.plan + t.reduce + t.copy + t.arrive + t.leave + t.tail;
         fprintf(stderr, "NUMA TP:   rank %d: layers %.3f, output %.3f, plan %.3f, sum %.3f, copy %.3f, wait to start %.3f, for the other rank %.3f + %.3f, "
-                "at the end %.3f, rest %.3f ms; %.1f parallel regions (about %.3f ms, inside layers and output)\n",
+                "at the end %.3f, rest %.3f ms; %.1f parallel regions (about %.3f ms, inside layers and output), last worker of a shared region after %.3f ms\n",
                 r, t.layers/g, t.head/g, t.plan/g, t.reduce/g, t.copy/g, t.start/g, t.arrive/g, t.leave/g, t.tail/g, (p.t_total_us - known)/g,
-                (double) t.teams/p.graphs, t.teams*s.region_us[r]/g);
+                (double) t.teams/p.graphs, t.teams*s.region_us[r]/g, t.late/g);
     }
 }
 
@@ -835,25 +902,37 @@ bool ggml_numa_tp_gather(const ggml_tensor * parent, void * dst, size_t offset, 
 
 // ---------------------------------------------------------------------------------------------- rank backend
 
-namespace {
 // What a segment computes, kept while its graph is reused. The scheduler gives every graph it splits new ids, so an
 // entry can only be used for the nodes it was made from. Data pointers are read from the nodes, not kept here.
-struct segment_plan {
+struct ggml_numa_tp_prepared {
+    ggml_numa_tp_prepared() = default;
+    ggml_numa_tp_prepared(const ggml_numa_tp_prepared &) = delete;
+
     std::vector<ggml_tensor *> nodes;
     int    n_nodes = 0;    // of the segment, before filtering
     int    n_threads = 0;  // asked for
     int    n_tasks = 0;    // needed at most
     size_t work_size = 0;
+
+    // in a shared region, set for every evaluation
+    ggml_cgraph graph;
+    ggml_cplan  cplan;
+    ggml_status status;
+    struct alignas(ALIGN) line { char data[ALIGN]; };
+    std::vector<line> run;
+    ggml_graph_run * state() { return (ggml_graph_run *) run.data(); }
 };
 
+namespace {
 struct rank_backend_context {
     int rank = 0;
     int n_threads = 1;
     std::string name;
     ggml_abort_callback abort_callback = nullptr;
     void * abort_callback_data = nullptr;
-    std::shared_ptr<rank_teams> teams;
-    std::unordered_map<uint64_t, segment_plan> plans; // by graph id
+    std::shared_ptr<ggml_numa_tp_teams> teams;
+    std::unordered_map<uint64_t, ggml_numa_tp_prepared> plans; // by graph id
+    std::deque<ggml_numa_tp_prepared> once; // of the current evaluation, for graphs without an id
     ggml_numa_tp_stats stats; // rank 0 only
 };
 }
@@ -892,7 +971,7 @@ const ggml_tensor * ggml_numa_tp_find_unsupported(const ggml_cgraph * graph) {
 
 // The scheduler starts a new segment at every reduction, so it can only be the first node. The executor has
 // done it already when the segment runs. False if there is one in the middle.
-static bool plan_segment(const ggml_cgraph * graph, int n_threads, segment_plan & plan) {
+static bool plan_segment(const ggml_cgraph * graph, int n_threads, ggml_numa_tp_prepared & plan) {
     plan.nodes.clear();
     plan.nodes.reserve(graph->n_nodes);
     // Neither reductions nor FAKE_CPY, which names a result that is already in place, reach the CPU kernels.
@@ -916,53 +995,96 @@ static bool plan_segment(const ggml_cgraph * graph, int n_threads, segment_plan 
     return true;
 }
 
+// The plan of a graph, made if there is none. NULL if the graph cannot be computed.
+static ggml_numa_tp_prepared * get_plan(rank_backend_context * ctx, rank_team * team, const ggml_cgraph * graph, ggml_numa_tp_prepared * plan) {
+    if (graph->uid) plan = &ctx->plans[graph->uid];
+    const bool reused = plan->n_threads == ctx->n_threads && plan->n_nodes == graph->n_nodes;
+    if (!reused && !plan_segment(graph, ctx->n_threads, *plan)) {
+        plan->n_threads = 0;
+        return nullptr;
+    }
+    (reused ? team->costs.plans_reused : team->costs.plans_made)++;
+    return plan;
+}
+
+static ggml_cplan make_cplan(const rank_backend_context * ctx, const rank_team * team, const ggml_numa_tp_prepared & plan) {
+    ggml_cplan cplan = {};
+    // Keep the team at its size: OpenMP ends the workers a smaller team does not need, and new ones cost time.
+    // They would also inherit the single CPU of worker 0, so every worker checks its CPU in each graph.
+    cplan.n_threads           = plan.n_tasks > 1 ? team->size : plan.n_tasks;
+    cplan.cpu_affinity        = team->cpus;
+    cplan.n_cpu_affinity      = team->n_cpus;
+    cplan.work_size           = plan.work_size;
+    cplan.abort_callback      = ctx->abort_callback;
+    cplan.abort_callback_data = ctx->abort_callback_data;
+    return cplan;
+}
+
+static void drop_old_plans(rank_backend_context * ctx) {
+    if (ctx->plans.size() >= 1024) ctx->plans.clear(); // nearly all belong to graphs that are gone
+}
+
 static ggml_status compute_on_team(rank_backend_context * ctx, rank_team * team, ggml_cgraph * graph) {
     const bool timed = ggml_numa_tp_stats_enabled();
     const int64_t t_start = timed ? ggml_time_us() : 0, t_profile = ggml_compute_profile_on() ? ggml_time_ns() : 0;
 
-    segment_plan once; // graphs without an id
-    segment_plan * plan = &once;
-    if (graph->uid) {
-        auto it = ctx->plans.find(graph->uid);
-        if (it == ctx->plans.end()) {
-            if (ctx->plans.size() >= 1024) ctx->plans.clear(); // nearly all belong to graphs that are gone
-            it = ctx->plans.emplace(graph->uid, segment_plan()).first;
-        }
-        plan = &it->second;
-    }
-    const bool reused = plan->n_threads == ctx->n_threads && plan->n_nodes == graph->n_nodes;
-    if (!reused) {
-        if (!plan_segment(graph, ctx->n_threads, *plan)) {
-            plan->n_threads = 0;
-            return GGML_STATUS_FAILED;
-        }
-    }
+    ggml_numa_tp_prepared once; // graphs without an id
+    drop_old_plans(ctx);
+    ggml_numa_tp_prepared * plan = get_plan(ctx, team, graph, &once);
+    if (!plan) return GGML_STATUS_FAILED;
     if (plan->nodes.empty()) return GGML_STATUS_SUCCESS;
     ggml_cgraph local = *graph;
     local.nodes   = plan->nodes.data();
     local.n_nodes = (int) plan->nodes.size();
 
     team->set_size(ctx->n_threads);
-    ggml_cplan cplan = {};
-    // Keep the team at its size: OpenMP ends the workers a smaller team does not need, and new ones cost time.
-    // They would also inherit the single CPU of the coordinator, so every worker checks its CPU in each graph.
-    cplan.n_threads      = plan->n_tasks > 1 ? team->size : plan->n_tasks;
-    cplan.cpu_affinity   = team->cpus;
-    cplan.n_cpu_affinity = team->n_cpus;
-    cplan.work_size      = plan->work_size;
+    ggml_cplan cplan = make_cplan(ctx, team, *plan);
     if (cplan.work_size) {
         cplan.work_data = (uint8_t *) team->work_data(cplan.work_size);
         if (!cplan.work_data) return GGML_STATUS_ALLOC_FAILED;
     }
-    cplan.abort_callback      = ctx->abort_callback;
-    cplan.abort_callback_data = ctx->abort_callback_data;
     if (timed) {
         team->costs.t_plan_us += ggml_time_us() - t_start;
         team->costs.regions   += cplan.n_threads > 1;
-        (reused ? team->costs.plans_reused : team->costs.plans_made)++;
     }
     if (t_profile) ggml_compute_profile_add(ggml_numa_tp_profile::PLAN, t_profile);
     return ggml_graph_compute(&local, &cplan);
+}
+
+ggml_status ggml_numa_tp_prepare(ggml_backend_t backend, const std::vector<const ggml_cgraph *> & graphs, std::vector<ggml_numa_tp_prepared *> & prepared) {
+    auto ctx = (rank_backend_context *) backend->context;
+    rank_team * team = rank_team::current();
+    GGML_ASSERT(team && team->rank == ctx->rank);
+    const int64_t t_start = ggml_numa_tp_stats_enabled() ? ggml_time_us() : 0, t_profile = ggml_compute_profile_on() ? ggml_time_ns() : 0;
+    drop_old_plans(ctx);
+    ctx->once.clear();
+    prepared.assign(graphs.size(), nullptr);
+    size_t work_size = 0;
+    for (size_t i = 0; i < graphs.size(); ++i) {
+        if (!graphs[i]) continue;
+        if (!graphs[i]->uid) ctx->once.emplace_back();
+        ggml_numa_tp_prepared * plan = get_plan(ctx, team, graphs[i], graphs[i]->uid ? nullptr : &ctx->once.back());
+        if (!plan) return GGML_STATUS_FAILED;
+        work_size   = std::max(work_size, plan->work_size);
+        prepared[i] = plan;
+    }
+    uint8_t * work = (uint8_t *) team->work_data(work_size);
+    if (work_size && !work) return GGML_STATUS_ALLOC_FAILED;
+    for (size_t i = 0; i < graphs.size(); ++i) {
+        if (!graphs[i]) continue;
+        ggml_numa_tp_prepared & plan = *prepared[i];
+        plan.graph   = *graphs[i];
+        plan.graph.nodes     = plan.nodes.data();
+        plan.graph.n_nodes   = (int) plan.nodes.size();
+        plan.cplan   = make_cplan(ctx, team, plan);
+        plan.cplan.work_data = work;
+        plan.status  = GGML_STATUS_SUCCESS;
+        plan.run.resize((ggml_graph_run_size() + ALIGN - 1)/ALIGN);
+        ggml_graph_run_init(plan.state(), &plan.graph, &plan.cplan, plan.cplan.n_threads);
+    }
+    if (t_start) team->costs.t_plan_us += ggml_time_us() - t_start;
+    if (t_profile) ggml_compute_profile_add(ggml_numa_tp_profile::PLAN, t_profile);
+    return GGML_STATUS_SUCCESS;
 }
 
 static void sum_range(ggml_tensor * node, int64_t i0, int64_t i1) {
@@ -1333,7 +1455,10 @@ bool ggml_numa_tp_run(ggml_backend_t rank0, ggml_backend_t rank1, const std::fun
             }
         };
     }
-    for (int r = 0; r < N_RANKS; ++r) teams->arrived[r].value.store(0, std::memory_order_relaxed);
+    for (int r = 0; r < N_RANKS; ++r) {
+        teams->arrived[r].value.store(0, std::memory_order_relaxed);
+        teams->failed[r].value.store(UINT64_MAX, std::memory_order_relaxed);
+    }
     teams->broken.store(false, std::memory_order_relaxed);
     auto * profile = ggml_numa_tp_stats_get(rank0).profile;
     // The caller moves to its CPU before it wakes a coordinator: it may be on the CPU of that one.
@@ -1371,25 +1496,110 @@ bool ggml_numa_tp_copy(ggml_backend_t rank0, ggml_backend_t rank1, const std::ve
     });
 }
 
+// Until a rank has reached ticket t. False if it will not: all workers that wait for the same ticket get the same answer.
+static bool wait_for_rank(const ggml_numa_tp_teams & teams, const rank_team & self, int rank, uint64_t t) {
+    const auto & arrived = teams.arrived[rank].value;
+    bool here = true;
+    self.wait_until([&] {
+        if (arrived.load(std::memory_order_acquire) >= t) return true;
+        if (!teams.broken.load(std::memory_order_acquire)) return false;
+        here = arrived.load(std::memory_order_acquire) >= t; // it may have arrived just before it left
+        return true;
+    });
+    return here;
+}
+
 bool ggml_numa_tp_sync(int rank) {
     rank_team * self = rank_team::current();
     GGML_ASSERT(self && self->rank == rank);
-    static thread_local rank_teams * teams = nullptr;
-    if (!teams || teams->team[rank].get() != self) teams = get_teams().get();
-    const uint64_t t = teams->arrived[rank].value.load(std::memory_order_relaxed) + 1;
-    teams->arrived[rank].value.store(t, std::memory_order_release);
-    const auto & other = teams->arrived[1 - rank].value;
-    for (int spin = 0; other.load(std::memory_order_acquire) < t;) {
-        if (spin < 100000) {
-            ++spin;
-            cpu_relax();
-            continue;
-        }
-        // a long wait: the other rank is busy, or it will never come
-        if (teams->broken.load(std::memory_order_acquire)) return false;
-        std::this_thread::yield();
+    ggml_numa_tp_teams & teams = *self->teams;
+    const uint64_t t = teams.arrived[rank].value.load(std::memory_order_relaxed) + 1;
+    teams.arrived[rank].value.store(t, std::memory_order_release);
+    return wait_for_rank(teams, *self, 1 - rank, t);
+}
+
+bool ggml_numa_tp_worker::sync() {
+    ++ticket;
+    if (ith == 0) {
+        auto & failed = teams->failed[rank].value;
+        if (!ok && failed.load(std::memory_order_relaxed) == UINT64_MAX) failed.store(ticket, std::memory_order_relaxed);
+        teams->arrived[rank].value.store(ticket, std::memory_order_release);
+    } else { // worker 0 always comes: when it leaves, all workers leave at the same point
+        teams->team[rank]->wait_until([&] { return teams->arrived[rank].value.load(std::memory_order_acquire) >= ticket; });
     }
+    if (!wait_for_rank(*teams, *teams->team[rank], 1 - rank, ticket)) return false;
+    // compared with the ticket, because the other rank may have gone on and failed since then
+    if (teams->failed[1 - rank].value.load(std::memory_order_relaxed) <= ticket) ok = false;
     return true;
+}
+
+bool ggml_numa_tp_worker::leader(const std::function<void()> & fn) {
+    rank_team & team = *teams->team[rank];
+    if (nth == 1) {
+        fn();
+        return true;
+    }
+    if (ith > 0) return team.help(ith, n_posts) == nullptr;
+    try {
+        fn();
+    } catch (...) {
+        team.error = std::current_exception();
+    }
+    team.post(nullptr, team.error ? &team.error : nullptr);
+    return !team.error;
+}
+
+ggml_status ggml_numa_tp_worker::compute(ggml_numa_tp_prepared * segment) {
+    if (segment->nodes.empty()) return GGML_STATUS_SUCCESS;
+    if (segment->cplan.n_threads > 1) return ggml_graph_run_compute(segment->state(), ith);
+    if (ith == 0) segment->status = ggml_graph_run_compute(segment->state(), 0);
+#ifdef GGML_USE_OPENMP
+    #pragma omp barrier
+#endif
+    return segment->status;
+}
+
+bool ggml_numa_tp_shares_team() {
+    static const bool on = env_int("GGML_NUMA_TP_TEAM", 1) != 0;
+    const rank_team * team = rank_team::current();
+    bool fixed = false; // OpenMP starts the same number of threads every time
+#ifdef GGML_USE_OPENMP
+    fixed = !omp_get_dynamic();
+#endif
+    return on && fixed && team->size > 1 && team->started == team->size;
+}
+
+void ggml_numa_tp_walk(bool shared_team, const std::function<void(ggml_numa_tp_worker &)> & fn) {
+    rank_team * team = rank_team::current();
+    GGML_ASSERT(team && team->region == 0);
+    if (!shared_team) {
+        ggml_numa_tp_worker worker = {team->rank, 0, 1, team->teams};
+        fn(worker);
+        return;
+    }
+    const bool timed = ggml_numa_tp_stats_enabled(), profiled = ggml_compute_profile_on();
+    const int64_t t_start = timed || profiled ? ggml_time_ns() : 0;
+    int64_t t_end = 0;
+    std::atomic<int64_t> t_last{0}; // start of the last worker
+    team->open_shared_region();
+    team->start_region(team->size, [&](int ith, int nth) {
+        GGML_ASSERT(nth == team->size);
+        if (timed) {
+            const int64_t t = ggml_time_ns();
+            for (int64_t last = t_last.load(std::memory_order_relaxed); last < t && !t_last.compare_exchange_weak(last, t, std::memory_order_relaxed);) {}
+        }
+        if (ith == 0 && profiled) ggml_compute_profile_add(GGML_TIME_ENTER, t_start);
+        ggml_numa_tp_worker worker = {team->rank, ith, nth, team->teams};
+        fn(worker);
+        if (ith == 0 && profiled) t_end = ggml_time_ns();
+    });
+    team->region = 0;
+    if (profiled) ggml_compute_profile_add(GGML_TIME_EXIT, t_end);
+    if (timed) {
+        team->costs.regions++;
+        team->costs.late_us += (t_last - t_start)/1000;
+    }
+    if (team->error) std::rethrow_exception(std::exchange(team->error, nullptr));
 }
 
 void ggml_numa_tp_reduce(int rank, ggml_tensor * node) {

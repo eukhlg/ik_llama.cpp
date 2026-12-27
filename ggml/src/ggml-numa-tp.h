@@ -74,6 +74,34 @@ bool ggml_numa_tp_sync(int rank);
 // Sum the two operands of a validated GGML_OP_REDUCE node into both of them. Called by both teams.
 void ggml_numa_tp_reduce(int rank, ggml_tensor * node);
 
+// One parallel region per rank for all of its segments. GGML_NUMA_TP_TEAM=0: one for every segment.
+bool ggml_numa_tp_shares_team();
+// Segments that are ready to run on a team, kept while their graph is reused
+struct ggml_numa_tp_prepared;
+// On worker 0 of a rank, before ggml_numa_tp_walk: prepare all of its segments. NULL entries stay NULL.
+ggml_status ggml_numa_tp_prepare(ggml_backend_t rank, const std::vector<const ggml_cgraph *> & graphs, std::vector<ggml_numa_tp_prepared *> & prepared);
+
+// A worker while its rank goes through the list of splits. All workers of a rank make the same calls in the same order,
+// and with the same arguments: nothing they branch on may be shared data that can change meanwhile.
+struct ggml_numa_tp_worker {
+    const int rank, ith, nth;
+    struct ggml_numa_tp_teams * const teams;
+    bool ok = true; // false: one of the ranks has failed. The same on all workers, and after a sync on both ranks
+
+    // Both ranks meet. All work of this rank from before is done when a worker comes back, whoever has done it, and so is
+    // that of the other rank. False if the other rank has left with an exception: leave too, it will not come back.
+    bool sync();
+    // Only worker 0 calls fn. The others help if it has a large block to copy. False if fn threw: leave.
+    bool leader(const std::function<void()> & fn);
+    ggml_status compute(ggml_numa_tp_prepared * segment);
+
+    uint64_t ticket = 0;
+    uint32_t n_posts = 0;
+};
+// On worker 0 of a rank, inside ggml_numa_tp_run: call fn on all workers if they share a region, otherwise only on worker 0,
+// which starts a region for each segment. Throws what worker 0 has thrown.
+void ggml_numa_tp_walk(bool shared_team, const std::function<void(ggml_numa_tp_worker &)> & fn);
+
 // Copy memory outside of a graph: the team of each rank copies its own list, both at the same time. False if a rank
 // failed; the copies may be incomplete then.
 struct ggml_host_copy_range;
@@ -133,6 +161,7 @@ struct ggml_numa_tp_phase_stats {
         int64_t leave  = 0; // waiting until the other rank has summed or copied
         int64_t tail   = 0; // done, the other rank is not
         int64_t teams  = 0; // number of parallel regions
+        int64_t late   = 0; // until the last worker of a shared region has started, inside of the other times
     } rank[GGML_NUMA_TP_RANKS];
     int64_t graphs = 0, tokens = 0, segments = 0, reduces = 0, copies = 0;
     int64_t reduce_bytes = 0, copy_bytes = 0;
@@ -189,7 +218,7 @@ GGML_API int ggml_backend_sched_n_early_inputs(ggml_backend_sched_t sched);
 bool ggml_numa_tp_is_head(const ggml_tensor * node);
 // What the calling rank has done to compute segments since the last call. Resets it.
 struct ggml_numa_tp_segment_costs {
-    int64_t t_plan_us = 0, regions = 0, plans_reused = 0, plans_made = 0;
+    int64_t t_plan_us = 0, regions = 0, plans_reused = 0, plans_made = 0, late_us = 0;
 };
 ggml_numa_tp_segment_costs ggml_numa_tp_take_costs();
 

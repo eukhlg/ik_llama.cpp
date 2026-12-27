@@ -2581,75 +2581,102 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
             }
         } record(profile, rank, profile ? 2*sched->graph.n_nodes + 8*sched->n_splits + 64 : 0);
 
-        auto sync = [&](int64_t & t_wait) {
-            const int64_t t = now(), t_before = profile ? ggml_time_ns() : 0;
-            const bool both = ggml_numa_tp_sync(rank);
-            t_wait += now() - t;
-            if (profile) profile->syncs[rank].push_back({t_before, ggml_time_ns(), record.entries.n});
-            return both;
+        auto add_costs = [&] {
+            const auto costs = ggml_numa_tp_take_costs();
+            times.plan   += costs.t_plan_us;
+            times.teams  += costs.regions;
+            times.late   += costs.late_us;
+            plans_reused += costs.plans_reused;
+            plans_made   += costs.plans_made;
+            return costs.t_plan_us;
         };
-        auto compute = [&](ggml_backend_t backend, ggml_cgraph * graph, int64_t & t_compute) {
-            const int64_t t = now();
-            const ggml_status ec = ggml_backend_graph_compute_async(backend, graph);
-            if (timed) {
-                const auto costs = ggml_numa_tp_take_costs();
-                t_compute    += now() - t - costs.t_plan_us;
-                times.plan   += costs.t_plan_us;
-                times.teams  += costs.regions;
-                plans_reused += costs.plans_reused;
-                plans_made   += costs.plans_made;
-            }
-            return ec;
-        };
+        auto owner_of = [&](int i) { return sched->splits[i].backend_id == 1 ? 1 : 0; };
 
-        for (int i = 0; i < sched->n_splits; ++i) {
-            ggml_backend_sched_split * split = &sched->splits[i];
-            ggml_tensor * first = split->graph.n_nodes > 0 ? split->graph.nodes[0] : nullptr;
-            const int  owner  = split->backend_id == 1 ? 1 : 0;
-            const bool reduce = first && ggml_numa_tp_is_reduce(first);
-            auto copy_inputs = [&](ggml_backend_sched_split * to) {
-                if (status.load(std::memory_order_relaxed) == GGML_STATUS_SUCCESS) {
-                    const int64_t t = now(), t_ns = profile ? ggml_time_ns() : 0;
+        // all segments of this rank in one parallel region
+        std::vector<ggml_numa_tp_prepared *> prepared;
+        const bool shared_team = ggml_numa_tp_shares_team();
+        bool ready = true;
+        if (shared_team) {
+            std::vector<const ggml_cgraph *> graphs(sched->n_splits, nullptr);
+            for (int i = 0; i < sched->n_splits; ++i) if (owner_of(i) == rank) graphs[i] = &sched->splits[i].graph;
+            const ggml_status ec = ggml_numa_tp_prepare(sched->backends[rank], graphs, prepared);
+            ready = ec == GGML_STATUS_SUCCESS;
+            if (!ready) status.store(ec);
+            if (timed) add_costs();
+        }
+
+        // Runs on every worker of the team. Only worker 0 measures, and only it may change what the lambda refers to.
+        ggml_numa_tp_walk(shared_team, [&](ggml_numa_tp_worker & worker) {
+            const bool first_worker = worker.ith == 0;
+            worker.ok = ready;
+            auto now = [&] { return first_worker && timed ? ggml_time_us() : 0; };
+            auto now_ns = [&] { return first_worker && profile ? ggml_time_ns() : 0; };
+            auto sync = [&](int64_t & t_wait) {
+                const int64_t t = now(), t_before = now_ns();
+                const bool both = worker.sync();
+                if (first_worker) {
+                    t_wait += now() - t;
+                    if (profile) profile->syncs[rank].push_back({t_before, ggml_time_ns(), record.entries.n});
+                }
+                return both;
+            };
+
+            for (int i = 0; i < sched->n_splits; ++i) {
+                ggml_backend_sched_split * split = &sched->splits[i];
+                ggml_tensor * first = split->graph.n_nodes > 0 ? split->graph.nodes[0] : nullptr;
+                const int  owner  = owner_of(i);
+                const bool reduce = first && ggml_numa_tp_is_reduce(first);
+                // on worker 0
+                auto copy_inputs = [&](ggml_backend_sched_split * to) {
+                    const int64_t t = now(), t_ns = now_ns();
                     ggml_backend_sched_copy_inputs(sched, to, sched->needs_sync, ids, unique_ids, last_ids_tensor);
                     times.copy += now() - t;
                     record.add(ggml_numa_tp_profile::COPY, t_ns);
+                };
+                const bool inputs = split->n_inputs > 0 && !split->early_inputs;
+                if (inputs || reduce) {
+                    // the sources must be complete, and must stay alive until they are copied and summed
+                    if (!sync(times.arrive)) return;
+                    if (rank == owner && inputs && worker.ok && !worker.leader([&] { copy_inputs(split); })) return;
+                    if (reduce && worker.ok && !worker.leader([&] {
+                        const int64_t t = now(), t_ns = now_ns();
+                        ggml_numa_tp_reduce(rank, first);
+                        times.reduce += now() - t;
+                        record.add(ggml_numa_tp_profile::SUM, t_ns);
+                    })) return;
+                    if (!sync(times.leave)) return;
                 }
-            };
-            const bool inputs = split->n_inputs > 0 && !split->early_inputs;
-            if (inputs || reduce) {
-                // the sources must be complete, and must stay alive until they are copied and summed
-                if (!sync(times.arrive)) return;
-                if (rank == owner && inputs) copy_inputs(split);
-                if (reduce && status.load(std::memory_order_relaxed) == GGML_STATUS_SUCCESS) {
-                    const int64_t t = now(), t_ns = profile ? ggml_time_ns() : 0;
-                    ggml_numa_tp_reduce(rank, first);
-                    times.reduce += now() - t;
-                    record.add(ggml_numa_tp_profile::SUM, t_ns);
+                if (i + 1 < sched->n_splits && sched->splits[i + 1].early_inputs == 1) {
+                    if (!inputs && !reduce && !sync(times.arrive)) return;
+                    if (rank != owner && worker.ok && !worker.leader([&] {
+                        copy_inputs(&sched->splits[i + 1]);
+                        if (i + 2 < sched->n_splits && sched->splits[i + 2].early_inputs == 2) copy_inputs(&sched->splits[i + 2]);
+                    })) return;
+                    if (!sync(times.leave)) return;
                 }
-                if (!sync(times.leave)) return;
-            }
-            if (i + 1 < sched->n_splits && sched->splits[i + 1].early_inputs == 1) {
-                if (!inputs && !reduce && !sync(times.arrive)) return;
-                if (rank != owner) {
-                    copy_inputs(&sched->splits[i + 1]);
-                    if (i + 2 < sched->n_splits && sched->splits[i + 2].early_inputs == 2) copy_inputs(&sched->splits[i + 2]);
+                if (timed && first_worker && rank == 0) {
+                    stats.reduces += reduce;
+                    if (reduce) stats.reduce_bytes += ggml_nbytes(first);
+                    stats.copies  += split->n_inputs;
+                    for (int j = 0; j < split->n_inputs; ++j) stats.copy_bytes += ggml_nbytes(split->inputs[j]);
                 }
-                if (!sync(times.leave)) return;
+                // a failed rank keeps meeting the other one, it just stops computing
+                if (rank != owner || !worker.ok) continue;
+                const int64_t t = now();
+                const ggml_status ec = shared_team ? worker.compute(prepared[i]) : ggml_backend_graph_compute_async(sched->backends[owner], &split->graph);
+                if (timed && first_worker) {
+                    bool head = false; // a segment with the output layer has nothing else but its norm
+                    for (int j = split->graph.n_nodes - 1; !head && j >= 0; --j) head = ggml_numa_tp_is_head(split->graph.nodes[j]);
+                    (head ? times.head : times.layers) += now() - t - add_costs();
+                }
+                if (ec != GGML_STATUS_SUCCESS) {
+                    worker.ok = false;
+                    if (first_worker) status.store(ec);
+                }
             }
-            if (timed && rank == 0) {
-                stats.reduces += reduce;
-                if (reduce) stats.reduce_bytes += ggml_nbytes(first);
-                stats.copies  += split->n_inputs;
-                for (int j = 0; j < split->n_inputs; ++j) stats.copy_bytes += ggml_nbytes(split->inputs[j]);
-            }
-            if (rank != owner || status.load(std::memory_order_relaxed) != GGML_STATUS_SUCCESS) continue;
-            bool head = false; // a segment with the output layer has nothing else but its norm
-            for (int j = split->graph.n_nodes - 1; timed && !head && j >= 0; --j) head = ggml_numa_tp_is_head(split->graph.nodes[j]);
-            const ggml_status ec = compute(sched->backends[owner], &split->graph, head ? times.head : times.layers);
-            // a failed rank keeps meeting the other one, it just stops computing
-            if (ec != GGML_STATUS_SUCCESS) status.store(ec);
-        }
+        });
         if (timed) {
+            add_costs();
             auto & sum = stats.rank[rank];
             sum.start  += times.start;
             sum.layers += times.layers;
@@ -2660,6 +2687,7 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
             sum.arrive += times.arrive;
             sum.leave  += times.leave;
             sum.teams  += times.teams;
+            sum.late   += times.late;
             t_done[rank] = now();
         }
         if (profile) profile->end[rank] = ggml_time_ns();
