@@ -699,10 +699,6 @@ static void convert_f8_q80(ggml_type type, int typeA, int n, const void * vx, si
     }
 }
 
-#ifdef HAVE_FANCY_SIMD
-extern const std::array<mul_mat_t, IQK_MAX_NY> iqk_q8_k_r16_accumulate;
-#endif
-
 static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
         int typeA, const void * A, long strideA,
         int typeB, const void * B, long strideB,
@@ -718,9 +714,14 @@ static bool iqk_mul_mat_aec(long Nx, long Ny, long ne00,
     size_t row_size_qy = strideB; //*ggml_type_size(ggml_type(typeB));
 
 #ifdef HAVE_FANCY_SIMD
+    // Wide matrices: a repacked tile fills most of L2 and the activations do not fit in L3, so go over all tiles
+    // for one part of the columns after the other. 8448...15360 columns are equally fast on a Xeon Gold 6326
+    // (1.25 MiB L2, 24 MiB L3), and it is a gain from 128 tokens on (fewer were not measured).
     auto try_blocked = [&](ggml_type dequant_type, const auto& for_each_tile) {
-        constexpr int k_step = 50*QK_K;
-        if (dequant_type != GGML_TYPE_Q8_K_R16 || ne00 <= k_step || Ny < 512 || ne00%QK_K || aec) return false;
+        constexpr int k_max_step = 50*QK_K;
+        if (dequant_type != GGML_TYPE_Q8_K_R16 || ne00 <= k_max_step || Ny < 128 || ne00%QK_K || aec) return false;
+        const int nstep  = (ne00 + k_max_step - 1)/k_max_step;
+        const int k_step = (ne00/QK_K + nstep - 1)/nstep*QK_K;
 
         // Each source block spans all interleaved rows.
         size_t block_size;

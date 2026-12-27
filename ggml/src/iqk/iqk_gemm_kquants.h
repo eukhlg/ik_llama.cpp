@@ -12,4 +12,9 @@ void iqk_gemm_q8kv_fa(int D, int nq, int type_k, const char * k, size_t stride_k
 
 bool iqk_convert_kquants_q8X_r8(int type, int n, const void * vx, size_t bx, void * vy, int nrc_x);
 
+#ifdef HAVE_FANCY_SIMD
+// q8_k_r16 x q8_k kernels that add to the values already in dst
+extern const std::array<mul_mat_t, IQK_MAX_NY> iqk_q8_k_r16_accumulate;
+#endif
+
 #endif

@@ -3178,7 +3178,7 @@ void iqk_convert_iq4_xs_q8_k_r8(int n, const void * vx, size_t bx, void * vy, in
 } // namespace
 
 #ifdef HAVE_FANCY_SIMD
-extern constexpr std::array<mul_mat_t, IQK_MAX_NY> iqk_q8_k_r16_accumulate = [] {
+constexpr std::array<mul_mat_t, IQK_MAX_NY> iqk_q8_k_r16_accumulate = [] {
     std::array<mul_mat_t, IQK_MAX_NY> kernels{};
     IQK_SET_MUL_MAT_FUNCTIONS_T2(mul_mat_q8_k_r16_q8_k, false, true, kernels)
     return kernels;
