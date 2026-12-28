@@ -220,6 +220,10 @@ if (GGML_NUMA_SHARD AND GGML_OPENMP AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_include_directories(test-numa-tp PRIVATE ${PROJECT_SOURCE_DIR}/ggml/src)
     target_link_libraries(test-numa-tp PRIVATE ${CMAKE_DL_LIBS})
     set_tests_properties(test-numa-tp PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "OMP_DYNAMIC=FALSE")
+    # a coordinator for both ranks, no active waiting
+    add_test(NAME test-numa-tp-coordinators COMMAND $<TARGET_FILE:test-numa-tp>)
+    set_tests_properties(test-numa-tp-coordinators PROPERTIES SKIP_RETURN_CODE 77
+        ENVIRONMENT "OMP_DYNAMIC=FALSE;GGML_NUMA_TP_CALLER=0")
     find_package(OpenMP)
     if (OpenMP_CXX_FOUND)
         target_link_libraries(test-numa-tp PRIVATE OpenMP::OpenMP_CXX)
