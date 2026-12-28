@@ -55,7 +55,9 @@ enum llama_op_family {
     LLAMA_FAMILY_NORM,
     LLAMA_FAMILY_OUTPUT,       // logits
     LLAMA_FAMILY_OTHER,        // residual and other elementwise operations
-    LLAMA_FAMILY_DISPATCH,     // everything between the nodes: scheduler, start and end of the threads, plans
+    LLAMA_FAMILY_ENTER,        // start the threads of a graph
+    LLAMA_FAMILY_EXIT,         // end them
+    LLAMA_FAMILY_DISPATCH,     // everything else between the nodes: scheduler, plans
     LLAMA_FAMILY_COUNT,
 };
 
@@ -90,6 +92,7 @@ struct llama_decode_stats {
         int64_t width[9] = {0}, width_builds[9] = {0}; // by number of tokens, [0]: more than 8
         int64_t us[N_PARTS] = {0};
         int64_t graph_ns = 0;
+        std::array<int64_t, LLAMA_FAMILY_COUNT> width_ns[9] = {}; // the time of `family` by number of tokens
         std::array<op_time, LLAMA_FAMILY_COUNT> family;
         std::map<std::string, op_time> nodes;
     };
@@ -112,7 +115,7 @@ struct llama_decode_stats {
         explicit recording(llama_decode_stats * stats);
         ~recording();
         llama_decode_stats * stats;
-        ggml_compute_profile entries = {nullptr, 0, 0, 0};
+        ggml_compute_profile entries = {};
         int64_t t_start = 0;
     };
 

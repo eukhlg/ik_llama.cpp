@@ -25,8 +25,15 @@ GGML_API int64_t ggml_time_ns(void);
 // ---- time of every node of a CPU graph
 // Worker 0, which is the calling thread, notes two times per node: its own part is done, and the last worker is done.
 // Together they are the wall time of the node.
+enum ggml_time_kind {
+    GGML_TIME_NODE,
+    GGML_TIME_ENTER, // start of ggml_graph_compute until all threads have started and worker 0 is pinned
+    GGML_TIME_EXIT,  // last node until all threads have ended
+};
+
 struct ggml_node_time {
-    const struct ggml_tensor * node; // the first one if several were computed together
+    const struct ggml_tensor * node; // the first one if several were computed together. NULL: see `kind`
+    int     kind;    // enum ggml_time_kind
     int64_t macs;    // multiplications with weights
     int64_t prep_ns; // part of work_ns: matrix multiplications convert the activations and group the experts first
     int64_t work_ns; // worker 0
@@ -38,6 +45,7 @@ struct ggml_compute_profile {
     int n;
     int capacity; // further nodes are not recorded
     int64_t t_prepared;
+    int64_t t_last; // end of the last entry
 };
 
 // Record the graphs that the calling thread computes from now on. NULL: stop.
@@ -49,6 +57,8 @@ struct ggml_instr_worker {
     int     node_first;
     int64_t t_node, t_work;
 };
+void ggml_instr_graph_begin  (void);
+void ggml_instr_graph_end    (void);
 void ggml_instr_worker_begin (struct ggml_instr_worker * w, const struct ggml_cgraph * cgraph, int ith);
 void ggml_instr_node_begin   (struct ggml_instr_worker * w, int node_n);
 void ggml_instr_node_computed(struct ggml_instr_worker * w);

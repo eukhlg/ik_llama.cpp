@@ -150,6 +150,14 @@ static std::string node_key(const ggml_tensor * node) {
     return std::string(ggml_op_name(node->op)) + " " + (name.empty() ? "-" : name);
 }
 
+static llama_op_family family_of(const ggml_node_time & e) {
+    switch (e.kind) {
+        case GGML_TIME_ENTER: return LLAMA_FAMILY_ENTER;
+        case GGML_TIME_EXIT:  return LLAMA_FAMILY_EXIT;
+        default:              return llama_family_of(e.node);
+    }
+}
+
 void llama_decode_stats::add(const ggml_node_time * path, size_t n, int64_t wall_ns) {
     auto & c = *cur;
     int64_t rest = wall_ns;
@@ -163,17 +171,20 @@ void llama_decode_stats::add(const ggml_node_time * path, size_t n, int64_t wall
     for (size_t i = 0; i < n; ++i) {
         const auto & e = path[i];
         rest -= e.work_ns + e.wait_ns;
-        add_to(c.family[llama_family_of(e.node)], e);
-        if (profile > 1) add_to(c.nodes[node_key(e.node)], e);
+        const auto family = family_of(e);
+        add_to(c.family[family], e);
+        c.width_ns[cur_width][family] += e.work_ns + e.wait_ns;
+        if (profile > 1 && e.node) add_to(c.nodes[node_key(e.node)], e);
     }
     c.graph_ns += wall_ns;
     c.family[LLAMA_FAMILY_DISPATCH].work_ns += rest;
+    c.width_ns[cur_width][LLAMA_FAMILY_DISPATCH] += rest;
 }
 
 llama_decode_stats::recording::recording(llama_decode_stats * s) : stats(s && s->profile && s->cur ? s : nullptr) {
     if (!stats) return;
     if (stats->nodes.empty()) stats->nodes.resize(65536);
-    entries = {stats->nodes.data(), 0, (int) stats->nodes.size(), 0};
+    entries = {stats->nodes.data(), 0, (int) stats->nodes.size(), 0, 0};
     ggml_set_compute_profile(&entries);
     t_start = ggml_time_ns();
 }
@@ -242,7 +253,7 @@ void llama_sampling_timer::stop() {
 static const char * phase_names[LLAMA_PHASE_COUNT] = { "prefill", "decode", "verification", "replay", "MTP_warmup", "MTP_update", "MTP_draft" };
 static const char * family_names[LLAMA_FAMILY_COUNT] = {
     "embeddings", "mtp_in", "attn_in", "attn_out", "attention", "delta_net", "recurrent", "moe_routing", "experts_up", "experts_down",
-    "experts_sum", "ffn_up", "ffn_down", "norm", "output", "elementwise", "dispatch" };
+    "experts_sum", "ffn_up", "ffn_down", "norm", "output", "elementwise", "region_enter", "region_exit", "dispatch" };
 
 void llama_decode_stats::print_profile(const char * name, const counters & c) const {
     if (!c.graph_ns) return;
@@ -257,6 +268,16 @@ void llama_decode_stats::print_profile(const char * name, const counters & c) co
     for (int f = 0; f < LLAMA_FAMILY_COUNT; ++f) {
         const auto & t = c.family[f];
         if (t.n || t.work_ns) line("family", family_names[f], t);
+    }
+    if (&c == &phase[LLAMA_PHASE_VERIFY]) {
+        for (int w = 1; w < 9; ++w) {
+            if (!c.width[w]) continue;
+            int64_t total = 0;
+            for (auto ns : c.width_ns[w]) total += ns;
+            fprintf(stderr, "DECODE WIDTH: %-12s %d tokens, evals %lld, ms per eval: graph %.3f |", name, w, (long long) c.width[w], total/1e6/c.width[w]);
+            for (int f = 0; f < LLAMA_FAMILY_COUNT; ++f) if (c.width_ns[w][f]) fprintf(stderr, " %s %.4f", family_names[f], c.width_ns[w][f]/1e6/c.width[w]);
+            fprintf(stderr, "\n");
+        }
     }
     for (const auto & [key, t] : c.nodes) line("node", ("\"" + key + "\"").c_str(), t);
 }

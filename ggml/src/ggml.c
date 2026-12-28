@@ -32388,6 +32388,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     GGML_INSTR(ggml_instr_graph_stats(cgraph);)
     GGML_INSTR(ggml_barrier_stats_graph_begin(cgraph);)
+    GGML_INSTR(ggml_instr_graph_begin();)
 
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
@@ -32462,6 +32463,7 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
     }
 #endif
 
+    GGML_INSTR(ggml_instr_graph_end();)
     if (state_shared.owns_numa_barrier) {
         ggml_numa_barrier_release();
     }

@@ -111,10 +111,25 @@ void ggml_instr_graph_stats(const struct ggml_cgraph * cgraph) {
 
 // ----------------------------------------------------------------------------------------- hooks of ggml_graph_compute
 
+static void add_entry(struct ggml_compute_profile * p, int kind) {
+    const int64_t t = ggml_time_ns();
+    if (p->n < p->capacity) p->entries[p->n++] = (struct ggml_node_time) { .kind = kind, .work_ns = t - p->t_last };
+    p->t_last = t;
+}
+
+void ggml_instr_graph_begin(void) {
+    if (tl_profile) tl_profile->t_last = ggml_time_ns();
+}
+
+void ggml_instr_graph_end(void) {
+    if (tl_profile) add_entry(tl_profile, GGML_TIME_EXIT);
+}
+
 void ggml_instr_worker_begin(struct ggml_instr_worker * w, const struct ggml_cgraph * cgraph, int ith) {
     GGML_UNUSED(cgraph);
     w->profile = ith == 0 ? tl_profile : NULL;
-    w->t_node  = w->profile ? ggml_time_ns() : 0;
+    if (w->profile) add_entry(w->profile, GGML_TIME_ENTER);
+    w->t_node  = w->profile ? w->profile->t_last : 0;
 }
 
 void ggml_instr_node_begin(struct ggml_instr_worker * w, int node_n) {
@@ -133,11 +148,12 @@ void ggml_instr_node_end(struct ggml_instr_worker * w, const struct ggml_cgraph 
     if (p->n < p->capacity) {
         struct ggml_node_time * e = &p->entries[p->n++];
         e->node    = cgraph->nodes[w->node_first];
+        e->kind    = GGML_TIME_NODE;
         e->macs    = 0;
         e->prep_ns = p->t_prepared ? p->t_prepared - w->t_node : 0;
         e->work_ns = w->t_work - w->t_node;
         e->wait_ns = t_done - w->t_work;
         for (int i = w->node_first; i <= node_n; ++i) e->macs += node_macs(cgraph->nodes[i]);
     }
-    w->t_node = t_done;
+    w->t_node = p->t_last = t_done;
 }
