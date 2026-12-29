@@ -913,7 +913,7 @@ static void test_validate() {
 }
 
 static void test_routing_check() {
-    ggml_numa_tp_stats stats;
+    ggml_numa_tp_routing_stats stats;
     printf("routing check\n");
     ggml_context * ctx = ggml_init({(size_t) 1 << 20, nullptr, false});
     ggml_tensor * ids[2], * coefficients[2];
@@ -937,14 +937,14 @@ static void test_routing_check() {
     assert(ggml_numa_tp_check_routing(segments, 2, stats) == 1);
     ((float *) coefficients[1]->data)[5] += 1e-7f;
     assert(ggml_numa_tp_check_routing(segments, 2, stats) == 2);
-    assert(stats.routing_checked == 6 && stats.routing_missing == 0);
-    assert(ggml_numa_tp_check_routing(segments, 1, stats) == 2 && stats.routing_missing == 2); // the other rank is missing
-    stats.routing_expected = 2;
-    assert(ggml_numa_tp_check_routing(segments, 2, stats) == 2 && stats.routing_missing == 2);
-    stats.routing_expected = 4;
+    assert(stats.checked == 6 && stats.missing == 0);
+    assert(ggml_numa_tp_check_routing(segments, 1, stats) == 2 && stats.missing == 2); // the other rank is missing
+    stats.expected = 2;
+    assert(ggml_numa_tp_check_routing(segments, 2, stats) == 2 && stats.missing == 2);
+    stats.expected = 4;
     assert(ggml_numa_tp_check_routing(segments, 2, stats) == 4); // both ranks lack a layer
     graph[0]->nodes[1]->name[0] = 'x';
-    stats.routing_expected = -1;
+    stats.expected = -1;
     assert(ggml_numa_tp_check_routing(segments, 2, stats) == 2); // experts differ, coefficients on one rank only
     ggml_free(ctx);
 }

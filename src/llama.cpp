@@ -8694,30 +8694,6 @@ static size_t llama_output_reserve(llama_context & lctx, size_t n_outputs) {
 }
 
 #ifdef GGML_NUMA_SHARD
-// the counters of a --numa tp context
-static ggml_backend_t llama_numa_tp_stats_backend(const llama_context & lctx) {
-    if (!lctx.model.numa_tp || !ggml_numa_tp_stats_enabled()) return nullptr;
-    for (auto backend : lctx.backends) {
-        if (ggml_backend_numa_rank(backend) == 0) return backend;
-    }
-    return nullptr;
-}
-
-static void llama_numa_tp_stats_print(const llama_context & lctx) {
-    if (auto backend = llama_numa_tp_stats_backend(lctx)) ggml_numa_tp_stats_print(backend);
-}
-
-static ggml_numa_tp_phase llama_numa_tp_phase_of(const llama_context & lctx, int n_tokens) {
-    switch (lctx.cparams.mtp_op_type) {
-        case MTP_OP_WARMUP:          return GGML_NUMA_TP_MTP_WARMUP;
-        case MTP_OP_UPDATE_ACCEPTED: return GGML_NUMA_TP_MTP_UPDATE;
-        case MTP_OP_DRAFT_GEN:       return GGML_NUMA_TP_MTP_DRAFT;
-        default: break;
-    }
-    if (n_tokens == 1) return GGML_NUMA_TP_DECODE;
-    return (int) lctx.n_outputs == n_tokens && n_tokens <= 16 ? GGML_NUMA_TP_VERIFY : GGML_NUMA_TP_PREFILL;
-}
-
 // The routing tensors a rank must have in a graph: the selected experts and their coefficients of every MoE layer.
 static int llama_numa_tp_routing_tensors(const llama_model & model, llama_mtp_op_type op) {
     if (op == MTP_OP_WARMUP) return 0; // only fills the KV cache
@@ -9463,9 +9439,10 @@ static int llama_decode_internal(
         ckpt.conv_offset = capture_conv ? (int) cur_token : -1;
         const uint64_t state_hash      = model_state_hash(lctx);
 #ifdef GGML_NUMA_SHARD
-        if (auto backend = llama_numa_tp_stats_backend(lctx)) {
-            ggml_numa_tp_stats_get(backend).routing_expected = llama_numa_tp_routing_tensors(model, cparams.mtp_op_type);
-            ggml_numa_tp_stats_begin(backend, llama_numa_tp_phase_of(lctx, n_tokens), n_tokens);
+        if (model.numa_tp && ggml_numa_tp_check_enabled()) {
+            for (auto backend : lctx.backends) {
+                if (ggml_backend_numa_rank(backend) == 0) ggml_numa_tp_routing_stats_get(backend).expected = llama_numa_tp_routing_tensors(model, cparams.mtp_op_type);
+            }
         }
 #endif
         if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash)) {
@@ -12052,9 +12029,6 @@ struct llama_context * llama_init_from_model(
 }
 
 void llama_free(struct llama_context * ctx) {
-#ifdef GGML_NUMA_SHARD
-    if (ctx) llama_numa_tp_stats_print(*ctx);
-#endif
     delete ctx;
 }
 
@@ -17317,9 +17291,6 @@ void llama_print_timings(struct llama_context * ctx) {
     LLAMA_LOG_INFO("%s:        eval time = %10.2f ms / %5d runs   (%8.2f ms per token, %8.2f tokens per second)\n",
             __func__, timings.t_eval_ms, timings.n_eval, timings.t_eval_ms / timings.n_eval, 1e3 / timings.t_eval_ms * timings.n_eval);
     LLAMA_LOG_INFO("%s:       total time = %10.2f ms / %5d tokens\n", __func__, (timings.t_end_ms - timings.t_start_ms), (timings.n_p_eval + timings.n_eval));
-#ifdef GGML_NUMA_SHARD
-    llama_numa_tp_stats_print(*ctx);
-#endif
 }
 
 void llama_reset_timings(struct llama_context * ctx) {
