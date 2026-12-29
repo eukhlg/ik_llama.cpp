@@ -14,7 +14,7 @@ On a multi-socket machine, plain CPU inference scales poorly: model weights ofte
 | `--numa shard` | upstream `main` and `production` (this branch) | `-DGGML_NUMA_SHARD=ON` |
 | `--numa mirror` | [`feature/numa-mirror`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/numa-mirror) | `-DGGML_NUMA_MIRROR=ON` |
 | `--numa tp` (experimental) | [`feature/numa-tp`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/numa-tp) | `-DGGML_NUMA_SHARD=ON` |
-| Diagnostics | [`feature/instrumentation`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/instrumentation) | `-DGGML_INSTRUMENTATION=ON` |
+| Diagnostics | [`feature/instrumentation`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/instrumentation), can be merged into all of these | `-DGGML_INSTRUMENTATION=ON` |
 
 <details>
 <summary><h3>NUMA mirroring</h3></summary>
@@ -149,12 +149,13 @@ It also runs models that are too large to mirror: 1.5–1.9× as fast as `distri
 <details>
 <summary><h3>NUMA tensor parallelism (experimental)</h3></summary>
 
-Only in [`feature/numa-tp`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/numa-tp), which is based on an older `main`.
+Only in [`feature/numa-tp`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/numa-tp), which includes upstream `main` of 29 December 2026.
 
 ## Features
 - **Two ranks:** each node has half of the threads, a part of every large weight, its own attention heads and its own half of the KV cache.
 - **Sums in shared memory:** after every attention and FFN block the partial results of both nodes are added directly in shared memory, by the threads that own the rows.
 - **MTP and the recurrent layers are split too,** also the output layers. The choice of the experts is computed on both nodes.
+- **Short ways between graphs:** the thread that starts a graph is itself a worker of node 0, and the first thread of node 1 stays awake for up to 5 ms after a graph. So usually nothing has to be woken up between two tokens.
 
 ## How to use it
 - Needs Linux, OpenMP, exactly two NUMA nodes and flash attention (`-fa on`).
@@ -175,33 +176,41 @@ cmake --build build --config Release -j$(nproc)
 
 - **Each node computes its own attention heads and its own slices of the FFN,** with its own work buffers, so the activations are node-local too. In `shard` both nodes read one shared copy of them.
 - **The KV cache is split instead of copied:** each node keeps only the part of its own heads.
-- **The price is a sum after every block,** and waking the threads of both nodes for every graph (0.4–0.6 ms).
+- **The price is a sum after every block,** a new start of the threads for every part of the graph, and a graph with twice as many nodes, which takes longer to build.
 
-| `--numa tp` compared with `--numa shard` | Token generation | PP, 7.5k tokens | Memory |
+| `--numa tp` compared with `--numa shard` | Token generation | Prompt processing (PP) | Memory |
 |---|---|---|---|
-| Qwen3 32B (dense) | +1.9%, +5.6% after 7.5k tokens | +12.1% | −8.1 GiB (37.7 → 29.6) |
-| Qwen3.5-122B-A10B (MoE), no MTP | about the same (+0.7%, +0.9% after 7.8k tokens) | +6.6% | −0.6 GiB |
-| Qwen3.5-122B-A10B (MoE), MTP | −2% to −3% | +6.0% | −0.4 GiB |
-| Qwen3.6-35B-A3B (MoE), no MTP | −0.8% | −1.4% (older build) | −0.4 GiB |
-| Qwen3.6-35B-A3B (MoE), MTP | −3.1% | +3.9% (1.2k tokens) | −0.4 GiB |
+| Qwen3.6-35B-A3B (MoE), MTP | about the same (+0.7%) | +6.9% (1.2k tokens) | −1.0 GiB (23.7 → 22.6) |
+| Qwen3.6-35B-A3B (MoE), no MTP | about the same (+0.3%) | | −1.0 GiB (22.4 → 21.4) |
+| Qwen3 32B (dense) * | +1.9%, +5.6% after 7.5k tokens | +12.1% (7.5k tokens) | −8.1 GiB (37.7 → 29.6) |
+| Qwen3.5-122B-A10B (MoE), no MTP * | about the same (+0.7%, +0.9% after 7.8k tokens) | +6.6% (7.5k tokens) | −0.6 GiB |
+| Qwen3.5-122B-A10B (MoE), MTP * | −2% to −3% | +6.0% (7.5k tokens) | −0.4 GiB |
 
-So `tp` is worth it for dense models, and `shard` stays the better choice for MoE models.
 
-**Why `tp` is slower on MoE models?** 
+So `tp` is worth it for dense models. On Qwen3.6-35B-A3B it is now as fast as `shard` in generation, faster in PP and needs less memory. `shard` stays the safe choice: it runs more models and is part of upstream.
 
-The multiplications are not the reason: with `tp`, weights, recurrent layers and small operations are faster. But every graph has extra costs that do not depend on its size. With `Qwen3.6-35B-A3B and MTP`, one step (draft, verification and update, 4 graphs) takes 53 ms with `shard` and about 1.5 ms more with `tp`. Measured with the [diagnostics](#diagnostics), in two runs, so the parts do not add up exactly:
+**What made `tp` faster on MoE models** (Qwen3.6-35B-A3B)
 
-| Per step, compared with `shard` | ms |
+| Change | Generation, MTP | Generation, no MTP | PP, 2k tokens |
+|---|---:|---:|---:|
+| Node 0 runs on the calling thread, and node 1 stays awake between graphs | +3.7% | +1.2% | 0% |
+| Delta-net split between all threads, not by whole heads (as [#3224](https://github.com/ikawrakow/ik_llama.cpp/pull/3224) does for `shard`) | +1.0% | +0.4% (noise) | +2.1% |
+
+**Where the time goes now**
+
+One verification of a draft (4 tokens) takes 42.7 ms with `shard` and 40.9 ms with `tp`:
+
+| Per verification, compared with `shard` | ms |
 |---|---:|
-| Waking the threads of both nodes, 0.4–0.6 ms for each graph | +1.9 |
-| Building and allocating the graphs | +0.6 |
-| Choosing the experts, which both nodes compute | +0.6 |
-| Sums, copies and waiting for the other node | +0.5 |
-| All other operations | about −1.8 |
+| Choosing the experts, which both nodes compute completely | +0.5 |
+| Sums | +0.3 |
+| Starting and ending the threads for every part of the graph | +0.3 |
+| Copies, and the time the nodes need to meet | +0.1 |
+| All other operations | −3.0 |
 
-- **Waking is the largest part.** In `shard`, the thread that starts the graph is itself one of the workers. In `tp` it wakes one sleeping thread per node, and these wake it at the end. Without this cost, `tp` would be about as fast as `shard` on this model, not faster.
-- **MTP makes it worse,** because it runs several small graphs per step. Without MTP there is one graph per token, and the waking costs only 0.5 ms.
-- **Prompts and dense models gain,** because their graphs are large: the fixed costs hardly count. In dense models the node-local activations help too, mainly in the large FFN layers.
+- **Outside of the graphs** `tp` loses another 0.7 ms per step (draft, verification and update), because its graphs take longer to build and allocate. That takes back a part of the gain.
+- **With changing draft lengths** more graphs have to be built again, so on ordinary text with MTP `tp` can still be a few percent slower than `shard`.
+- **Prompts and dense models gain most,** because their graphs are large: the fixed costs hardly count.
 
 ### Tips for all NUMA modes
 
@@ -210,23 +219,57 @@ The multiplications are not the reason: with `tp`, weights, recurrent layers and
 - Try a few `-t` values: generation can be fastest below the full core count.
 - The threads are placed on the nodes automatically. To choose the CPUs yourself, use `-cr <cpus>`: it pins thread *i* to the *i*-th listed CPU. List node 0's CPUs first, then node 1's (e.g. `-cr 0-23`).
 - For Qwen3.5 / Qwen3.6 MoE with MTP, add `-rtr -mtprot iq4_xs -ub 1024 --spec-type mtp:n_max=3,p_min=0.75`. `-ub 1024` makes prompt processing 8–9% faster at 4k–8k tokens.
+<a name="General improvements"></a>
+
+<details>
+<summary><h3>General improvements</h3></summary>
+
+These do not depend on NUMA.
+
+| Pull request | Status | What it does | Measured gain in generation (TG) or prompts (PP), Qwen3.6-35B-A3B |
+|---|---|---|---|
+| [#3003](https://github.com/ikawrakow/ik_llama.cpp/pull/3003) | merged | correct memory layout for the convolution of recurrent layers | — |
+| [#3005](https://github.com/ikawrakow/ik_llama.cpp/pull/3005) | merged | flash attention for 2–7 tokens on all threads: 7–22% faster at 0.5k–14k tokens of context | TG +9 to +18% up to 7k tokens of context, +68% at 14k (MTP, 2 draft tokens) |
+| [#3006](https://github.com/ikawrakow/ik_llama.cpp/pull/3006) | merged | restore the recurrent state on all threads after a rejected draft: 2.2 instead of 5.1 ms | TG +5.7% at temperature 0, +4.2% at 0.7 (MTP), measured together with faster sampling |
+| [#3127](https://github.com/ikawrakow/ik_llama.cpp/pull/3127) | merged | results of the fused up/gate no longer depend on the number of threads | no measurable change |
+| [#3197](https://github.com/ikawrakow/ik_llama.cpp/pull/3197) | merged | free the memory of the requantized MTP output layer | — |
+| [#3344](https://github.com/ikawrakow/ik_llama.cpp/pull/3344) | merged | pick the token with SIMD at temperature 0 | TG +1.6 to +1.8% with MTP, +1.0% without |
+| [#3007](https://github.com/ikawrakow/ik_llama.cpp/pull/3007) | in review, already in `production` | sampling with top-k, or with repetition penalties at temperature 0, no longer lists the whole vocabulary for every token: +2.7% generation speed on Qwen3.6-35B-A3B with MTP at temperature 0.7 | TG +2.7% |
+| [`pr/iqk-k-blocking`](https://github.com/eukhlg/ik_llama.cpp/tree/pr/iqk-k-blocking) | not opened yet | faster prompts on AVX-512: +1 to +5% | PP +1.1 to +1.4%; Qwen3 32B: +2.2 to +5.2% |
+
+</details>
 
 ---
 
 ## Diagnostics
 
-Opt-in tools used to find and verify the changes above. They are in [`feature/instrumentation`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/instrumentation), which is upstream `main` plus the tools, and need a build with `-DGGML_INSTRUMENTATION=ON`. Without this option the code is the same as in `main`. To measure `mirror` or another branch, merge it with `feature/instrumentation`. `feature/numa-tp` has its own copy of the first two.
+Opt-in tools used to find and verify the changes above. They are in [`feature/instrumentation`](https://github.com/eukhlg/ik_llama.cpp/tree/feature/instrumentation), which is upstream `main` plus the tools, and need a build with `-DGGML_INSTRUMENTATION=ON`. Without this option the code is the same as in `main`.
+
+To measure another branch, merge the tools into a copy of it. This works without conflicts for `main`, `production`, `feature/numa-mirror` and `feature/numa-tp`:
+
+```bash
+git switch -c measure feature/numa-tp
+git merge feature/instrumentation
+
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DGGML_NUMA_SHARD=ON -DGGML_INSTRUMENTATION=ON
+cmake --build build --config Release -j$(nproc)
+
+LLAMA_DECODE_PROFILE=1 ./build/bin/llama-server -m model.gguf --numa tp -rtr -t <all cores>
+```
 
 | Tool | What it reports |
 |---|---|
 | `LLAMA_DECODE_STATS=1` | Per server request: time of the steps of `llama_decode` (building and allocating the graph, inputs, computing, copying the outputs), separately for prompt, single tokens, verification of drafts and the MTP graphs. Also sampling (candidates, penalties, rest), draft tokens, restore of the recurrent state, and drafted and accepted tokens |
-| `LLAMA_DECODE_PROFILE=1` | The same, and the time inside the graphs by kind of operation: attention, delta-net, experts, FFN, output and others, with multiplications per second. `2` also lists every node of a layer |
+| `LLAMA_DECODE_PROFILE=1` | The same, and the time inside the graphs by kind of operation: attention, delta-net, experts, FFN, output and others, with the number of multiplications. Also the start and end of the threads, and what is left (`dispatch`). Verifications are also listed by number of tokens. `2` also lists every node of a layer |
+| `LLAMA_DECODE_ZERO=1` | With the profile: also lists the kinds of operations that did not occur, like the sums of `tp` in the other modes |
 | `GGML_NUMA_BARRIER_STATS=<N>` | Every N graphs: how the time of the threads splits into compute, waiting for slower threads and the barrier itself, by operation and by thread. `req` reports after every server request. Works in every NUMA mode, for graphs of up to 32 tokens |
 | `GGML_NUMA_BARRIER_TRACE=<N>` | With the barrier statistics: every N-th graph by operation, shape and weight type, with the thread that arrives last, and how much of the time the nodes wait for each other |
 | `GGML_GRAPH_STATS=1` | Once per graph size: number of nodes per operation and the most frequent pairs of consecutive operations (fusion candidates) |
 | `llama-kbench` | Speed of the matrix multiplications alone, with the shapes and types of a model and the weights in memory or in L3. `--numa shard` runs it as the server does, `--model` takes the shapes and types from a GGUF, `--cpu-orders` repeats each case with other orders of the CPUs |
 
 Use one tool per run: the profile and the barrier statistics would measure each other. For speed comparisons, use a build without the option.
+
+**Profile with `--numa tp`:** both nodes compute at the same time, and at every sum the faster one waits for the slower one. The profile follows the node that arrives last (the critical path), so the times add up to the real time of the graph and can be compared with the other modes. `rank0` and `rank1` show the time of each node, and `tp_reduce`, `tp_copy` and `tp_sync` the sums, the copies and the meeting of the nodes.
 
 ## Benchmarks
 
