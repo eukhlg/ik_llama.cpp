@@ -2545,8 +2545,6 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
     auto & stats = all_stats.phase[all_stats.next];
     const int64_t t_start = now();
     int64_t t_done[GGML_NUMA_TP_RANKS] = {t_start, t_start};
-    auto * profile = all_stats.profile;
-    const int64_t t_profile = profile ? ggml_time_ns() : 0;
 
     const bool ok = ggml_numa_tp_run(sched->backends[0], sched->backends[1], [&](int rank) {
         std::vector<int32_t> ids;
@@ -2555,35 +2553,10 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
         ggml_numa_tp_phase_stats::rank_times times = {};
         times.start = now() - t_start;
 
-        // the nodes of this rank, recorded by its team
-        struct recorder {
-            ggml_numa_tp_profile * p;
-            int rank;
-            ggml_compute_profile entries = {nullptr, 0, 0, 0};
-            recorder(ggml_numa_tp_profile * p, int rank, int capacity) : p(p), rank(rank) {
-                if (!p) return;
-                p->begin[rank] = ggml_time_ns();
-                p->end[rank]   = 0;
-                p->syncs[rank].clear();
-                if ((int) p->rank[rank].size() < capacity) p->rank[rank].resize(capacity);
-                entries = {p->rank[rank].data(), 0, capacity, 0};
-                ggml_set_compute_profile(&entries);
-            }
-            ~recorder() {
-                if (!p) return;
-                ggml_set_compute_profile(nullptr);
-                p->n[rank] = entries.n;
-            }
-            void add(int kind, int64_t t) {
-                if (p && entries.n < entries.capacity) entries.entries[entries.n++] = {nullptr, kind, 0, 0, ggml_time_ns() - t, 0};
-            }
-        } record(profile, rank, profile ? 2*sched->graph.n_nodes + 4*sched->n_splits + 64 : 0);
-
         auto sync = [&](int64_t & t_wait) {
-            const int64_t t = now(), t_before = profile ? ggml_time_ns() : 0;
+            const int64_t t = now();
             const bool both = ggml_numa_tp_sync(rank);
             t_wait += now() - t;
-            if (profile) profile->syncs[rank].push_back({t_before, ggml_time_ns(), record.entries.n});
             return both;
         };
         auto compute = [&](ggml_backend_t backend, ggml_cgraph * graph, int64_t & t_compute) {
@@ -2605,10 +2578,9 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
             const bool reduce = first && ggml_numa_tp_is_reduce(first);
             auto copy_inputs = [&](ggml_backend_sched_split * to) {
                 if (status.load(std::memory_order_relaxed) == GGML_STATUS_SUCCESS) {
-                    const int64_t t = now(), t_ns = profile ? ggml_time_ns() : 0;
+                    const int64_t t = now();
                     ggml_backend_sched_copy_inputs(sched, to, sched->needs_sync, ids, unique_ids, last_ids_tensor);
                     times.copy += now() - t;
-                    record.add(ggml_numa_tp_profile::COPY, t_ns);
                 }
             };
             const bool inputs = split->n_inputs > 0 && !split->early_inputs;
@@ -2617,10 +2589,9 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
                 if (!sync(times.arrive)) return;
                 if (rank == owner && inputs) copy_inputs(split);
                 if (reduce && status.load(std::memory_order_relaxed) == GGML_STATUS_SUCCESS) {
-                    const int64_t t = now(), t_ns = profile ? ggml_time_ns() : 0;
+                    const int64_t t = now();
                     ggml_numa_tp_reduce(rank, first);
                     times.reduce += now() - t;
-                    record.add(ggml_numa_tp_profile::SUM, t_ns);
                 }
                 if (!sync(times.leave)) return;
             }
@@ -2658,9 +2629,7 @@ static enum ggml_status ggml_backend_sched_compute_numa_tp(ggml_backend_sched_t 
             sum.teams  += times.teams;
             t_done[rank] = now();
         }
-        if (profile) profile->end[rank] = ggml_time_ns();
     });
-    if (profile && !profile->build_path(t_profile, ggml_time_ns())) profile->path.clear();
 
     if (timed) {
         const int64_t t_end = now();

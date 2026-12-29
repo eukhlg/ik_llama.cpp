@@ -66,7 +66,6 @@ add_library(llama
             llama-hparams.cpp
             llama-delta-net.h
             llama-delta-net.cpp
-            llama-decode-stats.cpp
             llama-kda.h
             llama-kda.cpp
             unicode.h
