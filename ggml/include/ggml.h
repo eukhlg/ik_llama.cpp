@@ -927,6 +927,7 @@ extern "C" {
     // computation graph
     struct ggml_cgraph {
         uint64_t uid;
+        uint64_t graph_hash; // scheduler-computed graph structure hash (0 = not computed)
         int size;
         int n_nodes;
         int n_leafs;
@@ -1511,6 +1512,13 @@ extern "C" {
     GGML_API struct ggml_tensor * ggml_fma(
             struct ggml_context * ctx,
             struct ggml_tensor  * c,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b);
+
+    GGML_API struct ggml_tensor * ggml_fma_scaled(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * s,
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
@@ -2580,6 +2588,12 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * mask,
             struct ggml_tensor  * topk);
+
+    GGML_API struct ggml_tensor * ggml_compact_indexer_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * topk,
+            int                   npad);
 
     // n_visible is I32 [1, n_rows]; row i of the result is 0 in its first n_visible[i] columns, -INFINITY after
     GGML_API struct ggml_tensor * ggml_visible_mask(
