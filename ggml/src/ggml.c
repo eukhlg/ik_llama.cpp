@@ -27038,12 +27038,20 @@ static void ggml_compute_forward_delta_net_f32(
         kernel = iqk_fused_delta_net_shard;
     }
 #endif
-    if (kernel(head_dim, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs,
-                src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
-                q_data, k_data, v_data, g_data, beta_data, state_in,
-                out_data, state_working, saved_steps, (int) state_step_stride, ith, nth)) {
-        return;
-    }
+    // Test: the state can decay into the denormal range, where the CPU is slow. GGML_DELTA_NET_FTZ=0: keep denormals.
+#if defined(__SSE__)
+    const char * ftz = getenv("GGML_DELTA_NET_FTZ");
+    const unsigned int csr = _mm_getcsr();
+    if (!ftz || atoi(ftz) != 0) _mm_setcsr(csr | 0x8040); // flush results and inputs to zero
+#endif
+    const bool done = kernel(head_dim, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs,
+            src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
+            q_data, k_data, v_data, g_data, beta_data, state_in,
+            out_data, state_working, saved_steps, (int) state_step_stride, ith, nth);
+#if defined(__SSE__)
+    _mm_setcsr(csr);
+#endif
+    if (done) return;
 
     const int64_t total_heads = n_heads * n_seqs;
     const int64_t heads_per_thread = (total_heads + nth - 1) / nth;
