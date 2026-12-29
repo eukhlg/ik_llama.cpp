@@ -8498,6 +8498,7 @@ static void llama_graph_compute(
 
     const bool periodic_tg_eligible = single_token_decode && !lctx.cparams.warmup && lctx.moe_cache;
     if (lctx.moe_cache) lctx.moe_cache->begin_compute(periodic_tg_eligible);
+    LLAMA_INSTR(llama_decode_stats::recording recording(lctx.decode_stats.get());)
     const ggml_status status = ggml_backend_sched_graph_compute_async(lctx.sched, gf);
     lctx.periodic_tg_completion.arm(periodic_tg_eligible, status == GGML_STATUS_SUCCESS);
 
@@ -9190,12 +9191,12 @@ static int llama_decode_internal(
 #if IK_PRINT_TIMING
         tim1 = ggml_time_us();
 #endif
+        LLAMA_STATS(lctx, begin(lctx, n_tokens, cur_token + n_tokens >= n_tokens_all));
         auto & prev = cparams.mtp_op_type == MTP_OP_NONE ? lctx.prev : lctx.prev_mtp;
         ggml_cgraph * gf = nullptr;
         const uint64_t seq_fingerprint = llama_ubatch_seq_fingerprint(u_batch, lctx.model.arch);
         ckpt.conv_offset = capture_conv ? (int) cur_token : -1;
         const uint64_t state_hash      = model_state_hash(lctx);
-        LLAMA_STATS(lctx, begin(lctx, n_tokens, cur_token + n_tokens >= n_tokens_all));
         if (!lctx.can_reuse_graph(u_batch, seq_fingerprint, state_hash)) {
             lctx.reset_scheduler();
             ggml_backend_sched_set_eval_callback(lctx.sched, lctx.cparams.cb_eval, lctx.cparams.cb_eval_user_data);
@@ -9351,7 +9352,6 @@ static int llama_decode_internal(
         //fprintf(stderr, "%s: invoking llama_graph_compute\n", __func__);
         LLAMA_STATS(lctx, lap(llama_decode_stats::INPUTS));
         try {
-            LLAMA_INSTR(llama_decode_stats::recording recording(lctx.decode_stats.get());)
             llama_graph_compute(lctx, gf, n_threads, n_tokens_all == 1);
         } catch (const std::exception & e) {
             LLAMA_LOG_ERROR("%s: graph compute failed: %s\n", __func__, e.what());

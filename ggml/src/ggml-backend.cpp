@@ -6,6 +6,7 @@
 #endif
 #include "ggml-rpc.h"
 #include "ggml-moe-prefetch.h"
+#include "ggml-instrumentation.h"
 
 #include <cassert>
 #include <climits>
@@ -2182,6 +2183,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 static bool ggml_backend_sched_copy_inputs(ggml_backend_sched_t sched, ggml_backend_sched_split * split, std::array<bool, GGML_SCHED_MAX_BACKENDS> & needs_sync,
         std::vector<int32_t> & ids, std::vector<uint32_t> & unique_ids, ggml_tensor * last_ids_tensor) {
     if (split->n_inputs < 1) return true;
+    GGML_INSTR(ggml_instr_scope timer(GGML_TIME_COPY);)
     constexpr bool k_set_sync = false;
     int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];

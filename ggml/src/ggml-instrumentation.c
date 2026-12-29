@@ -6,6 +6,7 @@
 //
 #include "ggml-instrumentation.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -28,14 +29,69 @@ int64_t ggml_time_ns(void) {
 
 // ---------------------------------------------------------------------------------------------------- time per node
 
-static INSTR_THREAD_LOCAL struct ggml_compute_profile * tl_profile = NULL;
+static struct ggml_team_times g_team[GGML_INSTR_MAX_TEAMS]; // the entries are never freed: a thread may still write
+static atomic_int g_n_teams   = 0;
+static atomic_int g_recording = 0; // number of the current recording, 0: none
+static atomic_int g_busy      = 0;
 
-void ggml_set_compute_profile(struct ggml_compute_profile * profile) {
-    tl_profile = profile;
+// the times of the team whose worker 0 is the calling thread
+static struct ggml_team_times * own_team(void) {
+    static INSTR_THREAD_LOCAL int recording = 0;
+    static INSTR_THREAD_LOCAL struct ggml_team_times * team = NULL;
+    const int current = atomic_load_explicit(&g_recording, memory_order_acquire);
+    if (current == 0) return NULL;
+    if (recording != current) {
+        recording = current;
+        const int i = atomic_fetch_add(&g_n_teams, 1);
+        team = i < GGML_INSTR_MAX_TEAMS ? &g_team[i] : NULL;
+        if (team) {
+            if (!team->entries) {
+                team->capacity = 65536;
+                team->entries  = (struct ggml_node_time *) malloc(team->capacity * sizeof(struct ggml_node_time));
+                if (!team->entries) team->capacity = 0;
+            }
+            team->n      = 0;
+            team->t_last = ggml_time_ns();
+        }
+    }
+    return team;
+}
+
+bool ggml_instr_record_begin(void) {
+    static int count = 0;
+    if (atomic_exchange(&g_busy, 1)) return false;
+    atomic_store(&g_n_teams, 0);
+    count = count == INT32_MAX ? 1 : count + 1;
+    atomic_store_explicit(&g_recording, count, memory_order_release);
+    own_team();
+    return true;
+}
+
+int ggml_instr_record_end(void) {
+    atomic_store(&g_recording, 0);
+    const int n = atomic_load(&g_n_teams);
+    atomic_store(&g_busy, 0);
+    return n < GGML_INSTR_MAX_TEAMS ? n : GGML_INSTR_MAX_TEAMS;
+}
+
+const struct ggml_team_times * ggml_instr_record_team(int team) {
+    return &g_team[team];
+}
+
+int64_t ggml_instr_time_begin(void) {
+    return own_team() ? ggml_time_ns() : 0;
+}
+
+void ggml_instr_time_end(int kind, int64_t t_start) {
+    struct ggml_team_times * p = t_start ? own_team() : NULL;
+    if (!p) return;
+    p->t_last = ggml_time_ns();
+    if (p->n < p->capacity) p->entries[p->n++] = (struct ggml_node_time) { .kind = kind, .t_start = t_start, .work_ns = p->t_last - t_start };
 }
 
 void ggml_instr_prepared(int ith) {
-    if (ith == 0 && tl_profile) tl_profile->t_prepared = ggml_time_ns();
+    struct ggml_team_times * p = ith == 0 ? own_team() : NULL;
+    if (p) p->t_prepared = ggml_time_ns();
 }
 
 static int64_t node_macs(const struct ggml_tensor * node) {
@@ -111,44 +167,41 @@ void ggml_instr_graph_stats(const struct ggml_cgraph * cgraph) {
 
 // ----------------------------------------------------------------------------------------- hooks of ggml_graph_compute
 
-static void add_entry(struct ggml_compute_profile * p, int kind) {
-    const int64_t t = ggml_time_ns();
-    if (p->n < p->capacity) p->entries[p->n++] = (struct ggml_node_time) { .kind = kind, .work_ns = t - p->t_last };
-    p->t_last = t;
-}
-
 void ggml_instr_graph_begin(void) {
-    if (tl_profile) tl_profile->t_last = ggml_time_ns();
+    struct ggml_team_times * p = own_team();
+    if (p) p->t_last = ggml_time_ns();
 }
 
 void ggml_instr_graph_end(void) {
-    if (tl_profile) add_entry(tl_profile, GGML_TIME_EXIT);
+    struct ggml_team_times * p = own_team();
+    if (p) ggml_instr_time_end(GGML_TIME_EXIT, p->t_last);
 }
 
 void ggml_instr_worker_begin(struct ggml_instr_worker * w, const struct ggml_cgraph * cgraph, int ith) {
     GGML_UNUSED(cgraph);
-    w->profile = ith == 0 ? tl_profile : NULL;
-    if (w->profile) add_entry(w->profile, GGML_TIME_ENTER);
-    w->t_node  = w->profile ? w->profile->t_last : 0;
+    w->team = ith == 0 ? own_team() : NULL;
+    if (w->team) ggml_instr_time_end(GGML_TIME_ENTER, w->team->t_last);
+    w->t_node = w->team ? w->team->t_last : 0;
 }
 
 void ggml_instr_node_begin(struct ggml_instr_worker * w, int node_n) {
     w->node_first = node_n;
-    if (w->profile) w->profile->t_prepared = 0;
+    if (w->team) w->team->t_prepared = 0;
 }
 
 void ggml_instr_node_computed(struct ggml_instr_worker * w) {
-    if (w->profile) w->t_work = ggml_time_ns();
+    if (w->team) w->t_work = ggml_time_ns();
 }
 
 void ggml_instr_node_end(struct ggml_instr_worker * w, const struct ggml_cgraph * cgraph, int node_n) {
-    struct ggml_compute_profile * p = w->profile;
+    struct ggml_team_times * p = w->team;
     if (!p) return;
     const int64_t t_done = ggml_time_ns();
     if (p->n < p->capacity) {
         struct ggml_node_time * e = &p->entries[p->n++];
         e->node    = cgraph->nodes[w->node_first];
         e->kind    = GGML_TIME_NODE;
+        e->t_start = w->t_node;
         e->macs    = 0;
         e->prep_ns = p->t_prepared ? p->t_prepared - w->t_node : 0;
         e->work_ns = w->t_work - w->t_node;

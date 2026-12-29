@@ -4,6 +4,11 @@
 // -DGGML_INSTRUMENTATION=ON, otherwise the hooks are empty.
 // LLAMA_DECODE_STATS=1: time of the steps of llama_decode, of the sampling and of the state restores.
 // LLAMA_DECODE_PROFILE=1: also the time inside the graphs, by kind of operation. 2: also every node of a layer by name.
+// LLAMA_DECODE_ZERO=1: with a line for every kind, also those that did not occur, like tp_reduce without --numa tp.
+//
+// With --numa tp two ranks work at the same time, and the one that arrives last at a meeting point decides how long it
+// takes. The times are those of that rank (the critical path), so they add up to the time of the graph. rank0 and rank1
+// are the work of each rank, and for tp_sync how long it waited. dispatch is what is left in every mode.
 //
 // The counters belong to a context. They are printed when it is freed, and the server prints and resets them after every
 // request. Evaluations that only warm up the model do not count. A context that takes turns with another one, like the
@@ -55,6 +60,9 @@ enum llama_op_family {
     LLAMA_FAMILY_NORM,
     LLAMA_FAMILY_OUTPUT,       // logits
     LLAMA_FAMILY_OTHER,        // residual and other elementwise operations
+    LLAMA_FAMILY_REDUCE,       // --numa tp: add the partial results of the ranks
+    LLAMA_FAMILY_COPY,         // copy inputs between the ranks, or to another backend
+    LLAMA_FAMILY_SYNC,         // --numa tp: the ranks meet, from the arrival of the last one until it continues
     LLAMA_FAMILY_ENTER,        // start the threads of a graph
     LLAMA_FAMILY_EXIT,         // end them
     LLAMA_FAMILY_DISPATCH,     // everything else between the nodes: scheduler, plans
@@ -86,6 +94,7 @@ struct llama_decode_stats {
 
     struct op_time {
         int64_t n = 0, macs = 0, prep_ns = 0, work_ns = 0, wait_ns = 0;
+        int64_t rank_ns[2] = {0, 0}; // --numa tp
     };
     struct counters {
         int64_t evals = 0, tokens = 0, outputs = 0, builds = 0;
@@ -115,7 +124,6 @@ struct llama_decode_stats {
         explicit recording(llama_decode_stats * stats);
         ~recording();
         llama_decode_stats * stats;
-        ggml_compute_profile entries = {};
         int64_t t_start = 0;
     };
 
@@ -149,9 +157,9 @@ private:
     int cur_width = 0;
     int profile = 0; // LLAMA_DECODE_PROFILE
     std::shared_ptr<int64_t> last_end = std::make_shared<int64_t>(0); // of the contexts that share this clock
-    std::vector<ggml_node_time> nodes; // of the last graph
+    bool print_zero = false; // LLAMA_DECODE_ZERO
 
-    void add(const ggml_node_time * path, size_t n, int64_t wall_ns);
+    void add(int n_teams, int64_t t_start, int64_t t_end);
     void print_profile(const char * name, const counters & c) const;
 };
 
