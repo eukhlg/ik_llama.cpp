@@ -981,6 +981,8 @@ struct common_speculative_state_ngram_cache : public common_speculative_state {
 };
 
 struct common_speculative_state_suffix : public common_speculative_state {
+    static constexpr size_t MAX_TREE_SIZE = 32u * 1024u * 1024u;
+
     common_suffix_tree tree;
     common_suffix_tree corpus_tree;
     bool has_corpus = false;
@@ -1019,6 +1021,11 @@ struct common_speculative_state_suffix : public common_speculative_state {
         had_accept   = false;
         n_low        = 0;
         GGML_UNUSED(prompt);
+
+        if (tree.node_count() > MAX_TREE_SIZE || (size_t) tree.token_count() > MAX_TREE_SIZE) {
+            LOG_INF("%s: clearing suffix tree (%zu nodes, %d tokens)\n", __func__, tree.node_count(), tree.token_count());
+            tree.clear();
+        }
     }
 
     void draft(

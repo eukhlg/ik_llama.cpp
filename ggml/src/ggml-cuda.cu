@@ -880,6 +880,16 @@ static __global__ void k_copy_up_gate_tg(const data_t * __restrict__ src_up, con
     }
 }
 
+static const char * get_cuda_registered_mem_device_ptr(const void * ptr) {
+    cudaPointerAttributes attributes;
+    cudaError_t err = cudaPointerGetAttributes(&attributes, ptr);
+    CUDA_CHECK(cudaGetLastError());
+    if (err == cudaSuccess && attributes.type == cudaMemoryTypeHost) {
+        return (const char *)attributes.devicePointer;
+    }
+    return nullptr;
+}
+
 static void copy_up_and_gate_experts(const ggml_tensor * up, const ggml_tensor * gate, const int32_t * expert_bounds,
         char * dst_up, char * dst_gate, cudaStream_t stream, int n_ids = 0) {
     constexpr int k_block_size = 256;
@@ -887,26 +897,29 @@ static void copy_up_and_gate_experts(const ggml_tensor * up, const ggml_tensor *
     GGML_ASSERT(up->ne[2] == gate->ne[2]);
     GGML_ASSERT(up->nb[2] % sizeof(uint32_t) == 0);
     GGML_ASSERT(gate->nb[2] % sizeof(uint32_t) == 0);
-    auto src_u_ptr = (uintptr_t)up->data;
-    auto src_g_ptr = (uintptr_t)gate->data;
+    auto src_up = get_cuda_registered_mem_device_ptr(up->data);
+    auto src_gate = get_cuda_registered_mem_device_ptr(gate->data);
+    GGML_ASSERT(src_up && src_gate);
+    auto src_u_ptr = (uintptr_t)src_up;
+    auto src_g_ptr = (uintptr_t)src_gate;
     auto dst_u_ptr = (uintptr_t)dst_up;
     auto dst_g_ptr = (uintptr_t)dst_gate;
     if (auto ts = sizeof(uint4); up->nb[2] % ts == 0 && gate->nb[2] % ts == 0 &&
             src_u_ptr % ts == 0 && src_g_ptr % ts == 0 && dst_u_ptr % ts == 0 && dst_g_ptr % ts == 0) {
         if (n_ids > 0) {
-            k_copy_up_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint4 *)up->data, (const uint4 *)gate->data,
+            k_copy_up_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint4 *)src_up, (const uint4 *)src_gate,
                     up->nb[2]/ts, gate->nb[2]/ts, expert_bounds, (uint4 *)dst_up, (uint4 *)dst_gate, n_ids, up->ne[2]);
         } else {
-            k_copy_up_gate<<<up->ne[2], k_block_size, 0, stream>>>((const uint4 *)up->data, (const uint4 *)gate->data,
+            k_copy_up_gate<<<up->ne[2], k_block_size, 0, stream>>>((const uint4 *)src_up, (const uint4 *)src_gate,
                     up->nb[2]/ts, gate->nb[2]/ts, expert_bounds, (uint4 *)dst_up, (uint4 *)dst_gate);
         }
     } else {
         ts = sizeof(uint32_t);
         if (n_ids > 0) {
-            k_copy_up_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint32_t *)up->data, (const uint32_t *)gate->data,
+            k_copy_up_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint32_t *)src_up, (const uint32_t *)src_gate,
                     up->nb[2]/ts, gate->nb[2]/ts, expert_bounds, (uint32_t *)dst_up, (uint32_t *)dst_gate, n_ids, up->ne[2]);
         } else {
-            k_copy_up_gate<<<up->ne[2], k_block_size, 0, stream>>>((const uint32_t *)up->data, (const uint32_t *)gate->data,
+            k_copy_up_gate<<<up->ne[2], k_block_size, 0, stream>>>((const uint32_t *)src_up, (const uint32_t *)src_gate,
                     up->nb[2]/ts, gate->nb[2]/ts, expert_bounds, (uint32_t *)dst_up, (uint32_t *)dst_gate);
         }
     }
@@ -916,20 +929,22 @@ static void copy_up_or_gate_experts(const ggml_tensor * src, const int32_t * exp
     GGML_ASSERT(src);
     GGML_ASSERT(src->nb[2] % sizeof(uint32_t) == 0);
     constexpr int k_block_size = 256;
-    auto src_ptr = (uintptr_t)src->data;
+    auto src_data = get_cuda_registered_mem_device_ptr(src->data);
+    GGML_ASSERT(src_data);
+    auto src_ptr = (uintptr_t)src_data;
     auto dst_ptr = (uintptr_t)dst;
     if (auto ts = sizeof(uint4); src->nb[2] % ts == 0 && src_ptr % ts == 0 && dst_ptr % ts == 0) {
         if (n_ids > 0) {
-            k_copy_up_or_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint4 *)src->data, src->nb[2]/ts, expert_bounds, (uint4 *)dst, n_ids, src->ne[2]);
+            k_copy_up_or_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint4 *)src_data, src->nb[2]/ts, expert_bounds, (uint4 *)dst, n_ids, src->ne[2]);
         } else {
-            k_copy_up_or_gate<<<src->ne[2], k_block_size, 0, stream>>>((const uint4 *)src->data, src->nb[2]/ts, expert_bounds, (uint4 *)dst);
+            k_copy_up_or_gate<<<src->ne[2], k_block_size, 0, stream>>>((const uint4 *)src_data, src->nb[2]/ts, expert_bounds, (uint4 *)dst);
         }
     } else {
         ts = sizeof(uint32_t);
         if (n_ids > 0) {
-            k_copy_up_or_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint32_t *)src->data, src->nb[2]/ts, expert_bounds, (uint32_t *)dst, n_ids, src->ne[2]);
+            k_copy_up_or_gate_tg<<<n_ids, k_block_size, 0, stream>>>((const uint32_t *)src_data, src->nb[2]/ts, expert_bounds, (uint32_t *)dst, n_ids, src->ne[2]);
         } else {
-            k_copy_up_or_gate<<<src->ne[2], k_block_size, 0, stream>>>((const uint32_t *)src->data, src->nb[2]/ts, expert_bounds, (uint32_t *)dst);
+            k_copy_up_or_gate<<<src->ne[2], k_block_size, 0, stream>>>((const uint32_t *)src_data, src->nb[2]/ts, expert_bounds, (uint32_t *)dst);
         }
     }
 }
@@ -941,16 +956,6 @@ GGML_CALL static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffe
     CUDA_CHECK(cudaDeviceSynchronize());
     CUDA_CHECK(cudaMemset(ctx->dev_ptr, value, buffer->size));
     CUDA_CHECK(cudaDeviceSynchronize());
-}
-
-static bool is_cuda_registered_host_ptr(const void * ptr) {
-    cudaPointerAttributes attributes;
-    cudaError_t err = cudaPointerGetAttributes(&attributes, ptr);
-    CUDA_CHECK(cudaGetLastError());
-    if (err == cudaSuccess) {
-        return (attributes.type == cudaMemoryTypeHost);
-    }
-    return false;
 }
 
 GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_backend_sched_t sched, ggml_backend_t backend, int n_inputs,
@@ -968,7 +973,7 @@ GGML_CALL static bool ggml_backend_cuda_copy_all_inputs([[maybe_unused]] ggml_ba
             if ((ptr % 4) != 0 || t->nb[2] % 4 != 0) return false;
             for (int j = 0; j < n_inputs; ++j) {
                 if (input_copies[j] == t) {
-                    if (!is_cuda_registered_host_ptr(inputs[j]->data)) return false;
+                    if (!get_cuda_registered_mem_device_ptr(inputs[j]->data)) return false;
                     ptr = (uintptr_t)inputs[j]->data;
                     if ((ptr % 4) != 0 || inputs[j]->nb[2] %4 != 0 || inputs[j]->nb[2] != t->nb[2]) return false;
                     break;
@@ -3253,6 +3258,7 @@ static int ggml_cuda_mul_mat_q(ggml_backend_cuda_context & ctx, const ggml_tenso
         if (dst->op != GGML_OP_MUL_MAT || dst->src[1] != src1 || !ggml_is_quantized(dst->src[0]->type) ||
                 !ggml_cuda_should_use_mmq(dst->src[0]->type, ggml_cuda_info().devices[ctx.device].cc, src1->ne[1])) break;
         if (!is_gemv && ggml_cuda_can_mul_mat_nvfp4(dst->src[0], src1, ggml_cuda_info().devices[ctx.device].cc)) break;
+        if (!is_gemv && src1->ne[1] <= ggml_cuda_mmvq_max_batch_size(dst->src[0], ggml_cuda_info().devices[ctx.device].cc)) break;
         if (!is_gemv && mmq_get_q8_1_ds_layout(src0->type) != mmq_get_q8_1_ds_layout(dst->src[0]->type)) break;
         if (is_gemv && (src0->type == GGML_TYPE_IQ4_NT || src0->type == GGML_TYPE_IQ3_NT) != (dst->src[0]->type == GGML_TYPE_IQ4_NT || dst->src[0]->type == GGML_TYPE_IQ3_NT)) break;
         if (is_gemv) {
@@ -3446,7 +3452,7 @@ static int ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor 
     bool          use_mul_mat_vec_q =  ggml_is_quantized(src0->type)
         && ggml_cuda_mmvq_type_supported(src0->type)
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32
-        && src1->ne[1] <= ggml_cuda_mmvq_max_batch_size(cc);
+        && src1->ne[1] <= ggml_cuda_mmvq_max_batch_size(src0, cc);
     bool              use_mul_mat_q =  ggml_is_quantized(src0->type) && !bad_padding_clear
         && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 
@@ -4659,7 +4665,7 @@ static void ggml_cuda_up_gate_unary(ggml_backend_cuda_context & ctx, ggml_tensor
     auto nb10_padded = ne10_padded*sizeof(block_q8_1)/QK8_1;
     auto quantized_size = nb10_padded*src1->ne[1];
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    const bool use_mmvq = src1->ne[1] <= ggml_cuda_mmvq_max_batch_size(cc);
+    const bool use_mmvq = src1->ne[1] <= ggml_cuda_mmvq_max_batch_size(src0_1, cc);
     if (!use_mmvq) {
         quantized_size += get_mmq_x_max_host(cc)*sizeof(block_q8_1_mmq);
     }
@@ -4891,7 +4897,7 @@ static int ggml_cuda_hc_prompt(ggml_backend_cuda_context & ctx, const ggml_cgrap
     auto a = fma->src[1], b = fma->src[2];
     if (a->ne[1] != 1 || a->ne[2] != nt || b->ne[0] != 1 || b->ne[1] != hc || b->ne[2] != nt) return -1;
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
-    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || nt <= ggml_cuda_mmvq_max_batch_size(cc)) return -1;
+    if (!GGML_CUDA_CC_IS_NVIDIA(cc) || nt <= ggml_cuda_mmvq_max_batch_size(inject->src[0], cc)) return -1;
     if (!ggml_backend_buffer_is_cuda(fma->buffer) || ((ggml_backend_cuda_buffer_context *)fma->buffer->context)->device != ctx.device) return -1;
     auto buft = fma->buffer->buft;
     for (auto t : {fma->src[0], a, b, fma, flat, norm->src[1], norm, down, inject, scale, silu, up, mix}) {
@@ -4918,6 +4924,17 @@ static int ggml_cuda_hc_prompt(ggml_backend_cuda_context & ctx, const ggml_cgrap
     ggml_cuda_mul_mat(ctx, up->src[0], silu, up, nullptr, 0);
     ggml_cuda_op_multi_add_unary(ctx, mix, scales.get());
     return last;
+}
+
+static bool ggml_cuda_overlaps(const ggml_tensor * a, const ggml_tensor * b) {
+    auto a_data = (const char *)a->data;
+    auto b_data = (const char *)b->data;
+    return a_data < b_data + ggml_nbytes(b) && b_data < a_data + ggml_nbytes(a);
+}
+
+// in-place is OK, any other overlap is not
+static bool ggml_cuda_overlaps_shifted(const ggml_tensor * a, const ggml_tensor * b) {
+    return ggml_cuda_overlaps(a, b) && (a->data != b->data || ggml_nbytes(a) != ggml_nbytes(b));
 }
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst, const ggml_cgraph * cgraph, int & i) {
@@ -5312,7 +5329,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 (cgraph->nodes[i+1]->op == GGML_OP_VIEW || cgraph->nodes[i+1]->op == GGML_OP_RESHAPE) &&
                 cgraph->nodes[i+2]->op == GGML_OP_FUSED_RMS_NORM &&
                 cgraph->nodes[i+2]->op_params[1] < 2 &&
-                dst->ne[2] == 1 && cgraph->nodes[i+2]->ne[2] == 1) {
+                dst->ne[2] == 1 && cgraph->nodes[i+2]->ne[2] == 1 &&
+                !ggml_cuda_overlaps(cgraph->nodes[i+2], dst->src[0])) {
                 ggml_cuda_op_fused_rms_rms_norm(ctx, dst, cgraph->nodes[i+2]);
                 i += 2;
             }
@@ -5320,7 +5338,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                 int inow = i;
                 // First try rms -> add -> rms
                 // This doesn't always work because the second rms result may get allocated on top of the
-                // first rms source
+                // first rms source or the other add input
                 if (fusion && i + 2 < cgraph->n_nodes &&
                     cgraph->nodes[i+1]->op == GGML_OP_ADD &&
                     cgraph->nodes[i+2]->op == GGML_OP_FUSED_RMS_NORM &&
@@ -5331,18 +5349,10 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
                     ggml_are_same_shape(dst, cgraph->nodes[i+1]->src[1]) &&
                     cgraph->nodes[i+0]->op_params[1] < 2 &&
                     cgraph->nodes[i+2]->op_params[1] < 2) {
-                    auto src0 = (const char *)dst->src[0]->data;
-                    auto src0_end = src0 + ggml_nbytes(dst->src[0]);
-                    auto add1 = (const char *)cgraph->nodes[i+1]->data;
-                    auto rms2 = (const char *)cgraph->nodes[i+2]->data;
-                    auto nbytes = ggml_nbytes(dst);
-                    bool overlap1 = add1 > src0 && add1 < src0_end;
-                    bool overlap2 = add1 + nbytes > src0 && add1 + nbytes < src0_end;
-                    bool overlap3 = add1 <= src0 && add1 + nbytes >= src0_end && !(add1 == src0 && add1 + nbytes == src0_end);
-                    bool overlap4 = rms2 > src0 && rms2 < src0_end;
-                    bool overlap5 = rms2 + nbytes > src0 && rms2 + nbytes < src0_end;
-                    bool overlap6 = rms2 <= src0 && rms2 + nbytes >= src0_end && !(rms2 == src0 && rms2 + nbytes == src0_end);
-                    if (!overlap1 && !overlap2 && !overlap3 && !overlap4 && !overlap5 && !overlap6) {
+                    auto add  = cgraph->nodes[i+1];
+                    auto rms2 = cgraph->nodes[i+2];
+                    if (!ggml_cuda_overlaps_shifted(add, dst->src[0]) && !ggml_cuda_overlaps_shifted(rms2, dst->src[0]) &&
+                        !ggml_cuda_overlaps_shifted(rms2, add->src[1])) {
                         ggml_cuda_op_fused_rms_add_rms(ctx, cgraph->nodes[i+2]);
                         i += 2;
                     }

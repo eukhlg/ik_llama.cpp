@@ -156,7 +156,9 @@ static json format_final_response_oaicompat(const json& request, json result, co
 // return value is vector as there is one case where we might need to generate two responses
 static std::vector<json> format_partial_response_oaicompat(server_task_result task_result, const std::string& completion_id) {
     json result = task_result.data;
-    std::cout << result.dump(4) << std::endl;
+    if (server_verbose) {
+        std::cout << result.dump(4) << std::endl;
+    }
     if (!result.contains("model") || !result.contains("oaicompat_token_ctr")) {
         return std::vector<json>({ result });
     }
@@ -602,7 +604,22 @@ int main(int argc, char ** argv) {
         }
 
         json formatted_error = format_error_response(message, ERROR_TYPE_SERVER);
-        LOG_ERROR("Got exception", formatted_error);
+        if (server_verbose) {
+            LOG_ERROR("Got exception", formatted_error);
+        } else {
+            // the text can quote the request: log it up to the first character that can start a quotation
+            size_t n = 0;
+            while (n < message.size() && n < 80) {
+                const unsigned char c = message[n];
+                if (c < 0x20 || c > 0x7e || c == ':' || c == '\'' || c == '"' || c == '`' || c == '<' || c == '{') {
+                    break;
+                }
+                n++;
+            }
+            json logged_error = formatted_error;
+            logged_error["message"] = message.substr(0, n) + " (" + std::to_string(message.size()) + " characters, in full with -v)";
+            LOG_ERROR("Got exception", logged_error);
+        }
         res_err(res, formatted_error);
     });
 
@@ -698,7 +715,7 @@ int main(int argc, char ** argv) {
     // Middlewares
     //
 
-    auto middleware_validate_api_key = [&params](const httplib::Request & req, httplib::Response & res) {
+    auto middleware_validate_api_key = [&params](const httplib::Request & req, httplib::Response & res, bool allow_public = true) {
         static const std::unordered_set<std::string> public_endpoints = {
             "/health",
             "/v1/health",
@@ -713,7 +730,7 @@ int main(int argc, char ** argv) {
         }
 
         // If path is public or is static file, skip validation
-        if (public_endpoints.find(req.path) != public_endpoints.end() || req.path == "/") {
+        if (allow_public && (public_endpoints.find(req.path) != public_endpoints.end() || req.path == "/")) {
             return true;
         }
 
@@ -823,6 +840,9 @@ int main(int argc, char ** argv) {
 
                     res.status = 200; // HTTP OK
                     if (params.endpoint_slots && req.has_param("include_slots")) {
+                        if (!middleware_validate_api_key(req, res, false)) {
+                            break;
+                        }
                         health["slots"] = result.data.at("slots");
                     }
 
@@ -888,7 +908,7 @@ int main(int argc, char ** argv) {
         res.status = 200; // HTTP OK
     };
 
-    const auto handle_metrics = [&](const httplib::Request &, httplib::Response & res) {
+    const auto handle_metrics = [&](const httplib::Request & req, httplib::Response & res) {
         if (!params.endpoint_metrics) {
             res_err(res, format_error_response("This server does not support metrics endpoint.", ERROR_TYPE_NOT_SUPPORTED));
             return;
@@ -901,7 +921,11 @@ int main(int argc, char ** argv) {
         task.id_target = -1;
         task.type = SERVER_TASK_TYPE_METRICS;
         task.metrics_memory = true;
-        task.data.push_back({{"reset_bucket", true}});
+
+        const bool as_json = req.path == "/metrics.json";
+        if (!as_json) {
+            task.data.push_back({{"reset_bucket", true}});
+        }
 
         ctx_server.queue_results.add_waiting_task_id(task.id);
         ctx_server.queue_tasks.post(std::move(task));
@@ -965,6 +989,18 @@ int main(int argc, char ** argv) {
                     {"value",  (uint64_t) data.at("deferred")}
             }}}
         };
+
+        if (as_json) {
+            json metrics;
+            for (const auto & el : all_metrics_def.items()) {
+                for (const auto & metric_def : el.value()) {
+                    metrics[el.key() + "s"][metric_def.at("name").get<std::string>()] = metric_def.at("value");
+                }
+            }
+            metrics["memory"] = data.at("memory");
+            res_ok(res, metrics);
+            return;
+        }
 
         std::stringstream prometheus;
 
@@ -2032,6 +2068,11 @@ int main(int argc, char ** argv) {
             }
 
             if (fs::remove(file_to_delete)) {
+                // the slot token and checkpoint files belong to the slot save file
+                for (const char * suffix : { ".tokens.json", ".checkpoints" }) {
+                    std::error_code ec;
+                    fs::remove(fs::path(file_to_delete.string() + suffix), ec);
+                }
                 response = {
                     {"status", "deleted"},
                     {"filename", filename_str}
@@ -2080,7 +2121,13 @@ int main(int argc, char ** argv) {
                 return;
             }
 
-            if (fs::exists(new_path)) {
+            // the slot token and checkpoint files are renamed with the slot save file
+            const char * suffixes[] = { ".tokens.json", ".checkpoints" };
+            bool dest_exists = fs::exists(new_path);
+            for (const char * suffix : suffixes) {
+                dest_exists = dest_exists || fs::exists(fs::path(new_path.string() + suffix));
+            }
+            if (dest_exists) {
                 res.status = 409;
                 response = {{"error", "Destination filename already exists."}};
                 res.set_content(response.dump(), "application/json; charset=utf-8");
@@ -2089,6 +2136,12 @@ int main(int argc, char ** argv) {
 
             std::error_code ec;
             fs::rename(old_path, new_path, ec);
+            for (const char * suffix : suffixes) {
+                const fs::path old_side = fs::path(old_path.string() + suffix);
+                if (!ec && fs::exists(old_side)) {
+                    fs::rename(old_side, fs::path(new_path.string() + suffix), ec);
+                }
+            }
 
             if (ec) {
                 res.status = 500;
@@ -2330,6 +2383,7 @@ int main(int argc, char ** argv) {
     // register API routes
     svr->Get ("/health",              handle_health);
     svr->Get ("/metrics",             handle_metrics);
+    svr->Get ("/metrics.json",        handle_metrics);
     svr->Get ("/memory",              handle_memory);
     svr->Get ("/props",               handle_props);
     svr->Get("/v1/props",             handle_props_simple);

@@ -2,6 +2,7 @@
 #include "../llama-context.h"
 #include "../llama-build-context.h"
 #include "../llama-dsv4.h"
+#include "ggml-backend.h"
 
 #include <algorithm>
 #include <atomic>
@@ -9,6 +10,35 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+
+static ggml_backend_t dsv4_tensor_owner_backend(llama_context & lctx, ggml_tensor * tensor) {
+    if (tensor == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    if (buf == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_t backend = ggml_backend_sched_get_backend_from_buffer(lctx.sched, buf);
+    if (backend == nullptr) {
+        backend = ggml_backend_sched_get_tensor_backend(lctx.sched, tensor);
+    }
+    return backend;
+}
+
+// Shared-stream caches live on the device of the layer that owns them, while layers that read
+// them may run on another GPU. Pin the cache-reading gather and the indexer top-k to the cache
+// owner so the scheduler copies only their small result instead of the whole max-context cache.
+static void dsv4_pin_to_owner(llama_context & lctx, ggml_tensor * node, ggml_tensor * owner_tensor) {
+    if (node == nullptr || owner_tensor == nullptr) {
+        return;
+    }
+    ggml_backend_t backend = dsv4_tensor_owner_backend(lctx, owner_tensor);
+    if (backend != nullptr) {
+        ggml_backend_sched_set_tensor_backend(lctx.sched, node, backend);
+    }
+}
 
 struct dsv4_mask_view {
     ggml_tensor * mask;
@@ -238,6 +268,17 @@ static ggml_tensor * dsv4_build_mask_stream_view(
             mask->nb[1], mask->nb[1]*n_tokens_stream, mask->nb[1]*n_tokens_stream, 0);
 }
 
+static bool dsv4_raw_plain_view_ok(const llama_context & lctx, int64_t read_idx_rows) {
+    const auto & raw = lctx.dsv4.raw;
+    if (raw.sinfo_read.n_stream() != 1 || !raw.plain_view_ok) {
+        return false;
+    }
+    if (read_idx_rows != (int64_t) lctx.kv_self.n) {
+        return false;
+    }
+    return (int64_t) raw.read_dst_idxs.size() == read_idx_rows;
+}
+
 static ggml_tensor * dsv4_build_raw_mask_view(
         llm_build_context & llm,
         std::vector<dsv4_mask_view> & mask_views,
@@ -271,24 +312,21 @@ static ggml_tensor * dsv4_build_raw_mask_view(
         return dsv4_build_mask_stream_view(ctx, base, std::max<int64_t>(1, n_stream), n_tokens);
     }
 
-    if (n_stream == 1 && mask->ne[0] == raw_k_read_idxs->ne[0]) {
+    if (n_stream == 1 && mask->ne[0] == raw_k_read_idxs->ne[0] &&
+            dsv4_raw_plain_view_ok(llm.lctx, raw_k_read_idxs->ne[0])) {
         return mask;
     }
-
-    printf("%s: Oops(%s). mask is %ld x %ld x %ld x %ld. n_stream = %ld, n_tokens = %ld, raw_k_read_idxs = %ld x %ld x %ld x %ld\n",
-            __func__, mask->name, mask->ne[0], mask->ne[1], mask->ne[2], mask->ne[3], n_stream, n_tokens,
-            raw_k_read_idxs->ne[0], raw_k_read_idxs->ne[1], raw_k_read_idxs->ne[2], raw_k_read_idxs->ne[3]);
 
     ggml_tensor * mask_t = ggml_cont(ctx, ggml_transpose(ctx, mask));
     ggml_tensor * result = nullptr;
     for (int64_t s = 0; s < n_stream; ++s) {
-        ggml_tensor * idxs = ggml_view_1d(ctx, raw_k_read_idxs, n_kv,
+        ggml_tensor * idxs = ggml_view_1d(ctx, raw_k_read_idxs, n_rows_stream,
                 s*n_rows_stream*ggml_element_size(raw_k_read_idxs));
         ggml_tensor * mask_s = ggml_view_2d(ctx, mask_t, n_tokens_stream, mask->ne[0], mask_t->nb[1],
                 s*n_tokens_stream*mask_t->nb[0]);
         ggml_tensor * rows = ggml_get_rows(ctx, mask_s, idxs);
         ggml_tensor * stream = ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_transpose(ctx, rows)),
-                n_kv, n_tokens_stream, 1, 1);
+                n_rows_stream, n_tokens_stream, 1, 1);
         result = result == nullptr ? stream : ggml_concat(ctx, result, stream, 3);
         cb(result, "raw_mask_view", s);
     }
@@ -348,6 +386,19 @@ static ggml_tensor * dsv4_pad_mask_tokens(
     const int64_t n_tokens_pad = GGML_PAD(n_tokens/n_stream, GGML_KQ_MASK_PAD);
     if (mask->ne[1] >= n_tokens_pad) {
         return mask;
+    }
+
+    if (n_stream > 1) {
+        ggml_tensor * result = nullptr;
+        for (int64_t s = 0; s < n_stream; ++s) {
+            ggml_tensor * mask_s = ggml_view_4d(ctx, mask, mask->ne[0], mask->ne[1], 1, 1,
+                    mask->nb[1], mask->nb[2], mask->nb[3], s*mask->nb[3]);
+            ggml_tensor * pad_s = ggml_new_tensor_4d(ctx, mask->type, mask->ne[0], n_tokens_pad - mask->ne[1], 1, 1);
+            pad_s = ggml_fill(ctx, pad_s, -INFINITY);
+            ggml_tensor * padded_s = dsv4_concat_named(ctx, mask_s, pad_s, 1, "dsv4_mask_tokens_pad_s");
+            result = result == nullptr ? padded_s : dsv4_concat_named(ctx, result, padded_s, 3, "dsv4_mask_tokens_pad");
+        }
+        return result;
     }
 
     ggml_tensor * pad = ggml_new_tensor_4d(ctx, mask->type, mask->ne[0], n_tokens_pad - mask->ne[1], mask->ne[2], mask->ne[3]);
@@ -455,7 +506,7 @@ static ggml_tensor * dsv4_raw_get_k(
 
     const int64_t n_head_kv = n_embd_gqa/n_embd_head;
 
-    if (n_stream == 1 && lctx->kv_self.n == raw_k_read_idxs->ne[0]) {
+    if (n_stream == 1 && dsv4_raw_plain_view_ok(*lctx, raw_k_read_idxs->ne[0])) {
         return ggml_view_3d(ctx, cache, n_embd_head, n_head_kv, n_kv,
                 ggml_row_size(cache->type, n_embd_head),
                 ggml_row_size(cache->type, n_embd_head)*n_head_kv, 0);
@@ -608,7 +659,7 @@ static ggml_tensor * dsv4_build_attn(
     const bool v_trans = v->nb[1] > v->nb[2];
     const int64_t n_stream = k->ne[3];
 
-    if (!cparams.flash_attn && n_stream > 1) {
+    if (n_stream > 1) {
         GGML_ASSERT(q->ne[2] % n_stream == 0);
         const int64_t n_tokens_stream = q->ne[2]/n_stream;
         ggml_tensor * result = nullptr;
@@ -899,9 +950,14 @@ static ggml_tensor * dsv4_build_lid_top_k_shared(
             }
             ggml_indexer_topk_set_block_keep(cur, bk, blk_size);
         }
-        if (selected) {
-            selected = ggml_concat(ctx0, selected, cur, 1);
-            cb(selected, "top_k", s);
+        if (n_stream > 1) {
+            cur = ggml_reshape_4d(ctx0, cur, cur->ne[0], cur->ne[1], 1, 1);
+            if (selected) {
+                selected = ggml_concat(ctx0, selected, cur, 3);
+                cb(selected, "top_k", s);
+            } else {
+                selected = cur;
+            }
         } else {
             selected = cur;
         }
@@ -993,6 +1049,10 @@ static ggml_tensor * dsv4_build_lid_top_k(
                     indexer_k, indexer_q, indexer_weights, lid_visible, mask_views, (int) n_top_k, cb)) {
             if (selected) {
                 ggml_build_forward_expand(gf, selected);
+                dsv4_pin_to_owner(llm.lctx, selected, lid_cache);
+                if (selected->src[0] != nullptr) {
+                    dsv4_pin_to_owner(llm.lctx, selected->src[0], lid_cache);
+                }
                 llm.cb(selected, "lid_top_k", il);
                 return selected;
             }
@@ -1017,6 +1077,10 @@ static ggml_tensor * dsv4_build_lid_top_k(
     ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, indexer_score, n_top_k));
     llm.cb(top_k, "lid_top_k", il);
 
+    dsv4_pin_to_owner(llm.lctx, top_k, lid_cache);
+    if (top_k != nullptr && top_k->src[0] != nullptr) {
+        dsv4_pin_to_owner(llm.lctx, top_k->src[0], lid_cache);
+    }
     return top_k;
 }
 
@@ -1282,7 +1346,7 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
     auto & slot_in   = is_a ? lctx.dsv4.inputs.csa : lctx.dsv4.inputs.hca;
     auto & slot_plan = is_a ? lctx.dsv4.csa_plan   : lctx.dsv4.hca_plan;
     auto & slot_ctx  = is_a ? lctx.dsv4.csa_ctx    : lctx.dsv4.hca_ctx;
-    ggml_tensor * slot_k = is_a ? lctx.dsv4.cache.csa_k[il] : lctx.dsv4.cache.hca_k[il];
+    ggml_tensor * slot_k = is_a ? lctx.dsv4.cache.csa_k[il] : is_b ? lctx.dsv4.cache.hca_k[il] : nullptr;
     const bool slot_ready = (is_a || is_b) && slot_in.state_pos != nullptr && slot_plan.state_pos.size() > 0;
 
     if (shared && slot_ready && hparams.dsv41_is_kv_source(il)) {
@@ -1494,6 +1558,10 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
         // the index source of this stream picks the rows; the layers after it reuse that pick
         ggml_tensor *& shared_top_k = is_a ? lctx.dsv4.top_k_a : lctx.dsv4.top_k_b;
         auto comp_mask = slot_in.kq_mask;
+        if (num_streams(slot_ctx) > 1) {
+            comp_mask = dsv4_build_raw_mask_view(llm, mask_views, slot_in.kq_mask, nullptr,
+                    slot_plan.n_kv, n_tokens, num_streams(slot_ctx), cb, il);
+        }
         auto comp_kv   = slot_k;
         bool have_new_top_k = false;
         if (hparams.dsv41_is_index_source(il) && lctx.dsv4.cache.lid_k[il] != nullptr &&
@@ -1506,15 +1574,16 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
         if (shared_top_k) {
             if (have_new_top_k || hparams.dsv41_kv_source[il] != hparams.dsv41_kv_source[hparams.dsv41_topk_source[il]]) {
                 if (n_tokens == 1) {
+                    ggml_tensor * comp_kv_cache = slot_k;
                     comp_kv = ggml_get_rows_ext(ctx0, comp_kv, shared_top_k, true, false);
+                    dsv4_pin_to_owner(lctx, comp_kv, comp_kv_cache);
                     comp_kv = ggml_reshape_3d(ctx0, comp_kv, comp_kv->ne[0], 1, comp_kv->ne[1]);
                     cb(comp_kv, "comp_kv_getrows", il);
                     comp_mask = ggml_get_rows_ext(ctx0, comp_mask, shared_top_k, true, true);
                     *comp_kv_ptr = comp_kv;
                     *comp_mask_ptr = comp_mask;
                 } else {
-                    comp_mask = build_top_k_mask(ctx0, dsv4_build_raw_mask_view(llm, mask_views, slot_in.kq_mask, nullptr,
-                                slot_plan.n_kv, n_tokens, num_streams(slot_ctx), cb, il), shared_top_k);
+                    comp_mask = build_top_k_mask(ctx0, comp_mask, shared_top_k);
                     *comp_mask_ptr = comp_mask;
                     cb(comp_mask, "comp_mask", il);
                 }
@@ -1539,6 +1608,10 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
             lctx.dsv4.lid_plan.n_kv > 0 &&
             !cparams.k_cache_hadamard) {
         auto csa_mask = lctx.dsv4.inputs.csa.kq_mask;
+        if (num_streams(lctx.dsv4.csa_ctx) > 1) {
+            csa_mask = dsv4_build_raw_mask_view(llm, mask_views, lctx.dsv4.inputs.csa.kq_mask, nullptr,
+                    lctx.dsv4.csa_plan.n_kv, n_tokens, num_streams(lctx.dsv4.csa_ctx), cb, il);
+        }
         auto csa_kv   = lctx.dsv4.cache.csa_k[il];
         ggml_tensor * top_k = nullptr;
         if (hparams.indexer_top_k < lctx.dsv4.inputs.csa.kq_mask->ne[0]) {
@@ -1547,13 +1620,14 @@ static ggml_tensor * ds4_attention(ggml_cgraph * gf, ggml_context * ctx0, llm_bu
                 // When we are dealing with a single token, we can just use ggml_get_rows_ext to get the
                 // selected rows from the CSA cache and setup the corresponding mask. This makes the
                 // raw_kv and csa_kv concetenation much less expensive for long context.
+                ggml_tensor * csa_kv_cache = csa_kv;
                 csa_kv = ggml_get_rows_ext(ctx0, csa_kv, top_k, true, false);
+                dsv4_pin_to_owner(lctx, csa_kv, csa_kv_cache);
                 csa_kv = ggml_reshape_3d(ctx0, csa_kv, csa_kv->ne[0], 1, csa_kv->ne[1]);
                 cb(csa_kv, "csa_kv_getrows", il);
                 csa_mask = ggml_get_rows_ext(ctx0, csa_mask, top_k, true, true);
             } else {
-                csa_mask = build_top_k_mask(ctx0, dsv4_build_raw_mask_view(llm, mask_views, lctx.dsv4.inputs.csa.kq_mask, nullptr,
-                            lctx.dsv4.csa_plan.n_kv, n_tokens, num_streams(lctx.dsv4.csa_ctx), cb, il), top_k);
+                csa_mask = build_top_k_mask(ctx0, csa_mask, top_k);
                 cb(csa_mask, "csa_mask", il);
             }
         }
@@ -1875,9 +1949,7 @@ ggml_cgraph * llm_build_context::build_deepseek4() {
     }
 
     if (lctx.cparams.mtp && (hparams.nextn_predict_layers > 0 || llm_arch_is_dsv4(model.arch))) {
-        ggml_tensor * inp_out_ids = build_inp_out_ids();
-        ggml_tensor * flat = ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_tokens);
-        ggml_tensor * h_nextn = ggml_get_rows(ctx0, flat, inp_out_ids);
+        ggml_tensor * h_nextn = ggml_reshape_2d(ctx0, inpL, n_embd*hc, n_tokens);
         cb(h_nextn, "result_mtp_embd", -1);
         ggml_set_output(h_nextn);
         ggml_build_forward_expand(gf, h_nextn);
@@ -2375,7 +2447,9 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
         int ntokens = std::max(k_fa_chunk, int(q->ne[2]));
         int nton = k_fa_chunk*((ntokens + n_swa + k_fa_chunk - 1)/k_fa_chunk);
         int first = raw_k->ne[2] - nton;
-        const int64_t n_valid = lctx.dsv4.raw.n_kv > 0 ? lctx.dsv4.raw.n_kv : raw_k->ne[2];
+        const int64_t n_valid = raw_k->ne[3] > 1
+                ? raw_k->ne[2]
+                : (lctx.dsv4.raw.n_kv > 0 ? lctx.dsv4.raw.n_kv : raw_k->ne[2]);
 
         const int64_t first_min = std::max<int64_t>(0, n_valid - (int64_t) q->ne[2] - (int64_t) n_swa);
         if (first > first_min) { first = (int) first_min; }
@@ -2453,6 +2527,10 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
             lctx.dsv4.lid_plan.n_kv > 0 &&
             !cparams.k_cache_hadamard) {
         auto csa_mask = lctx.dsv4.inputs.csa.kq_mask;
+        if (num_streams(lctx.dsv4.csa_ctx) > 1) {
+            csa_mask = dsv4_build_raw_mask_view(llm, mask_views, lctx.dsv4.inputs.csa.kq_mask, nullptr,
+                    lctx.dsv4.csa_plan.n_kv, n_tokens, num_streams(lctx.dsv4.csa_ctx), cb, il);
+        }
         const int32_t csa_src_il = hparams.dsv41_kv_source[il];
         auto csa_kv   = csa_src_il >= 0 ? lctx.dsv4.cache.csa_k[csa_src_il] : nullptr;
         ggml_tensor * top_k = nullptr;
@@ -2469,7 +2547,15 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
                 csa_kv   = *comp_kv_ptr;
                 csa_mask = *comp_mask_ptr;
             } else if (n_tokens == 1) {
+                ggml_tensor * csa_kv_cache = csa_kv;
+                const int64_t kv_streams = std::max<int64_t>(1, lctx.dsv4.cache.n_stream);
+                if (kv_streams > 1 && csa_kv != nullptr) {
+                    const int64_t n_rows = csa_kv->ne[1]/kv_streams;
+                    csa_kv = ggml_view_3d(ctx0, csa_kv, csa_kv->ne[0], n_rows, 1,
+                            csa_kv->nb[1], csa_kv->nb[1], (size_t) lctx.dsv4.csa_ctx.sinfo.s0*n_rows*csa_kv->nb[1]);
+                }
                 csa_kv = ggml_get_rows_ext(ctx0, csa_kv, top_k, true, false);
+                dsv4_pin_to_owner(llm.lctx, csa_kv, csa_kv_cache);
                 csa_kv = ggml_reshape_3d(ctx0, csa_kv, csa_kv->ne[0], 1, csa_kv->ne[1]);
                 cb(csa_kv, "csa_kv_getrows", il);
                 csa_mask = ggml_get_rows_ext(ctx0, csa_mask, top_k, true, true);
@@ -2512,7 +2598,15 @@ static ggml_tensor * ds4_attention_v41(ggml_cgraph * gf, ggml_context * ctx0, ll
                 hca_kv   = *comp_kv_ptr;
                 hca_mask = *comp_mask_ptr;
             } else if (n_tokens == 1) {
+                ggml_tensor * hca_kv_cache = hca_kv;
+                const int64_t kv_streams = std::max<int64_t>(1, lctx.dsv4.cache.n_stream);
+                if (kv_streams > 1 && hca_kv != nullptr) {
+                    const int64_t n_rows = hca_kv->ne[1]/kv_streams;
+                    hca_kv = ggml_view_3d(ctx0, hca_kv, hca_kv->ne[0], n_rows, 1,
+                            hca_kv->nb[1], hca_kv->nb[1], (size_t) lctx.dsv4.hca_ctx.sinfo.s0*n_rows*hca_kv->nb[1]);
+                }
                 hca_kv = ggml_get_rows_ext(ctx0, hca_kv, top_k, true, false);
+                dsv4_pin_to_owner(llm.lctx, hca_kv, hca_kv_cache);
                 hca_kv = ggml_reshape_3d(ctx0, hca_kv, hca_kv->ne[0], 1, hca_kv->ne[1]);
                 cb(hca_kv, "hca_kv_getrows", il);
                 hca_mask = ggml_get_rows_ext(ctx0, hca_mask, top_k, true, true);
@@ -2760,6 +2854,10 @@ static ggml_tensor * dsv4_build_lid_top_k_v41(
                     blk_keep, blk_keep ? (int) hparams.dsv4_candidate_block_size : 0)) {
             if (selected) {
                 ggml_build_forward_expand(gf, selected);
+                dsv4_pin_to_owner(llm.lctx, selected, lid_cache);
+                if (selected->src[0] != nullptr) {
+                    dsv4_pin_to_owner(llm.lctx, selected->src[0], lid_cache);
+                }
                 llm.cb(selected, "lid_top_k", il);
                 return selected;
             }
@@ -2810,7 +2908,21 @@ static ggml_tensor * dsv4_build_lid_top_k_v41(
         auto sc_c = dsv4_build_score_chunk(c0, tc);
         llm.cb(sc_c, "lid_score_chunk", il);
         if (need_pool_scores) {
-            auto bs_c = ggml_pool_2d(ctx0, sc_c, GGML_OP_POOL_MAX, (int) cand_block, 1, (int) cand_block, 1, 0, 0);
+            ggml_tensor * pool_in = sc_c;
+            if (n_stream > 1) {
+                // ggml_pool_2d keeps only ne[0..2], so move the stream axis to dim 2
+                ggml_tensor * src = sc_c;
+                if (!ggml_is_contiguous(src)) {
+                    src = ggml_cont(ctx0, src);
+                }
+                pool_in = ggml_reshape_4d(ctx0, src,
+                        src->ne[0], src->ne[1], src->ne[3], 1);
+            }
+            auto bs_c = ggml_pool_2d(ctx0, pool_in, GGML_OP_POOL_MAX, (int) cand_block, 1, (int) cand_block, 1, 0, 0);
+            if (n_stream > 1) {
+                bs_c = ggml_reshape_4d(ctx0, bs_c,
+                        bs_c->ne[0], bs_c->ne[1], 1, bs_c->ne[2]);
+            }
             cand_block_score = cand_block_score == nullptr ? bs_c : ggml_concat(ctx0, cand_block_score, bs_c, 1);
         }
         auto tk_c = ggml_cont(ctx0, ggml_top_k(ctx0, sc_c, (int) n_top_k));
@@ -2824,6 +2936,10 @@ static ggml_tensor * dsv4_build_lid_top_k_v41(
 
     llm.cb(top_k, "lid_top_k", il);
 
+    dsv4_pin_to_owner(llm.lctx, top_k, lid_cache);
+    if (top_k != nullptr && top_k->src[0] != nullptr) {
+        dsv4_pin_to_owner(llm.lctx, top_k->src[0], lid_cache);
+    }
     return top_k;
 }
 
