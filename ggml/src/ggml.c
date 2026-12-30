@@ -27019,10 +27019,19 @@ static void ggml_compute_forward_delta_net_f32(
         kernel = iqk_fused_delta_net_shard;
     }
 #endif
-    if (kernel(head_dim, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs,
+#ifdef __AVX2__
+    // parts of the state decay into the denormal range, which is very slow on Intel: treat denormals as zero
+    const unsigned int csr = _mm_getcsr();
+    _mm_setcsr(csr | _MM_FLUSH_ZERO_ON | _MM_DENORMALS_ZERO_ON);
+#endif
+    const bool done = kernel(head_dim, n_heads, gqa_ratio, repeat_type, n_tokens, n_seqs,
                 src2->nb[1]/sizeof(float), src2->nb[2]/sizeof(float), src2->nb[3]/sizeof(float),
                 q_data, k_data, v_data, g_data, beta_data, state_in,
-                out_data, state_working, saved_steps, (int) state_step_stride, ith, nth)) {
+                out_data, state_working, saved_steps, (int) state_step_stride, ith, nth);
+#ifdef __AVX2__
+    _mm_setcsr(csr);
+#endif
+    if (done) {
         return;
     }
 
